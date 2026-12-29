@@ -1,0 +1,179 @@
+package m0_test
+
+import (
+	"bufio"
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+)
+
+var forbiddenExternalPrefixes = []string{
+	"modernc.org/sqlite",
+	"mattn/go-sqlite3",
+	"github.com/mattn/go-sqlite3",
+	"database/sql",
+	"github.com/docker/docker",
+	"github.com/google/cel-go",
+	"github.com/santhosh-tekuri/jsonschema",
+	"go.opentelemetry.io/otel",
+}
+
+func runGoList(t *testing.T, root string, format string, pkg string) []string {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-f", format, pkg)
+	cmd.Dir = root
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("go list %s %s failed: %v\nstderr: %s", format, pkg, err, errBuf.String())
+	}
+	raw := strings.TrimSpace(out.String())
+	raw = strings.TrimPrefix(raw, "[")
+	raw = strings.TrimSuffix(raw, "]")
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	return strings.Fields(raw)
+}
+
+func hasForbiddenPrefix(pkg string, prefixes []string) (string, bool) {
+	for _, p := range prefixes {
+		if pkg == p || strings.HasPrefix(pkg, p+"/") {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func TestPurityGate_GoListDepsAndImports(t *testing.T) {
+	root, err := testutil.FindRepoRoot()
+	if err != nil {
+		t.Fatalf("FindRepoRoot: %v", err)
+	}
+
+	// 1. ./cmd/mcp-guard/... must NOT depend on SQLite, Docker, CEL, jsonschema, or OTel SDKs.
+	cmdDepsCmd := exec.Command("go", "list", "-deps", "./cmd/mcp-guard/...")
+	cmdDepsCmd.Dir = root
+	var cmdOut, cmdErr bytes.Buffer
+	cmdDepsCmd.Stdout = &cmdOut
+	cmdDepsCmd.Stderr = &cmdErr
+	if err := cmdDepsCmd.Run(); err != nil {
+		t.Fatalf("go list -deps ./cmd/mcp-guard/... failed: %v\n%s", err, cmdErr.String())
+	}
+	for _, dep := range strings.Fields(cmdOut.String()) {
+		if match, bad := hasForbiddenPrefix(dep, forbiddenExternalPrefixes); bad {
+			t.Fatalf("./cmd/mcp-guard/... depends on forbidden package %q (matched %q)", dep, match)
+		}
+	}
+
+	// 2. Light packages must NEVER depend on internal/daemon or forbidden heavy packages,
+	// and must NEVER directly import "embed".
+	lightPkgs := []string{
+		"./internal/proxy",
+		"./internal/protocol",
+		"./internal/ipc",
+		"./internal/config",
+	}
+	lightForbiddenDeps := append([]string{
+		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
+	}, forbiddenExternalPrefixes...)
+
+	for _, pkg := range lightPkgs {
+		deps := runGoList(t, root, "{{.Deps}}", pkg)
+		for _, dep := range deps {
+			if match, bad := hasForbiddenPrefix(dep, lightForbiddenDeps); bad {
+				t.Fatalf("light package %s has forbidden transitive dependency %q (matched %q)", pkg, dep, match)
+			}
+		}
+
+		directImports := runGoList(t, root, "{{.Imports}}", pkg)
+		for _, imp := range directImports {
+			if imp == "embed" {
+				t.Fatalf("light package %s directly imports forbidden stdlib package %q", pkg, imp)
+			}
+		}
+	}
+
+	// 3. internal/protocol must use Go stdlib only (no external module dependencies).
+	protoDeps := runGoList(t, root, "{{.Deps}}", "./internal/protocol")
+	for _, dep := range protoDeps {
+		firstSeg, _, _ := strings.Cut(dep, "/")
+		if strings.Contains(firstSeg, ".") {
+			t.Fatalf("./internal/protocol must depend on stdlib only, found external dep %q", dep)
+		}
+	}
+}
+
+func TestPurityGate_GoModAllowlist(t *testing.T) {
+	root, err := testutil.FindRepoRoot()
+	if err != nil {
+		t.Fatalf("FindRepoRoot: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+
+	allowedExternal := map[string]bool{
+		"gopkg.in/yaml.v3": true,
+		"golang.org/x/sys": true,
+	}
+
+	seen := make(map[string]bool)
+	inRequireBlock := false
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "replace ") || strings.HasPrefix(line, "replace(") {
+			t.Fatalf("go.mod must not contain unexpected replace directives: %q", line)
+		}
+		if line == "require (" {
+			inRequireBlock = true
+			continue
+		}
+		if inRequireBlock && line == ")" {
+			inRequireBlock = false
+			continue
+		}
+
+		var modLine string
+		if strings.HasPrefix(line, "require ") {
+			modLine = strings.TrimSpace(strings.TrimPrefix(line, "require "))
+		} else if inRequireBlock {
+			modLine = line
+		} else {
+			continue
+		}
+
+		fields := strings.Fields(modLine)
+		if len(fields) < 2 {
+			continue
+		}
+		modPath := fields[0]
+		if !allowedExternal[modPath] {
+			t.Fatalf("go.mod contains forbidden or unlisted dependency %q (M0 allowlist: gopkg.in/yaml.v3, golang.org/x/sys)", modPath)
+		}
+		seen[modPath] = true
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan go.mod: %v", err)
+	}
+
+	for req := range allowedExternal {
+		if !seen[req] {
+			t.Fatalf("expected required dependency %q in go.mod", req)
+		}
+	}
+}
