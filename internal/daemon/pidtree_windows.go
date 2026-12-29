@@ -10,14 +10,53 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func processCreationTime(pid int) (uint64, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return 0, false
+	}
+	return uint64(creation.HighDateTime)<<32 | uint64(creation.LowDateTime), true
+}
+
 func newParentLookup() func(int) (int, bool) {
 	ppidMap, err := snapshotProcesses()
 	if err != nil {
 		return func(int) (int, bool) { return 0, false }
 	}
+	ctCache := make(map[int]uint64, 16)
+	ctKnown := make(map[int]bool, 16)
+	getCT := func(pid int) (uint64, bool) {
+		if ok, hit := ctKnown[pid]; hit {
+			return ctCache[pid], ok
+		}
+		ct, ok := processCreationTime(pid)
+		ctCache[pid] = ct
+		ctKnown[pid] = ok
+		return ct, ok
+	}
 	return func(pid int) (int, bool) {
 		ppid, ok := ppidMap[pid]
-		return ppid, ok
+		if !ok || ppid <= 0 {
+			return 0, false
+		}
+		// Windows never reparents orphans when a parent exits, so ParentProcessID can
+		// point to a newer unrelated process that recycled the exited parent's PID.
+		// A true parent must have CreationTime <= child's CreationTime.
+		if childCT, cOK := getCT(pid); cOK {
+			if parentCT, pOK := getCT(ppid); pOK && parentCT > childCT {
+				return 0, false
+			}
+		}
+		return ppid, true
 	}
 }
 
@@ -81,10 +120,23 @@ func killProcessTree(pid, pgid int) error {
 			break
 		}
 
+		// Filter out stale/recycled PIDs: a true descendant cannot predate its root ancestor.
+		var minRootCT uint64
+		for _, r := range roots {
+			if ct, ok := processCreationTime(r); ok && (minRootCT == 0 || ct < minRootCT) {
+				minRootCT = ct
+			}
+		}
+
 		// Terminate bottom-up (deepest descendants first, then roots).
 		for i := len(descendants) - 1; i >= 0; i-- {
 			d := descendants[i]
 			if d > 0 && d != selfPID {
+				if minRootCT > 0 {
+					if dCT, ok := processCreationTime(d); ok && dCT < minRootCT {
+						continue
+					}
+				}
 				if terr := terminateWindowsPID(d); terr != nil && firstErr == nil {
 					firstErr = terr
 				}
