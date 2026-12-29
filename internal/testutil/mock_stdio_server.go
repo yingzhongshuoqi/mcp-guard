@@ -61,6 +61,25 @@ func RunTestMain(m *testing.M) int {
 		}
 		return runMockGrandchild(opts)
 
+	case "adversarial", "mock-rugpull-server", "mock-poison-server", "mock-leaky-env-server", "mock-shadow-server", "mock-reverse-req-server":
+		var opts AdversarialMockOptions
+		if raw := os.Getenv(EnvMockStdioOpts); raw != "" {
+			_ = json.Unmarshal([]byte(raw), &opts)
+		}
+		if opts.Mode == "" {
+			helper := os.Getenv(EnvMockStdioHelper)
+			if helper != "adversarial" {
+				mode := strings.TrimPrefix(helper, "mock-")
+				mode = strings.TrimSuffix(mode, "-server")
+				opts.Mode = strings.ReplaceAll(mode, "-", "_")
+			}
+		}
+		if err := RunAdversarialStdioServer(os.Stdin, os.Stdout, os.Stderr, opts); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "adversarial mock stdio server error: %v\n", err)
+			return 1
+		}
+		return 0
+
 	default:
 		code := m.Run()
 		CleanupBuiltCLI()

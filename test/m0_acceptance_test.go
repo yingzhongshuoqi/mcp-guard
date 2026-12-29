@@ -125,8 +125,21 @@ func TestM0_TC01_HandshakeStateMachineLosslessAndZeroStdoutPollution(t *testing.
 				t.Fatalf("marshal mock opts: %v", err)
 			}
 
+			cfgPath := testutil.WriteYAMLConfig(t, `version: 1
+security:
+  default_action: deny
+  namespace_prefix: false
+servers:
+  tc01-srv:
+    transport: stdio
+    trust_on_first_use: true
+    allow_tools:
+      - name: echo_lossless
+`)
+
 			ws := testutil.StartWrapCLI(t, binPath, []string{
 				"--standalone",
+				"--config", cfgPath,
 				"--server-id", "tc01-srv",
 				"--session-key", "tc01-key-" + ver,
 				"--workspace-root", t.TempDir(),
@@ -231,11 +244,15 @@ daemon:
   strict_daemon: false
 security:
   default_action: deny
+  namespace_prefix: false
 servers:
   http_srv:
     transport: streamable-http
     upstream_url: %q
     allow_private_upstream: true
+    trust_on_first_use: true
+    allow_tools:
+      - name: echo_lossless
 `, upstream.URL())
 		cfgPath := testutil.WriteYAMLConfig(t, cfgYAML)
 		baseURL, stop := testutil.StartProxyCLI(t, binPath, cfgPath, t.TempDir(), "--standalone")
@@ -547,8 +564,20 @@ func TestM0_TC12B_StrictDaemonAndStandalone(t *testing.T) {
 
 	t.Run("wrap_standalone_succeeds_isolated", func(t *testing.T) {
 		isolatedDir := t.TempDir()
+		cfgPath := testutil.WriteYAMLConfig(t, `version: 1
+security:
+  default_action: deny
+  namespace_prefix: false
+servers:
+  tc12b-standalone:
+    transport: stdio
+    trust_on_first_use: true
+    allow_tools:
+      - name: echo_lossless
+`)
 		ws := testutil.StartWrapCLI(t, binPath, []string{
 			"--standalone",
+			"--config", cfgPath,
 			"--state-dir", isolatedDir,
 			"--server-id", "tc12b-standalone",
 			"--session-key", "standalone-key",
@@ -1124,6 +1153,13 @@ func TestM0_ConcurrentWrapSingletonDaemonAndKillBroadcast(t *testing.T) {
 	}
 	rawOpts, _ := json.Marshal(mockOpts)
 
+	var cfgBuilder strings.Builder
+	cfgBuilder.WriteString("version: 1\nsecurity:\n  default_action: deny\n  namespace_prefix: false\nservers:\n")
+	for i := 0; i < nWraps; i++ {
+		fmt.Fprintf(&cfgBuilder, "  race-srv-%d:\n    transport: stdio\n    trust_on_first_use: true\n    allow_tools:\n      - name: echo_lossless\n", i)
+	}
+	raceCfgPath := testutil.WriteYAMLConfig(t, cfgBuilder.String())
+
 	// Launch N concurrent `mcp-guard wrap` processes racing on control.lock to auto-launch daemon.
 	sessions := make([]*testutil.WrapSession, nWraps)
 	var startWG sync.WaitGroup
@@ -1137,6 +1173,7 @@ func TestM0_ConcurrentWrapSingletonDaemonAndKillBroadcast(t *testing.T) {
 			<-startGate
 			ws := testutil.StartWrapCLI(t, binPath, []string{
 				"--strict-daemon",
+				"--config", raceCfgPath,
 				"--state-dir", stateDir,
 				"--server-id", fmt.Sprintf("race-srv-%d", idx),
 				"--session-key", fmt.Sprintf("race-sess-%d", idx),

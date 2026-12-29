@@ -12,7 +12,14 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
 )
 
-var forbiddenExternalPrefixes = []string{
+var alwaysForbiddenExternalPrefixes = []string{
+	"mattn/go-sqlite3",
+	"github.com/mattn/go-sqlite3",
+	"github.com/docker/docker",
+	"go.opentelemetry.io/otel",
+}
+
+var lightForbiddenExternalPrefixes = []string{
 	"modernc.org/sqlite",
 	"mattn/go-sqlite3",
 	"github.com/mattn/go-sqlite3",
@@ -57,7 +64,8 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		t.Fatalf("FindRepoRoot: %v", err)
 	}
 
-	// 1. ./cmd/mcp-guard/... must NOT depend on SQLite, Docker, CEL, jsonschema, or OTel SDKs.
+	// 1. ./cmd/mcp-guard/... may depend on modernc.org/sqlite, cel-go, and jsonschema/v6,
+	// but must NEVER depend on CGO SQLite (mattn/go-sqlite3), Docker SDK, or OTel SDKs.
 	cmdDepsCmd := exec.Command("go", "list", "-deps", "./cmd/mcp-guard/...")
 	cmdDepsCmd.Dir = root
 	var cmdOut, cmdErr bytes.Buffer
@@ -67,27 +75,28 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		t.Fatalf("go list -deps ./cmd/mcp-guard/... failed: %v\n%s", err, cmdErr.String())
 	}
 	for _, dep := range strings.Fields(cmdOut.String()) {
-		if match, bad := hasForbiddenPrefix(dep, forbiddenExternalPrefixes); bad {
+		if match, bad := hasForbiddenPrefix(dep, alwaysForbiddenExternalPrefixes); bad {
 			t.Fatalf("./cmd/mcp-guard/... depends on forbidden package %q (matched %q)", dep, match)
 		}
 	}
 
-	// 2. Light packages must NEVER depend on internal/daemon or forbidden heavy packages,
-	// and must NEVER directly import "embed".
-	lightPkgs := []string{
-		"./internal/proxy",
+	// 2. Strict light packages must NEVER depend on internal/daemon, internal/store,
+	// or forbidden heavy packages (including cel-go and jsonschema), and must NEVER directly import "embed".
+	strictLightPkgs := []string{
 		"./internal/protocol",
 		"./internal/ipc",
 		"./internal/config",
+		"./internal/scanner",
 	}
-	lightForbiddenDeps := append([]string{
+	strictLightForbiddenDeps := append([]string{
 		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
-	}, forbiddenExternalPrefixes...)
+		"github.com/yingzhongshuoqi/mcp-guard/internal/store",
+	}, lightForbiddenExternalPrefixes...)
 
-	for _, pkg := range lightPkgs {
+	for _, pkg := range strictLightPkgs {
 		deps := runGoList(t, root, "{{.Deps}}", pkg)
 		for _, dep := range deps {
-			if match, bad := hasForbiddenPrefix(dep, lightForbiddenDeps); bad {
+			if match, bad := hasForbiddenPrefix(dep, strictLightForbiddenDeps); bad {
 				t.Fatalf("light package %s has forbidden transitive dependency %q (matched %q)", pkg, dep, match)
 			}
 		}
@@ -100,7 +109,40 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		}
 	}
 
-	// 3. internal/protocol must use Go stdlib only (no external module dependencies).
+	// 3. Policy and proxy packages may use cel-go and jsonschema/v6, but must NEVER depend on
+	// internal/daemon, internal/store, SQLite (modernc/mattn), database/sql, docker, otel, or direct "embed".
+	policyProxyPkgs := []string{
+		"./internal/proxy",
+		"./internal/policy",
+	}
+	policyProxyForbiddenDeps := []string{
+		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
+		"github.com/yingzhongshuoqi/mcp-guard/internal/store",
+		"modernc.org/sqlite",
+		"mattn/go-sqlite3",
+		"github.com/mattn/go-sqlite3",
+		"database/sql",
+		"github.com/docker/docker",
+		"go.opentelemetry.io/otel",
+	}
+
+	for _, pkg := range policyProxyPkgs {
+		deps := runGoList(t, root, "{{.Deps}}", pkg)
+		for _, dep := range deps {
+			if match, bad := hasForbiddenPrefix(dep, policyProxyForbiddenDeps); bad {
+				t.Fatalf("package %s has forbidden transitive dependency %q (matched %q)", pkg, dep, match)
+			}
+		}
+
+		directImports := runGoList(t, root, "{{.Imports}}", pkg)
+		for _, imp := range directImports {
+			if imp == "embed" {
+				t.Fatalf("package %s directly imports forbidden stdlib package %q", pkg, imp)
+			}
+		}
+	}
+
+	// 4. internal/protocol must use Go stdlib only (no external module dependencies).
 	protoDeps := runGoList(t, root, "{{.Deps}}", "./internal/protocol")
 	for _, dep := range protoDeps {
 		firstSeg, _, _ := strings.Cut(dep, "/")
@@ -120,18 +162,24 @@ func TestPurityGate_GoModAllowlist(t *testing.T) {
 		t.Fatalf("read go.mod: %v", err)
 	}
 
-	allowedExternal := map[string]bool{
-		"gopkg.in/yaml.v3": true,
-		"golang.org/x/sys": true,
+	allowedDirectExternal := map[string]bool{
+		"gopkg.in/yaml.v3":                      true,
+		"golang.org/x/sys":                      true,
+		"modernc.org/sqlite":                    true,
+		"github.com/google/cel-go":              true,
+		"github.com/santhosh-tekuri/jsonschema/v6": true,
 	}
 
 	seen := make(map[string]bool)
 	inRequireBlock := false
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if idx := strings.Index(line, "//"); idx >= 0 {
-			line = strings.TrimSpace(line[:idx])
+		rawLine := strings.TrimSpace(scanner.Text())
+		line := rawLine
+		comment := ""
+		if idx := strings.Index(rawLine, "//"); idx >= 0 {
+			line = strings.TrimSpace(rawLine[:idx])
+			comment = strings.TrimSpace(rawLine[idx+2:])
 		}
 		if line == "" {
 			continue
@@ -162,8 +210,15 @@ func TestPurityGate_GoModAllowlist(t *testing.T) {
 			continue
 		}
 		modPath := fields[0]
-		if !allowedExternal[modPath] {
-			t.Fatalf("go.mod contains forbidden or unlisted dependency %q (M0 allowlist: gopkg.in/yaml.v3, golang.org/x/sys)", modPath)
+		if match, bad := hasForbiddenPrefix(modPath, alwaysForbiddenExternalPrefixes); bad {
+			t.Fatalf("go.mod contains banned dependency %q (matched %q)", modPath, match)
+		}
+		isIndirect := strings.Contains(comment, "indirect")
+		if isIndirect {
+			continue
+		}
+		if !allowedDirectExternal[modPath] {
+			t.Fatalf("go.mod contains unlisted direct dependency %q (M1 allowlist: yaml.v3, x/sys, modernc.org/sqlite, cel-go, jsonschema/v6)", modPath)
 		}
 		seen[modPath] = true
 	}
@@ -171,9 +226,9 @@ func TestPurityGate_GoModAllowlist(t *testing.T) {
 		t.Fatalf("scan go.mod: %v", err)
 	}
 
-	for req := range allowedExternal {
+	for req := range allowedDirectExternal {
 		if !seen[req] {
-			t.Fatalf("expected required dependency %q in go.mod", req)
+			t.Fatalf("expected required direct dependency %q in go.mod", req)
 		}
 	}
 }

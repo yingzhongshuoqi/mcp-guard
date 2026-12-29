@@ -484,6 +484,10 @@ func TestAdversarial_StateMachineAndInflightKillRace(t *testing.T) {
 	if err := sm.OnInitializedNotification(); err != nil {
 		t.Fatal(err)
 	}
+	sm.OnToolsListValidated(fmt.Errorf("catalog invalid"))
+	if pe, ok := protocol.AsProtocolError(sm.CheckRequestAllowed("tools/call")); !ok || pe.Code != protocol.ErrRugPullDetected {
+		t.Fatalf("tools/call after OnToolsListValidated(err) expected -32010, got %v", pe)
+	}
 
 	// Simulate tools/list failing validation in HTTP proxy.
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -512,10 +516,13 @@ func TestAdversarial_StateMachineAndInflightKillRace(t *testing.T) {
 	defer upstream.Close()
 
 	cfg := config.DefaultConfig()
+	cfg.Security.NamespacePrefix = false
 	cfg.Servers["s"] = config.ServerConfig{
 		Transport:            "streamable-http",
 		UpstreamURL:          upstream.URL,
 		AllowPrivateUpstream: true,
+		TrustOnFirstUse:      true,
+		AllowTools:           []config.AllowToolConfig{{Name: "ok"}},
 	}
 	h := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
 		Config:     cfg,
@@ -533,14 +540,14 @@ func TestAdversarial_StateMachineAndInflightKillRace(t *testing.T) {
 	}
 	_, _ = postJSON(t, ps.URL+"/mcp/s", map[string]string{"Mcp-Session-Id": sid}, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 
-	// Failing tools/list -> DRIFT_BLOCKED -> tools/call returns -32010
+	// Failing malformed tools/list -> 400, catalog stays UNVERIFIED -> tools/call returns 403 -32012
 	rTLFail, _ := postJSON(t, ps.URL+"/mcp/s", map[string]string{"Mcp-Session-Id": sid}, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	if rTLFail.StatusCode != 400 {
 		t.Fatalf("invalid tools/list expected 400, got %d", rTLFail.StatusCode)
 	}
-	rDrift, bDrift := postJSON(t, ps.URL+"/mcp/s", map[string]string{"Mcp-Session-Id": sid}, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ok"}}`)
-	if rDrift.StatusCode != 403 || !strings.Contains(bDrift, "-32010") {
-		t.Fatalf("tools/call after failed tools/list expected 403 -32010, got %d %s", rDrift.StatusCode, bDrift)
+	rUnver, bUnver := postJSON(t, ps.URL+"/mcp/s", map[string]string{"Mcp-Session-Id": sid}, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ok"}}`)
+	if rUnver.StatusCode != 403 || !strings.Contains(bUnver, "-32012") {
+		t.Fatalf("tools/call after malformed tools/list expected 403 -32012, got %d %s", rUnver.StatusCode, bUnver)
 	}
 
 	// Succeeding tools/list -> PIN_VERIFIED -> tools/call returns 200
