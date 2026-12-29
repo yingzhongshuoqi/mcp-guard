@@ -101,6 +101,7 @@ type SessionStateMachine struct {
 	sessionState      SessionState
 	toolCatalogState  ToolCatalogState
 	catalogEpoch      uint64
+	hitlPending       int
 	negotiatedVersion string
 }
 
@@ -241,7 +242,8 @@ func (m *SessionStateMachine) OnToolsListChanged() {
 	}
 }
 
-// SetSuspendedHITL transitions ACTIVE -> SUSPENDED_HITL.
+// SetSuspendedHITL transitions ACTIVE -> SUSPENDED_HITL and increments the
+// ref-counted pending HITL counter so concurrent HITL requests stay SUSPENDED_HITL.
 func (m *SessionStateMachine) SetSuspendedHITL() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -253,23 +255,37 @@ func (m *SessionStateMachine) SetSuspendedHITL() error {
 		return &ProtocolError{Code: ErrPolicyDenied, Message: "session closed"}
 	case SessionStateActive:
 		m.sessionState = SessionStateSuspendedHITL
+		m.hitlPending = 1
+		return nil
+	case SessionStateSuspendedHITL:
+		m.hitlPending++
 		return nil
 	default:
 		return &ProtocolError{Code: ErrInvalidRequest, Message: "HITL suspension requires ACTIVE state"}
 	}
 }
 
-// ResumeFromHITL transitions SUSPENDED_HITL -> ACTIVE.
+// ResumeFromHITL decrements the pending HITL counter and transitions
+// SUSPENDED_HITL -> ACTIVE only when the last pending HITL request completes.
+// If the session has already transitioned to KILLED or CLOSED, that terminal
+// state is preserved.
 func (m *SessionStateMachine) ResumeFromHITL() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	switch m.sessionState {
 	case SessionStateKilled:
+		m.hitlPending = 0
 		return &ProtocolError{Code: ErrKillSwitchActive, Message: "session killed"}
 	case SessionStateClosed:
+		m.hitlPending = 0
 		return &ProtocolError{Code: ErrPolicyDenied, Message: "session closed"}
 	case SessionStateSuspendedHITL:
+		if m.hitlPending > 1 {
+			m.hitlPending--
+			return nil
+		}
+		m.hitlPending = 0
 		m.sessionState = SessionStateActive
 		return nil
 	default:
@@ -332,6 +348,7 @@ func (m *SessionStateMachine) CheckRequestAllowed(method string) error {
 func (m *SessionStateMachine) Kill() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.hitlPending = 0
 	m.sessionState = SessionStateKilled
 }
 
@@ -340,6 +357,7 @@ func (m *SessionStateMachine) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sessionState != SessionStateKilled {
+		m.hitlPending = 0
 		m.sessionState = SessionStateClosed
 	}
 }

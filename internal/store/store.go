@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -43,6 +45,20 @@ type PinVerifyInput struct {
 	SchemaSnapshot string `json:"schema_snapshot"`
 }
 
+// ScopedLease represents a persisted scoped HITL approval lease in SQLite.
+type ScopedLease struct {
+	LeaseID           string `json:"lease_id"`
+	SessionID         string `json:"session_id"`
+	ServerID          string `json:"server_id"`
+	ToolName          string `json:"tool_name"`
+	ArgScopeHash      string `json:"arg_scope_hash"`
+	ScopeDescJSON     string `json:"scope_desc_json"`
+	TaintEpochAtIssue int64  `json:"taint_epoch_at_issue"`
+	RemainingCalls    int    `json:"remaining_calls"`
+	ExpiresAt         int64  `json:"expires_at"`
+	CreatedAt         int64  `json:"created_at"`
+}
+
 // Store provides Daemon-exclusive single-writer WAL SQLite persistence for tool_pins.
 type Store struct {
 	db *sql.DB
@@ -59,6 +75,21 @@ CREATE TABLE IF NOT EXISTS tool_pins (
     updated_at      INTEGER NOT NULL,
     PRIMARY KEY (server_id, tool_name)
 );`
+
+const scopedLeasesDDL = `
+CREATE TABLE IF NOT EXISTS scoped_leases (
+    lease_id             TEXT PRIMARY KEY,
+    session_id           TEXT NOT NULL,
+    server_id            TEXT NOT NULL,
+    tool_name            TEXT NOT NULL,
+    arg_scope_hash       TEXT NOT NULL,
+    scope_desc_json      TEXT NOT NULL,
+    taint_epoch_at_issue INTEGER NOT NULL DEFAULT 0,
+    remaining_calls      INTEGER NOT NULL CHECK (remaining_calls >= 0),
+    expires_at           INTEGER NOT NULL,
+    created_at           INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leases_lookup ON scoped_leases(session_id, server_id, tool_name, arg_scope_hash);`
 
 // Open initializes the SQLite WAL database at dbPath with single-writer serialization.
 func Open(dbPath string, synchronous string) (*Store, error) {
@@ -114,6 +145,10 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 	if _, err := db.Exec(toolPinsDDL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create tool_pins table: %w", err)
+	}
+	if _, err := db.Exec(scopedLeasesDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: create scoped_leases table: %w", err)
 	}
 
 	return &Store{db: db}, nil
@@ -428,4 +463,361 @@ func (s *Store) ListToolPins(ctx context.Context, serverID string) ([]ToolPin, e
 		return nil, fmt.Errorf("store: iterate tool_pins: %w", err)
 	}
 	return pins, nil
+}
+
+func generateLeaseID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("store: generate lease_id: %w", err)
+	}
+	return "lease_" + hex.EncodeToString(raw[:]), nil
+}
+
+// CreateScopedLease validates and inserts a new scoped lease inside a BEGIN IMMEDIATE transaction.
+func (s *Store) CreateScopedLease(ctx context.Context, lease ScopedLease) (ScopedLease, error) {
+	if s == nil || s.db == nil {
+		return ScopedLease{}, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	lease.LeaseID = strings.TrimSpace(lease.LeaseID)
+	lease.SessionID = strings.TrimSpace(lease.SessionID)
+	lease.ServerID = strings.TrimSpace(lease.ServerID)
+	lease.ToolName = strings.TrimSpace(lease.ToolName)
+	lease.ArgScopeHash = strings.TrimSpace(lease.ArgScopeHash)
+	lease.ScopeDescJSON = strings.TrimSpace(lease.ScopeDescJSON)
+
+	if lease.SessionID == "" {
+		return ScopedLease{}, errors.New("store: session_id cannot be empty")
+	}
+	if lease.ServerID == "" {
+		return ScopedLease{}, errors.New("store: server_id cannot be empty")
+	}
+	if lease.ToolName == "" {
+		return ScopedLease{}, errors.New("store: tool_name cannot be empty")
+	}
+	if lease.ArgScopeHash == "" {
+		return ScopedLease{}, errors.New("store: arg_scope_hash cannot be empty")
+	}
+	if lease.ScopeDescJSON == "" {
+		return ScopedLease{}, errors.New("store: scope_desc_json cannot be empty")
+	}
+	if lease.RemainingCalls < 1 {
+		return ScopedLease{}, fmt.Errorf("store: remaining_calls must be >= 1, got %d", lease.RemainingCalls)
+	}
+	if lease.TaintEpochAtIssue < 0 {
+		return ScopedLease{}, fmt.Errorf("store: taint_epoch_at_issue must be >= 0, got %d", lease.TaintEpochAtIssue)
+	}
+
+	if lease.LeaseID == "" {
+		id, err := generateLeaseID()
+		if err != nil {
+			return ScopedLease{}, err
+		}
+		lease.LeaseID = id
+	}
+	if lease.CreatedAt == 0 {
+		lease.CreatedAt = time.Now().UnixMilli()
+	}
+	if lease.ExpiresAt <= lease.CreatedAt {
+		return ScopedLease{}, fmt.Errorf("store: expires_at (%d) must be > created_at (%d)", lease.ExpiresAt, lease.CreatedAt)
+	}
+
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(
+			ctx,
+			`INSERT INTO scoped_leases (
+			     lease_id, session_id, server_id, tool_name, arg_scope_hash,
+			     scope_desc_json, taint_epoch_at_issue, remaining_calls, expires_at, created_at
+			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			lease.LeaseID,
+			lease.SessionID,
+			lease.ServerID,
+			lease.ToolName,
+			lease.ArgScopeHash,
+			lease.ScopeDescJSON,
+			lease.TaintEpochAtIssue,
+			lease.RemainingCalls,
+			lease.ExpiresAt,
+			lease.CreatedAt,
+		); err != nil {
+			return fmt.Errorf("store: insert scoped_lease %q: %w", lease.LeaseID, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return ScopedLease{}, err
+	}
+	return lease, nil
+}
+
+// ConsumeScopedLeaseByID atomically decrements remaining_calls by 1 for a specific lease_id
+// using a single-statement UPDATE ... RETURNING query.
+func (s *Store) ConsumeScopedLeaseByID(ctx context.Context, leaseID string, nowMs int64, currentTaintEpoch int64) (remainingCalls int, consumed bool, err error) {
+	if s == nil || s.db == nil {
+		return 0, false, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	leaseID = strings.TrimSpace(leaseID)
+	if leaseID == "" {
+		return 0, false, errors.New("store: lease_id cannot be empty")
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+
+	var returnedID string
+	err = s.db.QueryRowContext(
+		ctx,
+		`UPDATE scoped_leases
+		 SET remaining_calls = remaining_calls - 1
+		 WHERE lease_id = ?
+		   AND remaining_calls > 0
+		   AND expires_at > ?
+		   AND taint_epoch_at_issue = ?
+		 RETURNING lease_id, remaining_calls;`,
+		leaseID, nowMs, currentTaintEpoch,
+	).Scan(&returnedID, &remainingCalls)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("store: consume scoped_lease %q: %w", leaseID, err)
+	}
+	return remainingCalls, true, nil
+}
+
+// ConsumeScopedLease atomically finds and decrements an exact-scope matching lease
+// in a single SQL statement using idx_leases_lookup.
+func (s *Store) ConsumeScopedLease(ctx context.Context, sessionID, serverID, toolName, argScopeHash string, nowMs int64, currentTaintEpoch int64) (leaseID string, remainingCalls int, consumed bool, err error) {
+	if s == nil || s.db == nil {
+		return "", 0, false, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	serverID = strings.TrimSpace(serverID)
+	toolName = strings.TrimSpace(toolName)
+	argScopeHash = strings.TrimSpace(argScopeHash)
+	if sessionID == "" || serverID == "" || toolName == "" || argScopeHash == "" {
+		return "", 0, false, errors.New("store: session_id, server_id, tool_name, and arg_scope_hash are required")
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+
+	err = s.db.QueryRowContext(
+		ctx,
+		`UPDATE scoped_leases
+		 SET remaining_calls = remaining_calls - 1
+		 WHERE lease_id = (
+		     SELECT lease_id FROM scoped_leases
+		     WHERE session_id = ?
+		       AND server_id = ?
+		       AND tool_name = ?
+		       AND arg_scope_hash = ?
+		       AND remaining_calls > 0
+		       AND expires_at > ?
+		       AND taint_epoch_at_issue = ?
+		     ORDER BY created_at ASC, lease_id ASC
+		     LIMIT 1
+		 )
+		   AND remaining_calls > 0
+		   AND expires_at > ?
+		   AND taint_epoch_at_issue = ?
+		 RETURNING lease_id, remaining_calls;`,
+		sessionID, serverID, toolName, argScopeHash, nowMs, currentTaintEpoch,
+		nowMs, currentTaintEpoch,
+	).Scan(&leaseID, &remainingCalls)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, fmt.Errorf("store: consume scoped_lease (%s/%s/%s): %w", sessionID, serverID, toolName, err)
+	}
+	return leaseID, remainingCalls, true, nil
+}
+
+// FindActiveLeasesForTool returns active candidate leases matching (sessionID, serverID, toolName)
+// at nowMs and currentTaintEpoch, ordered deterministically by created_at ASC, lease_id ASC.
+func (s *Store) FindActiveLeasesForTool(ctx context.Context, sessionID, serverID, toolName string, nowMs int64, currentTaintEpoch int64) ([]ScopedLease, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	serverID = strings.TrimSpace(serverID)
+	toolName = strings.TrimSpace(toolName)
+	if sessionID == "" || serverID == "" || toolName == "" {
+		return nil, errors.New("store: session_id, server_id, and tool_name are required")
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT lease_id, session_id, server_id, tool_name, arg_scope_hash,
+		        scope_desc_json, taint_epoch_at_issue, remaining_calls, expires_at, created_at
+		 FROM scoped_leases
+		 WHERE session_id = ?
+		   AND server_id = ?
+		   AND tool_name = ?
+		   AND remaining_calls > 0
+		   AND expires_at > ?
+		   AND taint_epoch_at_issue = ?
+		 ORDER BY created_at ASC, lease_id ASC`,
+		sessionID, serverID, toolName, nowMs, currentTaintEpoch,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: find active leases: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	leases := make([]ScopedLease, 0)
+	for rows.Next() {
+		var l ScopedLease
+		if err := rows.Scan(
+			&l.LeaseID, &l.SessionID, &l.ServerID, &l.ToolName, &l.ArgScopeHash,
+			&l.ScopeDescJSON, &l.TaintEpochAtIssue, &l.RemainingCalls, &l.ExpiresAt, &l.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan scoped_lease: %w", err)
+		}
+		leases = append(leases, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate active leases: %w", err)
+	}
+	return leases, nil
+}
+
+// RevokeSessionLeases sets remaining_calls = 0 for all active leases belonging to sessionID.
+func (s *Store) RevokeSessionLeases(ctx context.Context, sessionID string) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return 0, errors.New("store: session_id cannot be empty")
+	}
+
+	var affected int64
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(
+			ctx,
+			`UPDATE scoped_leases SET remaining_calls = 0 WHERE session_id = ? AND remaining_calls > 0`,
+			sessionID,
+		)
+		if err != nil {
+			return fmt.Errorf("store: revoke session leases: %w", err)
+		}
+		affected, err = res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("store: revoke rows affected: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int(affected), nil
+}
+
+// CleanupExpiredLeases deletes leases that have expired (expires_at <= nowMs) or are exhausted (remaining_calls <= 0).
+func (s *Store) CleanupExpiredLeases(ctx context.Context, nowMs int64) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+
+	var affected int64
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(
+			ctx,
+			`DELETE FROM scoped_leases WHERE expires_at <= ? OR remaining_calls <= 0`,
+			nowMs,
+		)
+		if err != nil {
+			return fmt.Errorf("store: cleanup expired leases: %w", err)
+		}
+		affected, err = res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("store: cleanup rows affected: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int(affected), nil
+}
+
+// ListScopedLeases returns persisted scoped leases filtered by sessionID (or all sessions if empty).
+func (s *Store) ListScopedLeases(ctx context.Context, sessionID string) ([]ScopedLease, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sessionID = strings.TrimSpace(sessionID)
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if sessionID == "" {
+		rows, err = s.db.QueryContext(
+			ctx,
+			`SELECT lease_id, session_id, server_id, tool_name, arg_scope_hash,
+			        scope_desc_json, taint_epoch_at_issue, remaining_calls, expires_at, created_at
+			 FROM scoped_leases
+			 ORDER BY created_at ASC, lease_id ASC`,
+		)
+	} else {
+		rows, err = s.db.QueryContext(
+			ctx,
+			`SELECT lease_id, session_id, server_id, tool_name, arg_scope_hash,
+			        scope_desc_json, taint_epoch_at_issue, remaining_calls, expires_at, created_at
+			 FROM scoped_leases
+			 WHERE session_id = ?
+			 ORDER BY created_at ASC, lease_id ASC`,
+			sessionID,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: list scoped_leases: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	leases := make([]ScopedLease, 0)
+	for rows.Next() {
+		var l ScopedLease
+		if err := rows.Scan(
+			&l.LeaseID, &l.SessionID, &l.ServerID, &l.ToolName, &l.ArgScopeHash,
+			&l.ScopeDescJSON, &l.TaintEpochAtIssue, &l.RemainingCalls, &l.ExpiresAt, &l.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan scoped_lease: %w", err)
+		}
+		leases = append(leases, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate scoped_leases: %w", err)
+	}
+	return leases, nil
 }

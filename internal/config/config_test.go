@@ -156,6 +156,7 @@ servers:
     sandbox:
       mode: os
       docker_options:
+        image: "alpine:3.20"
         network: "none"
         read_only_root: true
         read_only: true
@@ -235,7 +236,7 @@ servers:
 	if !fsSrv.TrustOnFirstUse || fsSrv.ReverseRequests.Elicitation != "hitl" || fsSrv.Sandbox.Mode != "os" {
 		t.Fatalf("unexpected filesystem server fields: %+v", fsSrv)
 	}
-	if !fsSrv.Sandbox.DockerOptions.ReadOnlyRoot || !fsSrv.Sandbox.DockerOptions.ReadOnly || fsSrv.Sandbox.DockerOptions.Memory != "256m" || fsSrv.Sandbox.DockerOptions.PidsLimit != 64 {
+	if fsSrv.Sandbox.DockerOptions.Image != "alpine:3.20" || !fsSrv.Sandbox.DockerOptions.ReadOnlyRoot || !fsSrv.Sandbox.DockerOptions.ReadOnly || fsSrv.Sandbox.DockerOptions.Memory != "256m" || fsSrv.Sandbox.DockerOptions.PidsLimit != 64 {
 		t.Fatalf("unexpected docker_options: %+v", fsSrv.Sandbox.DockerOptions)
 	}
 	if len(fsSrv.AllowTools) != 1 || fsSrv.AllowTools[0].CelCondition == "" || len(fsSrv.AllowResources) != 1 {

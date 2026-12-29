@@ -102,6 +102,7 @@ type SandboxConfig struct {
 }
 
 type DockerOptionsConfig struct {
+	Image          string `yaml:"image,omitempty"`
 	Network        string `yaml:"network"`
 	ReadOnlyRoot   bool   `yaml:"read_only_root"`
 	ReadOnly       bool   `yaml:"read_only"`

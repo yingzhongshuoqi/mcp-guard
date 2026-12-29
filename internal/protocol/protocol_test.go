@@ -587,3 +587,110 @@ func TestCatalogEpochAndSetToolCatalogStateIfEpoch(t *testing.T) {
 		t.Fatalf("ToolCatalogState = %s, want DRIFT_BLOCKED", sm.ToolCatalogState())
 	}
 }
+
+func TestHITLSuspensionRefCountingAndTerminalPreservation(t *testing.T) {
+	sm := NewSessionStateMachine()
+	if err := sm.OnInitializeRequest(); err != nil {
+		t.Fatalf("OnInitializeRequest: %v", err)
+	}
+	if err := sm.OnInitializedNotification(); err != nil {
+		t.Fatalf("OnInitializedNotification: %v", err)
+	}
+	sm.OnToolsListValidated(nil)
+
+	// Cannot SetSuspendedHITL before ACTIVE.
+	initSM := NewSessionStateMachine()
+	if pe, ok := AsProtocolError(initSM.SetSuspendedHITL()); !ok || pe.Code != ErrInvalidRequest {
+		t.Fatalf("SetSuspendedHITL in INIT should fail with -32600, got %v", initSM.SetSuspendedHITL())
+	}
+
+	// Sequential ref-counting: two concurrent HITL suspensions keep SUSPENDED_HITL until both resume.
+	if err := sm.SetSuspendedHITL(); err != nil {
+		t.Fatalf("first SetSuspendedHITL: %v", err)
+	}
+	if err := sm.SetSuspendedHITL(); err != nil {
+		t.Fatalf("second SetSuspendedHITL: %v", err)
+	}
+	if sm.SessionState() != SessionStateSuspendedHITL {
+		t.Fatalf("state = %s, want SUSPENDED_HITL", sm.SessionState())
+	}
+
+	// First resume keeps SUSPENDED_HITL because 1 HITL is still pending.
+	if err := sm.ResumeFromHITL(); err != nil {
+		t.Fatalf("first ResumeFromHITL: %v", err)
+	}
+	if sm.SessionState() != SessionStateSuspendedHITL {
+		t.Fatalf("state after 1st resume = %s, want SUSPENDED_HITL", sm.SessionState())
+	}
+	if pe, ok := AsProtocolError(sm.CheckRequestAllowed("tools/call")); !ok || pe.Code != ErrHITLTimeoutOrRejected {
+		t.Fatalf("tools/call while 2nd HITL still pending should fail with -32013")
+	}
+
+	// Second resume transitions back to ACTIVE.
+	if err := sm.ResumeFromHITL(); err != nil {
+		t.Fatalf("second ResumeFromHITL: %v", err)
+	}
+	if sm.SessionState() != SessionStateActive {
+		t.Fatalf("state after 2nd resume = %s, want ACTIVE", sm.SessionState())
+	}
+	if err := sm.CheckRequestAllowed("tools/call"); err != nil {
+		t.Fatalf("tools/call after final resume failed: %v", err)
+	}
+
+	// Extra ResumeFromHITL in ACTIVE returns -32600.
+	if pe, ok := AsProtocolError(sm.ResumeFromHITL()); !ok || pe.Code != ErrInvalidRequest {
+		t.Fatalf("ResumeFromHITL in ACTIVE should fail with -32600")
+	}
+
+	// Concurrent HITL suspend/resume stress test.
+	const goroutines = 32
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sm.SetSuspendedHITL(); err != nil {
+				errs <- err
+				return
+			}
+			if err := sm.ResumeFromHITL(); err != nil {
+				errs <- err
+				return
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent HITL ref-count error: %v", err)
+	}
+	if sm.SessionState() != SessionStateActive {
+		t.Fatalf("state after balanced concurrent HITL = %s, want ACTIVE", sm.SessionState())
+	}
+
+	// Kill during SUSPENDED_HITL preserves KILLED across deferred ResumeFromHITL.
+	if err := sm.SetSuspendedHITL(); err != nil {
+		t.Fatalf("SetSuspendedHITL before Kill: %v", err)
+	}
+	sm.Kill()
+	if pe, ok := AsProtocolError(sm.ResumeFromHITL()); !ok || pe.Code != ErrKillSwitchActive {
+		t.Fatalf("ResumeFromHITL after Kill should return -32014, got %v", sm.ResumeFromHITL())
+	}
+	if sm.SessionState() != SessionStateKilled {
+		t.Fatalf("state after Kill+Resume = %s, want KILLED", sm.SessionState())
+	}
+
+	// Close during SUSPENDED_HITL preserves CLOSED across deferred ResumeFromHITL.
+	smClose := NewSessionStateMachine()
+	_ = smClose.OnInitializeRequest()
+	_ = smClose.OnInitializedNotification()
+	_ = smClose.SetSuspendedHITL()
+	smClose.Close()
+	if pe, ok := AsProtocolError(smClose.ResumeFromHITL()); !ok || pe.Code != ErrPolicyDenied {
+		t.Fatalf("ResumeFromHITL after Close should return -32012, got %v", smClose.ResumeFromHITL())
+	}
+	if smClose.SessionState() != SessionStateClosed {
+		t.Fatalf("state after Close+Resume = %s, want CLOSED", smClose.SessionState())
+	}
+}
