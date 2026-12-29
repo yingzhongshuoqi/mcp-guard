@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -29,6 +30,7 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
@@ -117,6 +119,9 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	case "scan":
 		return runScan(rest, stdout, stderr)
 
+	case "audit":
+		return runAudit(ctx, rest, stdout, stderr)
+
 	default:
 		fmt.Fprintf(stderr, "mcp-guard: unknown subcommand %q\n\n", cmd)
 		printTopLevelUsage(stderr)
@@ -143,6 +148,8 @@ func runSubcommandHelp(sub string, stdout, stderr io.Writer) int {
 		return runTrust(context.Background(), []string{"--help"}, stdout, stderr)
 	case "scan":
 		return runScan([]string{"--help"}, stdout, stderr)
+	case "audit":
+		return runAudit(context.Background(), []string{"--help"}, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "mcp-guard help: unknown subcommand %q\n\n", sub)
 		printTopLevelUsage(stderr)
@@ -163,6 +170,7 @@ Commands:
   proxy      Run the Streamable HTTP POST proxy (/mcp/{server_id})
   trust      Promote PENDING_TRUST (or --force DRIFT_BLOCKED) tool pins to TRUSTED
   scan       Run a read-only security audit on local MCP client configurations
+  audit      Export or verify the tamper-evident SQLite WAL audit ledger
   ui         Print (or open) the localhost control-plane UI launch URL
   kill       Trigger the global kill switch across all managed servers
   help       Show help for a subcommand
@@ -214,15 +222,17 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	var dPtr atomic.Pointer[daemon.Daemon]
 	mcpHandler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
-		Config:       cfg,
-		StateDir:     stateDir,
-		Standalone:   false,
-		StrictDaemon: cfg.Daemon.StrictDaemon,
-		PinStore:     &daemonPinStoreAdapter{dPtr: &dPtr},
-		TaintClient:  &daemonTaintAdapter{dPtr: &dPtr},
-		LeaseClient:  &daemonLeaseAdapter{dPtr: &dPtr},
-		HITLClient:   &daemonHITLAdapter{dPtr: &dPtr},
-		DockerClient: &daemonDockerAdapter{dPtr: &dPtr},
+		Config:          cfg,
+		StateDir:        stateDir,
+		Standalone:      false,
+		StrictDaemon:    cfg.Daemon.StrictDaemon,
+		PinStore:        &daemonPinStoreAdapter{dPtr: &dPtr},
+		TaintClient:     &daemonTaintAdapter{dPtr: &dPtr},
+		LeaseClient:     &daemonLeaseAdapter{dPtr: &dPtr},
+		HITLClient:      &daemonHITLAdapter{dPtr: &dPtr},
+		DockerClient:    &daemonDockerAdapter{dPtr: &dPtr},
+		AuditClient:     &daemonAuditAdapter{dPtr: &dPtr},
+		LocalTaintCache: nil, // Read live in-memory d.taint directly via daemonTaintAdapter without stale caching.
 		IsDaemonKilled: func() bool {
 			if cur := dPtr.Load(); cur != nil {
 				return cur.IsKilled()
@@ -410,20 +420,88 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	cfg.Daemon.Listen = ln.Addr().String()
 
-	var ipcClient *ipc.Client
+	var (
+		ipcClient       *ipc.Client
+		auditClient     proxy.AuditClient
+		localTaintCache *taint.LocalTaintCache
+		daemonKilled    atomic.Bool
+		isDaemonKilled  func() bool
+		subCancel       context.CancelFunc
+		subDone         chan struct{}
+	)
 	if !standalone {
 		dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		c, derr := ipc.Dial(dialCtx, stateDir)
 		cancel()
 		if derr == nil {
 			pingCtx, pcancel := context.WithTimeout(ctx, 1*time.Second)
-			if _, perr := c.Ping(pingCtx); perr == nil {
+			presp, perr := c.Ping(pingCtx)
+			pcancel()
+			if perr == nil {
 				ipcClient = c
 				defer func() { _ = ipcClient.Close() }()
+				if presp != nil && presp.Killed {
+					daemonKilled.Store(true)
+				}
+				auditClient = proxy.NewIPCAuditClient(ipcClient)
+				localTaintCache = taint.NewLocalTaintCache()
+
+				var sctx context.Context
+				sctx, subCancel = context.WithCancel(ctx)
+				if eventsCh, subErrCh, serr := ipcClient.Subscribe(sctx); serr == nil {
+					isDaemonKilled = func() bool {
+						return daemonKilled.Load()
+					}
+					subDone = make(chan struct{})
+					go func() {
+						defer close(subDone)
+						for eventsCh != nil || subErrCh != nil {
+							select {
+							case ev, ok := <-eventsCh:
+								if !ok {
+									eventsCh = nil
+									continue
+								}
+								switch ev.Event {
+								case ipc.EventKill:
+									daemonKilled.Store(true)
+								case ipc.EventTaintUpdated:
+									if localTaintCache != nil && ev.TaintState != nil {
+										sid := ev.TaintState.SessionID
+										if sid == "" {
+											sid = ev.SessionID
+										}
+										localTaintCache.ApplyUpdate(taint.Snapshot{
+											SessionID:    sid,
+											TaintFlags:   ev.TaintState.TaintFlags,
+											ActiveTaints: append([]string(nil), ev.TaintState.ActiveTaints...),
+											TaintEpoch:   ev.TaintState.TaintEpoch,
+											TaintReason:  ev.TaintState.TaintReason,
+										})
+									}
+								}
+							case _, ok := <-subErrCh:
+								if !ok {
+									subErrCh = nil
+									continue
+								}
+							case <-sctx.Done():
+								return
+							}
+						}
+					}()
+				}
+				defer func() {
+					if subCancel != nil {
+						subCancel()
+					}
+					if subDone != nil {
+						<-subDone
+					}
+				}()
 			} else {
 				_ = c.Close()
 			}
-			pcancel()
 		}
 	}
 
@@ -440,12 +518,15 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 
 	handler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
-		Config:       cfg,
-		StateDir:     stateDir,
-		Standalone:   standalone,
-		StrictDaemon: effectiveStrict,
-		IPCClient:    ipcClient,
-		PinStore:     pinStore,
+		Config:          cfg,
+		StateDir:        stateDir,
+		Standalone:      standalone,
+		StrictDaemon:    effectiveStrict,
+		IsDaemonKilled:  isDaemonKilled,
+		IPCClient:       ipcClient,
+		PinStore:        pinStore,
+		AuditClient:     auditClient,
+		LocalTaintCache: localTaintCache,
 	})
 
 	srv := &http.Server{
@@ -825,6 +906,265 @@ func runScan(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printAuditUsage(stderr)
+		return 2
+	}
+
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "-h", "--help", "help":
+		if sub == "help" && len(rest) > 0 {
+			switch rest[0] {
+			case "export":
+				return runAuditExport(ctx, []string{"--help"}, stdout, stderr)
+			case "verify":
+				return runAuditVerify(ctx, []string{"--help"}, stdout, stderr)
+			default:
+				fmt.Fprintf(stderr, "mcp-guard audit help: unknown subcommand %q\n\n", rest[0])
+				printAuditUsage(stderr)
+				return 2
+			}
+		}
+		printAuditUsage(stdout)
+		return 0
+	case "export":
+		return runAuditExport(ctx, rest, stdout, stderr)
+	case "verify":
+		return runAuditVerify(ctx, rest, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "mcp-guard audit: unknown subcommand %q\n\n", sub)
+		printAuditUsage(stderr)
+		return 2
+	}
+}
+
+func printAuditUsage(w io.Writer) {
+	fmt.Fprint(w, `Usage: mcp-guard audit <subcommand> [flags]
+
+Subcommands:
+  export    Stream the SQLite WAL audit ledger to a JSONL file
+  verify    Verify hash-chain integrity of an audit SQLite DB or JSONL export
+
+Run "mcp-guard audit <subcommand> --help" for subcommand flags.
+`)
+}
+
+func resolveAuditDBPath(dbFlag, stateDirFlag, configPath string) (string, error) {
+	if strings.TrimSpace(dbFlag) != "" {
+		return filepath.Clean(dbFlag), nil
+	}
+	cfg, err := loadConfigOrDefault(configPath)
+	if err != nil {
+		return "", err
+	}
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	if err != nil {
+		return "", err
+	}
+	return config.ResolveSQLitePath(cfg, stateDir)
+}
+
+func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("audit export", flag.ContinueOnError)
+	var (
+		jsonlPath    string
+		dbPathFlag   string
+		stateDirFlag string
+		configPath   string
+	)
+	fs.StringVar(&jsonlPath, "jsonl", "", "Output JSONL file path (required)")
+	fs.StringVar(&dbPathFlag, "db", "", "Path to SQLite audit ledger database")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard audit export --jsonl <path> [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp-guard audit export: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	jsonlPath = strings.TrimSpace(jsonlPath)
+	if jsonlPath == "" {
+		fmt.Fprintln(stderr, "mcp-guard audit export: missing required --jsonl <path>")
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard audit export --jsonl <path> [flags]", fs))
+		return 2
+	}
+	jsonlPath = filepath.Clean(jsonlPath)
+
+	dbPath, err := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: %v\n", err)
+		return 1
+	}
+
+	st, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: %v\n", err)
+		return 1
+	}
+	defer func() { _ = st.Close() }()
+
+	parentDir := filepath.Dir(jsonlPath)
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: create output dir: %v\n", err)
+		return 1
+	}
+
+	tmpFile, err := os.CreateTemp(parentDir, ".audit-export-*.jsonl.tmp")
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: create temp file: %v\n", err)
+		return 1
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: chmod temp file: %v\n", err)
+		return 1
+	}
+
+	bw := bufio.NewWriter(tmpFile)
+	res, err := store.ExportAuditJSONL(ctx, st, bw)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: %v\n", err)
+		return 1
+	}
+	if err := bw.Flush(); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: flush output: %v\n", err)
+		return 1
+	}
+	if err := tmpFile.Close(); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: close temp file: %v\n", err)
+		return 1
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: chmod temp file: %v\n", err)
+		return 1
+	}
+	if err := os.Rename(tmpPath, jsonlPath); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: rename output file: %v\n", err)
+		return 1
+	}
+	committed = true
+
+	out, err := json.Marshal(struct {
+		Exported int64  `json:"exported"`
+		TailSeq  int64  `json:"tail_seq"`
+		TailHash string `json:"tail_hash"`
+	}{
+		Exported: res.Count,
+		TailSeq:  res.TailSeq,
+		TailHash: res.TailHash,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit export: marshal summary: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, string(out))
+	return 0
+}
+
+func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
+	var (
+		dbPathFlag   string
+		jsonlPath    string
+		stateDirFlag string
+		configPath   string
+	)
+	fs.StringVar(&dbPathFlag, "db", "", "Path to SQLite audit ledger database")
+	fs.StringVar(&jsonlPath, "jsonl", "", "Path to exported audit JSONL file")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard audit verify [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp-guard audit verify: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	if (visited["db"] && visited["jsonl"]) || (strings.TrimSpace(dbPathFlag) != "" && strings.TrimSpace(jsonlPath) != "") {
+		fmt.Fprintln(stderr, "mcp-guard audit verify: --db and --jsonl cannot be used together")
+		return 2
+	}
+	if visited["jsonl"] && strings.TrimSpace(jsonlPath) == "" {
+		fmt.Fprintln(stderr, "mcp-guard audit verify: --jsonl path cannot be empty")
+		return 2
+	}
+	if visited["db"] && strings.TrimSpace(dbPathFlag) == "" {
+		fmt.Fprintln(stderr, "mcp-guard audit verify: --db path cannot be empty")
+		return 2
+	}
+
+	var (
+		res store.AuditVerifyResult
+		err error
+	)
+	if strings.TrimSpace(jsonlPath) != "" {
+		f, oerr := os.Open(filepath.Clean(jsonlPath))
+		if oerr != nil {
+			fmt.Fprintf(stderr, "mcp-guard audit verify: %v\n", oerr)
+			return 1
+		}
+		defer func() { _ = f.Close() }()
+		res, err = store.VerifyAuditJSONL(f)
+	} else {
+		dbPath, derr := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath)
+		if derr != nil {
+			fmt.Fprintf(stderr, "mcp-guard audit verify: %v\n", derr)
+			return 1
+		}
+		st, oerr := store.OpenReadOnly(dbPath)
+		if oerr != nil {
+			fmt.Fprintf(stderr, "mcp-guard audit verify: %v\n", oerr)
+			return 1
+		}
+		defer func() { _ = st.Close() }()
+		res, err = store.VerifyAuditDB(ctx, st)
+	}
+
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit verify: FAILED: %v\n", err)
+		return 1
+	}
+
+	out, merr := json.Marshal(struct {
+		Status   string `json:"status"`
+		Valid    bool   `json:"valid"`
+		Count    int64  `json:"count"`
+		TailSeq  int64  `json:"tail_seq"`
+		TailHash string `json:"tail_hash"`
+	}{
+		Status:   "ok",
+		Valid:    res.Valid,
+		Count:    res.Count,
+		TailSeq:  res.TailSeq,
+		TailHash: res.TailHash,
+	})
+	if merr != nil {
+		fmt.Fprintf(stderr, "mcp-guard audit verify: marshal summary: %v\n", merr)
+		return 1
+	}
+	fmt.Fprintln(stdout, string(out))
+	return 0
+}
+
 type daemonPinStoreAdapter struct {
 	dPtr *atomic.Pointer[daemon.Daemon]
 }
@@ -925,6 +1265,27 @@ func (a *daemonDockerAdapter) ExecDockerSandbox(ctx context.Context, sessionID, 
 		return nil, ipc.ErrUnavailable
 	}
 	return d.ExecDockerSandbox(ctx, sessionID, serverID, req)
+}
+
+type daemonAuditAdapter struct {
+	dPtr *atomic.Pointer[daemon.Daemon]
+}
+
+func (a *daemonAuditAdapter) RecordAudit(ctx context.Context, rec ipc.AuditRecord, sync bool) error {
+	d := a.dPtr.Load()
+	if d == nil {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrControlPlaneUnavailable,
+			Message: "daemon control plane unavailable",
+		}
+	}
+	if _, _, err := d.RecordAudit(ctx, rec, sync); err != nil {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrAuditLedgerUnavailable,
+			Message: err.Error(),
+		}
+	}
+	return nil
 }
 
 func ipcTaintStateToPolicy(st ipc.TaintState) policy.TaintState {
@@ -1049,6 +1410,7 @@ func openURLInBrowser(rawURL string) error {
 	default:
 		cmd = exec.Command("xdg-open", rawURL)
 	}
+	configureNoWindowCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
