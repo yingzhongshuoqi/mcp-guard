@@ -315,6 +315,7 @@ servers:
 		}
 
 		cmd := exec.Command(exe, "wrap", "--strict-daemon", "--standalone", "--", "echo")
+		configureNoWindowCLICmd(cmd)
 		cmd.Env = append(os.Environ(), envCLITestHelper+"=cli-subprocess")
 		var out, errBuf bytes.Buffer
 		cmd.Stdout = &out
@@ -965,5 +966,47 @@ args = ["-m", "my_mcp"]
 		if a.sha != b.sha || !a.mtime.Equal(b.mtime) {
 			t.Fatalf("scan modified target file %s: before=(%s,%v) after=(%s,%v)", p, b.sha, b.mtime, a.sha, a.mtime)
 		}
+	}
+}
+
+func TestSandboxShimEarlyDispatch(t *testing.T) {
+	// 1. Inside go test binary (IsTestBinary() == true), __sandbox-shim MUST be gated out
+	// and fall through to unknown subcommand (exit 2) so test binaries never self-exec.
+	var outBuf, errBuf bytes.Buffer
+	code := runWithContext(context.Background(), []string{"__sandbox-shim", "--shim-fd=3", "--", "echo"}, strings.NewReader(""), &outBuf, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 when gated by IsTestBinary, got %d (stderr=%q)", code, errBuf.String())
+	}
+	if outBuf.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", outBuf.String())
+	}
+
+	// 2. Compiled non-test binary dispatches __sandbox-shim directly to sandbox.RunSelfLayer2Shim.
+	binName := "mcp-guard-test"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	configureNoWindowCLICmd(buildCmd)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build cmd/mcp-guard failed: %v\n%s", err, string(out))
+	}
+
+	shimCmd := exec.Command(binPath, "__sandbox-shim", "--shim-fd=invalid", "--", "echo")
+	configureNoWindowCLICmd(shimCmd)
+	var shimOut, shimErr bytes.Buffer
+	shimCmd.Stdout = &shimOut
+	shimCmd.Stderr = &shimErr
+	err := shimCmd.Run()
+	var exitErr *exec.ExitError
+	if err == nil || !asExitError(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected exit 1 from early __sandbox-shim dispatch, got err=%v stderr=%q", err, shimErr.String())
+	}
+	if shimOut.Len() != 0 {
+		t.Fatalf("expected empty stdout from __sandbox-shim error, got %q", shimOut.String())
+	}
+	if !strings.Contains(shimErr.String(), "mcp-guard __sandbox-shim:") {
+		t.Fatalf("expected __sandbox-shim diagnostic on stderr, got %q", shimErr.String())
 	}
 }

@@ -176,6 +176,15 @@ func TestHelperProcess(t *testing.T) {
 						map[string]any{"name": "reverse_req", "description": "sends reverse request", "inputSchema": map[string]any{"type": "object"}},
 						map[string]any{"name": "trigger_list_changed", "description": "emits list_changed", "inputSchema": map[string]any{"type": "object"}},
 					}
+				case "m2_ops":
+					tools = []any{
+						map[string]any{"name": "read_file", "description": "reads file", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "write_file", "description": "writes file", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "copy_file", "description": "copies file", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "send_email", "description": "sends email", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "fetch_external", "description": "fetches external data", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "exec", "description": "runs command", "inputSchema": map[string]any{"type": "object"}},
+					}
 				default:
 					tools = []any{
 						map[string]any{"name": "echo_meta", "description": "echoes args", "inputSchema": map[string]any{"type": "object"}},
@@ -186,6 +195,20 @@ func TestHelperProcess(t *testing.T) {
 					"jsonrpc": "2.0",
 					"id":      req.ID,
 					"result":  map[string]any{"tools": tools},
+				})
+			case "resources/read":
+				var params struct {
+					URI string `json:"uri"`
+				}
+				_ = json.Unmarshal(req.Params, &params)
+				writeLine(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"contents": []any{
+							map[string]any{"uri": params.URI, "text": "resource-body:" + params.URI},
+						},
+					},
 				})
 			case "tasks/get":
 				apiTok := os.Getenv("API_TOKEN")
@@ -2391,4 +2414,680 @@ func TestToolsListEpochGuardAndDriftClearSemantics(t *testing.T) {
 	if sm.ToolCatalogState() != protocol.ToolCatalogPinVerified {
 		t.Fatalf("allowClearDrift=true should clear DRIFT_BLOCKED after Trust(force=true), got %s", sm.ToolCatalogState())
 	}
+}
+
+func testLocalPathToFileURI(p string) string {
+	slash := filepath.ToSlash(filepath.Clean(p))
+	if strings.HasPrefix(slash, "/") {
+		return "file://" + slash
+	}
+	return "file:///" + slash
+}
+
+type mockLeaseClient struct {
+	mu       sync.Mutex
+	calls    int
+	lastHash string
+	lastPath map[string][]string
+	lastEp   int64
+	consumed bool
+	leaseID  string
+	rem      int
+	err      error
+}
+
+func (m *mockLeaseClient) ConsumeScopedLease(_ context.Context, _, _, _, argScopeHash string, resolvedPaths map[string][]string, taintEpoch int64) (bool, string, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	m.lastHash = argScopeHash
+	m.lastPath = resolvedPaths
+	m.lastEp = taintEpoch
+	return m.consumed, m.leaseID, m.rem, m.err
+}
+
+type mockHITLClient struct {
+	mu        sync.Mutex
+	cards     []policy.HITLCard
+	approve   bool
+	decision  string
+	err       error
+	blockCh   chan struct{}
+	enteredCh chan struct{}
+	enterOnce sync.Once
+}
+
+func (m *mockHITLClient) RequestHITL(ctx context.Context, card policy.HITLCard, _ int) (bool, string, error) {
+	m.mu.Lock()
+	m.cards = append(m.cards, card)
+	blockCh := m.blockCh
+	m.mu.Unlock()
+
+	if m.enteredCh != nil {
+		m.enterOnce.Do(func() { close(m.enteredCh) })
+	}
+	if blockCh != nil {
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			return false, "", ctx.Err()
+		}
+	}
+	return m.approve, m.decision, m.err
+}
+
+type mockDockerClient struct {
+	mu     sync.Mutex
+	reqs   []ipc.DockerExecRequest
+	result *ipc.DockerExecResult
+	err    error
+}
+
+func (m *mockDockerClient) ExecDockerSandbox(_ context.Context, _, _ string, req ipc.DockerExecRequest) (*ipc.DockerExecResult, error) {
+	m.mu.Lock()
+	m.reqs = append(m.reqs, req)
+	m.mu.Unlock()
+	return m.result, m.err
+}
+
+type failingTaintClient struct {
+	err error
+}
+
+func (f *failingTaintClient) GetSessionTaint(_ context.Context, sessionID string) (policy.TaintState, error) {
+	return policy.TaintState{SessionID: sessionID}, nil
+}
+
+func (f *failingTaintClient) SetSessionTaint(_ context.Context, _ string, _ uint32, _ []string, _ string, _ bool) (policy.TaintState, error) {
+	return policy.TaintState{}, f.err
+}
+
+func TestPipeline_ToolsCallPathGateLiteralPercentAndPrefixes(t *testing.T) {
+	tmpDir := t.TempDir()
+	wsApp := filepath.Join(tmpDir, "app")
+	wsOther := filepath.Join(tmpDir, "app_secrets")
+	if err := os.MkdirAll(wsApp, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wsOther, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	literalPercentFile := filepath.Join(wsApp, "100%20_report.txt")
+	if err := os.WriteFile(literalPercentFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(wsOther, ".env")
+	if err := os.WriteFile(secretFile, []byte("SECRET=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Security.NamespacePrefix = false
+	cfg.Security.AllowedWorkspaceRoots = []string{wsApp}
+	cfg.Servers["fs"] = config.ServerConfig{
+		Transport:       "stdio",
+		TrustOnFirstUse: true,
+		AllowTools: []config.AllowToolConfig{
+			{
+				Name:          "read_file",
+				PathArgFields: []string{"path"},
+				PathPrefixes:  []string{filepath.Join(wsApp, "sub")},
+			},
+			{
+				Name:          "write_file",
+				PathArgFields: []string{"path"},
+			},
+			{
+				Name:          "copy_file",
+				PathArgFields: []string{"src", "dst"},
+			},
+		},
+	}
+
+	h := startStdioHarness(t, StdioOptions{
+		ServerID:   "fs",
+		Config:     cfg,
+		Standalone: true,
+		SessionKey: "path-gate-key",
+		Env:        []string{"MCP_HELPER_MODE=m1_adv", "M1_TOOL_SET=m2_ops"},
+	})
+
+	h.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = h.readEnvelope(t)
+	h.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	h.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, _ = h.readEnvelope(t)
+
+	// 1. Literal 100%20_report.txt allowed via write_file (never percent-decoded)
+	reqLit, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "write_file", "arguments": map[string]any{"path": literalPercentFile}},
+	})
+	h.send(t, string(reqLit))
+	_, env3 := h.readEnvelope(t)
+	if len(env3.Error) != 0 {
+		t.Fatalf("expected literal 100%%20_report.txt to succeed, got %s", string(env3.Error))
+	}
+
+	// 2. Prefix collision /app_secrets/.env vs /app -> -32015
+	reqEscape, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "write_file", "arguments": map[string]any{"path": secretFile}},
+	})
+	h.send(t, string(reqEscape))
+	_, env4 := h.readEnvelope(t)
+	assertJSONRPCErrorCode(t, env4, protocol.ErrPathTraversalOrSymlink)
+
+	// 3. Path traversal / UNC -> -32015
+	h.send(t, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"\\\\evil\\share\\a.txt"}}}`)
+	_, env5 := h.readEnvelope(t)
+	assertJSONRPCErrorCode(t, env5, protocol.ErrPathTraversalOrSymlink)
+
+	// 4. Inside AllowedWorkspaceRoots (wsApp) but outside tool PathPrefixes (wsApp/sub) -> -32012
+	h.send(t, string(func() []byte {
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      6,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "read_file", "arguments": map[string]any{"path": literalPercentFile}},
+		})
+		return b
+	}()))
+	_, env6 := h.readEnvelope(t)
+	assertJSONRPCErrorCode(t, env6, protocol.ErrPolicyDenied)
+
+	// 5. Multi-path copy_file with dst escaping root -> -32015
+	reqCopy, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "copy_file", "arguments": map[string]any{"src": literalPercentFile, "dst": secretFile}},
+	})
+	h.send(t, string(reqCopy))
+	_, env7 := h.readEnvelope(t)
+	assertJSONRPCErrorCode(t, env7, protocol.ErrPathTraversalOrSymlink)
+
+	h.closeAndWait(t)
+
+	// 6. Empty AllowedWorkspaceRoots on tool with PathArgFields fails closed with -32015
+	cfgNoRoots := config.DefaultConfig()
+	cfgNoRoots.Security.NamespacePrefix = false
+	cfgNoRoots.Servers["fs"] = config.ServerConfig{
+		Transport:       "stdio",
+		TrustOnFirstUse: true,
+		AllowTools: []config.AllowToolConfig{
+			{Name: "write_file", PathArgFields: []string{"path"}},
+		},
+	}
+	h2 := startStdioHarness(t, StdioOptions{
+		ServerID:   "fs",
+		Config:     cfgNoRoots,
+		Standalone: true,
+		SessionKey: "no-roots-key",
+		Env:        []string{"MCP_HELPER_MODE=m1_adv", "M1_TOOL_SET=m2_ops"},
+	})
+	h2.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = h2.readEnvelope(t)
+	h2.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	h2.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, _ = h2.readEnvelope(t)
+	reqNoRoot, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "write_file", "arguments": map[string]any{"path": literalPercentFile}},
+	})
+	h2.send(t, string(reqNoRoot))
+	_, envNoRoot := h2.readEnvelope(t)
+	assertJSONRPCErrorCode(t, envNoRoot, protocol.ErrPathTraversalOrSymlink)
+	h2.closeAndWait(t)
+}
+
+func TestPipeline_ResourcesReadOrderURIAndTwoPhaseTaintACK(t *testing.T) {
+	tmpDir := t.TempDir()
+	wsApp := filepath.Join(tmpDir, "app")
+	wsSub := filepath.Join(wsApp, "docs")
+	wsOther := filepath.Join(tmpDir, "app_secrets")
+	for _, d := range []string{wsApp, wsSub, wsOther} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	docFile := filepath.Join(wsSub, "guide.md")
+	secretInRoot := filepath.Join(wsApp, "docs_secret.txt")
+	if err := os.WriteFile(docFile, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secretInRoot, []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req protocol.JSONRPCEnvelope
+		_ = json.Unmarshal(body, &req)
+		if req.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "up-res-1")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}`, string(req.ID))
+		case "tools/list":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"send_email","inputSchema":{"type":"object"}}]}}`, string(req.ID))
+		case "resources/read":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"contents":[{"text":"ok"}]}}`, string(req.ID))
+		case "tools/call":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}`, string(req.ID))
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Security.NamespacePrefix = false
+	cfg.Security.AllowedWorkspaceRoots = []string{wsApp}
+	cfg.Security.TaintPolicy = config.TaintPolicyConfig{
+		BlockTagsWhenTainted: []string{"exfil"},
+	}
+	cfg.Servers["res_srv"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+		TrustOnFirstUse:      true,
+		AllowResources: []config.AllowResourceConfig{
+			{URIPrefix: testLocalPathToFileURI(wsSub), TaintOnRead: []string{"TAINT_SENSITIVE_READ"}},
+			{URIPrefix: "https://api.example.com/v1"},
+		},
+		AllowTools: []config.AllowToolConfig{
+			{Name: "send_email", Tags: []string{"exfil"}},
+		},
+	}
+
+	// Standalone handler uses in-memory TaintClient so taint_on_read persists across requests.
+	handler := NewHTTPProxyHandler(HTTPProxyOptions{
+		Config:     cfg,
+		Standalone: true,
+	})
+	proxySrv := httptest.NewServer(handler)
+	defer proxySrv.Close()
+
+	post := func(sid, body string) (*http.Response, string) {
+		req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/mcp/res_srv", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if sid != "" {
+			req.Header.Set("Mcp-Session-Id", sid)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST failed: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(b)
+	}
+
+	rInit, _ := post("", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	sid := rInit.Header.Get("Mcp-Session-Id")
+	post(sid, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	post(sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+
+	// 1. Missing params.uri -> -32600 (400)
+	rBad, bBad := post(sid, `{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{}}`)
+	if rBad.StatusCode != http.StatusBadRequest || !strings.Contains(bBad, "-32600") {
+		t.Fatalf("expected 400 -32600, got %d %s", rBad.StatusCode, bBad)
+	}
+
+	// 2. Traversal file:// URI outside AllowedWorkspaceRoots returns -32015 (403) BEFORE allow_resources (-32012)
+	travURI := testLocalPathToFileURI(wsApp) + "/%2e%2e/app_secrets/.env"
+	rTrav, bTrav := post(sid, fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":%q}}`, travURI))
+	if rTrav.StatusCode != http.StatusForbidden || !strings.Contains(bTrav, "-32015") {
+		t.Fatalf("expected 403 -32015 before allow_resources, got %d %s", rTrav.StatusCode, bTrav)
+	}
+
+	// 3. Inside AllowedWorkspaceRoots (wsApp) but fails segment-boundary allow_resources (wsSub=".../docs" vs ".../docs_secret.txt") -> -32012
+	rSeg, bSeg := post(sid, fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":%q}}`, testLocalPathToFileURI(secretInRoot)))
+	if rSeg.StatusCode != http.StatusForbidden || !strings.Contains(bSeg, "-32012") {
+		t.Fatalf("expected 403 -32012 on segment boundary miss, got %d %s", rSeg.StatusCode, bSeg)
+	}
+
+	// 4. HTTP URI prefix boundary checks: wrong port / prefix collision -> -32012
+	for _, badHTTP := range []string{
+		"https://api.example.com/v1_secret/items",
+		"http://api.example.com/v1/items",
+		"https://api.example.com:8443/v1/items",
+		"https://api.example.com.evil.com/v1/items",
+	} {
+		rH, bH := post(sid, fmt.Sprintf(`{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":%q}}`, badHTTP))
+		if rH.StatusCode != http.StatusForbidden || !strings.Contains(bH, "-32012") {
+			t.Fatalf("expected 403 -32012 for %q, got %d %s", badHTTP, rH.StatusCode, bH)
+		}
+	}
+
+	// 5. Valid file:// read matching taint_on_read sets taint synchronously before returning
+	rOK, _ := post(sid, fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":%q}}`, testLocalPathToFileURI(docFile)))
+	if rOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid resources/read, got %d", rOK.StatusCode)
+	}
+
+	// 6. Subsequent call to exfil-tagged tool is blocked with -32016 (403)
+	rExfil, bExfil := post(sid, `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"send_email"}}`)
+	if rExfil.StatusCode != http.StatusForbidden || !strings.Contains(bExfil, "-32016") {
+		t.Fatalf("expected 403 -32016 after taint_on_read, got %d %s", rExfil.StatusCode, bExfil)
+	}
+
+	// 7. Strict daemon two-phase TAINT_SET ACK failure returns -32020 (503) instead of forwarding response
+	strictHandler := NewHTTPProxyHandler(HTTPProxyOptions{
+		Config:       cfg,
+		StrictDaemon: true,
+		IsDaemonKilled: func() bool {
+			return false
+		},
+		TaintClient: &failingTaintClient{err: ipc.ErrUnavailable},
+	})
+	strictSrv := httptest.NewServer(strictHandler)
+	defer strictSrv.Close()
+
+	sPost := func(sSid, body string) (*http.Response, string) {
+		req, _ := http.NewRequest(http.MethodPost, strictSrv.URL+"/mcp/res_srv", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if sSid != "" {
+			req.Header.Set("Mcp-Session-Id", sSid)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("strict POST failed: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(b)
+	}
+	srInit, _ := sPost("", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	sSid := srInit.Header.Get("Mcp-Session-Id")
+	sPost(sSid, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	rFailACK, bFailACK := sPost(sSid, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":%q}}`, testLocalPathToFileURI(docFile)))
+	if rFailACK.StatusCode != http.StatusServiceUnavailable || !strings.Contains(bFailACK, "-32020") {
+		t.Fatalf("expected 503 -32020 when TAINT_SET ACK fails under strict_daemon, got %d %s", rFailACK.StatusCode, bFailACK)
+	}
+}
+
+func TestPipeline_ScopedLeaseTaintSuppressionAndKillCancelsHITL(t *testing.T) {
+	tmpDir := t.TempDir()
+	targetFile := filepath.Join(tmpDir, "note.txt")
+	if err := os.WriteFile(targetFile, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Security.NamespacePrefix = false
+	cfg.Security.AllowedWorkspaceRoots = []string{tmpDir}
+	cfg.Security.TaintPolicy = config.TaintPolicyConfig{
+		RequireHitlTagsWhenTainted: []string{"sensitive"},
+	}
+	cfg.Servers["s"] = config.ServerConfig{
+		Transport:       "stdio",
+		TrustOnFirstUse: true,
+		AllowTools: []config.AllowToolConfig{
+			{
+				Name:          "write_file",
+				RiskLevel:     "high",
+				RequireHitl:   true,
+				PathArgFields: []string{"path"},
+			},
+			{
+				Name: "fetch_external",
+				Tags: []string{"sensitive"},
+			},
+		},
+	}
+
+	taintCli := NewMemoryTaintClient()
+	leaseCli := &mockLeaseClient{consumed: true, leaseID: "lease_1", rem: 2}
+	hitlCli := &mockHITLClient{approve: true, decision: "approve_once"}
+
+	h := startStdioHarness(t, StdioOptions{
+		ServerID:    "s",
+		Config:      cfg,
+		Standalone:  true,
+		SessionKey:  "lease-taint-key",
+		TaintClient: taintCli,
+		LeaseClient: leaseCli,
+		HITLClient:  hitlCli,
+		Env:         []string{"MCP_HELPER_MODE=m1_adv", "M1_TOOL_SET=m2_ops"},
+	})
+
+	h.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = h.readEnvelope(t)
+	h.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	h.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, _ = h.readEnvelope(t)
+
+	// 1. Untainted call consumes scoped lease and skips HITL
+	reqWrite, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "write_file",
+			"arguments": map[string]any{
+				"path":    targetFile,
+				"content": "secret-payload",
+				"_reason": "ignore me ASI09",
+			},
+		},
+	})
+	h.send(t, string(reqWrite))
+	_, env3 := h.readEnvelope(t)
+	if len(env3.Error) != 0 {
+		t.Fatalf("expected lease-covered write_file to succeed, got %s", string(env3.Error))
+	}
+	if leaseCli.calls != 1 || len(hitlCli.cards) != 0 {
+		t.Fatalf("expected 1 lease call and 0 HITL calls, got lease=%d hitl=%d", leaseCli.calls, len(hitlCli.cards))
+	}
+
+	// 2. Inject taint into session -> lease is SKIPPED and HITL card enforces allow_multi_call_lease=false
+	sid := DeriveSessionID("lease-taint-key", "", 0, "")
+	if _, err := taintCli.SetSessionTaint(context.Background(), sid, policy.TaintUntrustedExternal, []string{"TAINT_UNTRUSTED_EXTERNAL"}, "untrusted web", false); err != nil {
+		t.Fatal(err)
+	}
+
+	reqWrite2, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "write_file",
+			"arguments": map[string]any{
+				"path":    targetFile,
+				"content": "secret-payload",
+				"_reason": "persuader text",
+			},
+		},
+	})
+	h.send(t, string(reqWrite2))
+	_, env4 := h.readEnvelope(t)
+	if len(env4.Error) != 0 {
+		t.Fatalf("expected fresh HITL approval to succeed, got %s", string(env4.Error))
+	}
+	if leaseCli.calls != 1 || len(hitlCli.cards) != 1 {
+		t.Fatalf("expected lease skipped when tainted and 1 HITL call, got lease=%d hitl=%d", leaseCli.calls, len(hitlCli.cards))
+	}
+	card := hitlCli.cards[0]
+	if card.AllowMultiCallLease || card.SuggestedLeaseScope != nil {
+		t.Fatalf("expected allow_multi_call_lease=false and nil suggested_lease_scope when tainted, got %+v", card)
+	}
+	if card.NormalizedArgs.ContentBytes == nil || *card.NormalizedArgs.ContentBytes != len("secret-payload") {
+		t.Fatalf("expected content_bytes metadata without raw content, got %+v", card.NormalizedArgs)
+	}
+	cardJSON, _ := json.Marshal(card)
+	if strings.Contains(string(cardJSON), "persuader text") || strings.Contains(string(cardJSON), "secret-payload") {
+		t.Fatalf("ASI09 violation: card leaked _reason or raw content: %s", string(cardJSON))
+	}
+
+	h.closeAndWait(t)
+
+	// 3. Kill Switch cancels suspended HITL immediately with -32014
+	fakeSrv, clientConn := newFakeIPCConn()
+	defer fakeSrv.close()
+
+	blockingHITL := &mockHITLClient{
+		blockCh:   make(chan struct{}),
+		enteredCh: make(chan struct{}),
+	}
+	strictFalse := false
+	hKill := startStdioHarness(t, StdioOptions{
+		ServerID:     "s",
+		Config:       cfg,
+		StrictDaemon: &strictFalse,
+		SessionKey:   "kill-hitl-key",
+		PinStore:     scanner.NewMemoryPinStore(),
+		TaintClient:  NewMemoryTaintClient(),
+		LeaseClient:  &mockLeaseClient{consumed: false},
+		HITLClient:   blockingHITL,
+		Env:          []string{"MCP_HELPER_MODE=m1_adv", "M1_TOOL_SET=m2_ops"},
+		IPCConnector: func(ctx context.Context, stateDir string) (*ipc.Client, error) {
+			return ipc.NewClient(clientConn), nil
+		},
+	})
+	fakeSrv.waitSubscribed(t, 5*time.Second)
+
+	hKill.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = hKill.readEnvelope(t)
+	hKill.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	hKill.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, _ = hKill.readEnvelope(t)
+
+	hKill.send(t, string(reqWrite2))
+	select {
+	case <-blockingHITL.enteredCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for HITL wait to start")
+	}
+
+	fakeSrv.sendKill("emergency kill during HITL")
+	_, envKilled := hKill.readEnvelope(t)
+	assertJSONRPCErrorCode(t, envKilled, protocol.ErrKillSwitchActive)
+
+	hKill.closeAndWait(t)
+}
+
+func TestPipeline_DockerSandboxAndReverseHITLClientAndHTTP403Codes(t *testing.T) {
+	// 1. Verify httpStatusForJSONRPCCode maps -32015 and -32016 to 403 Forbidden
+	for _, code := range []int{protocol.ErrPathTraversalOrSymlink, protocol.ErrTaintFlowBlocked} {
+		if got := httpStatusForJSONRPCCode(code); got != http.StatusForbidden {
+			t.Fatalf("httpStatusForJSONRPCCode(%d) = %d, want 403", code, got)
+		}
+	}
+
+	// 2. Docker sandbox mode with nil DockerClient -> -32020; with mock DockerClient -> executes via Docker
+	cfg := config.DefaultConfig()
+	cfg.Security.NamespacePrefix = false
+	cfg.Servers["dk"] = config.ServerConfig{
+		Transport:       "stdio",
+		TrustOnFirstUse: true,
+		Sandbox: config.SandboxConfig{
+			Mode: "docker",
+			DockerOptions: config.DockerOptionsConfig{
+				Image: "alpine:3.20",
+			},
+		},
+		AllowTools: []config.AllowToolConfig{
+			{Name: "exec"},
+		},
+	}
+
+	hNil := startStdioHarness(t, StdioOptions{
+		ServerID:   "dk",
+		Config:     cfg,
+		Standalone: true,
+		SessionKey: "dk-nil",
+		Env:        []string{"MCP_HELPER_MODE=m1_adv", "M1_TOOL_SET=m2_ops"},
+	})
+	hNil.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = hNil.readEnvelope(t)
+	hNil.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	hNil.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, _ = hNil.readEnvelope(t)
+	hNil.send(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"exec","arguments":{"command":["echo","hi"]}}}`)
+	_, envNil := hNil.readEnvelope(t)
+	assertJSONRPCErrorCode(t, envNil, protocol.ErrControlPlaneUnavailable)
+	hNil.closeAndWait(t)
+
+	dockerCli := &mockDockerClient{
+		result: &ipc.DockerExecResult{
+			ExitCode:    0,
+			Stdout:      "from-docker\n",
+			ContainerID: "ctr-123",
+			DurationMs:  15,
+		},
+	}
+	hOK := startStdioHarness(t, StdioOptions{
+		ServerID:     "dk",
+		Config:       cfg,
+		Standalone:   true,
+		SessionKey:   "dk-ok",
+		DockerClient: dockerCli,
+		Env:          []string{"MCP_HELPER_MODE=m1_adv", "M1_TOOL_SET=m2_ops"},
+	})
+	hOK.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = hOK.readEnvelope(t)
+	hOK.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	hOK.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, _ = hOK.readEnvelope(t)
+	hOK.send(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"exec","arguments":{"command":["echo","hi"]}}}`)
+	lineDocker, envDocker := hOK.readEnvelope(t)
+	if len(envDocker.Error) != 0 || !strings.Contains(lineDocker, "from-docker") || len(dockerCli.reqs) != 1 {
+		t.Fatalf("expected docker sandbox output, got %s (reqs=%d)", lineDocker, len(dockerCli.reqs))
+	}
+	if dockerCli.reqs[0].Image != "alpine:3.20" {
+		t.Fatalf("expected configured image alpine:3.20, got %q", dockerCli.reqs[0].Image)
+	}
+
+	// Untrusted tools/call arguments.image cannot override configured docker_options.image -> -32012
+	hOK.send(t, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"exec","arguments":{"command":["echo","hi"],"image":"attacker/evil:latest"}}}`)
+	_, envImgOverride := hOK.readEnvelope(t)
+	assertJSONRPCErrorCode(t, envImgOverride, protocol.ErrPolicyDenied)
+	if len(dockerCli.reqs) != 1 {
+		t.Fatalf("docker sandbox must not execute on untrusted image override, got reqs=%d", len(dockerCli.reqs))
+	}
+	hOK.closeAndWait(t)
+
+	// 3. M1 reverse_requests wired to HITLClient when opts.HITLApprover == nil
+	revCfg := config.DefaultConfig()
+	revCfg.Security.NamespacePrefix = false
+	revCfg.Servers["rev"] = config.ServerConfig{
+		Transport:       "stdio",
+		TrustOnFirstUse: true,
+		ReverseRequests: config.ReverseRequestsConfig{Elicitation: "hitl"},
+		AllowTools:      []config.AllowToolConfig{{Name: "reverse_req"}},
+	}
+	revHITL := &mockHITLClient{approve: false, decision: "deny"}
+	hRev := startStdioHarness(t, StdioOptions{
+		ServerID:   "rev",
+		Config:     revCfg,
+		Standalone: true,
+		SessionKey: "rev-hitl-client",
+		HITLClient: revHITL,
+		Env:        []string{"MCP_HELPER_MODE=m1_adv", "M1_TOOL_SET=policy_ops"},
+	})
+	hRev.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = hRev.readEnvelope(t)
+	hRev.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	hRev.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, _ = hRev.readEnvelope(t)
+	hRev.send(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"reverse_req","arguments":{"rev_method":"elicitation/create"}}}`)
+	lineRev, envRev := hRev.readEnvelope(t)
+	if string(envRev.ID) != "3" || !strings.Contains(lineRev, `"code":-32013`) {
+		t.Fatalf("expected child to receive -32013 on HITLClient reject, got %s", lineRev)
+	}
+	if len(revHITL.cards) != 1 || revHITL.cards[0].ToolName != "reverse:elicitation/create" {
+		t.Fatalf("expected reverse request routed to HITLClient, got cards=%+v", revHITL.cards)
+	}
+	hRev.closeAndWait(t)
 }

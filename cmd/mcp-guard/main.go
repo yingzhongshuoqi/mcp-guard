@@ -23,7 +23,10 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
@@ -58,6 +61,14 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	if len(args) == 0 {
 		printTopLevelUsage(stderr)
 		return 2
+	}
+
+	if args[0] == "__sandbox-shim" && !sandbox.IsTestBinary() {
+		if err := sandbox.RunSelfLayer2Shim(args[1:]); err != nil {
+			fmt.Fprintf(stderr, "mcp-guard __sandbox-shim: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	cmd := args[0]
@@ -208,6 +219,10 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		Standalone:   false,
 		StrictDaemon: cfg.Daemon.StrictDaemon,
 		PinStore:     &daemonPinStoreAdapter{dPtr: &dPtr},
+		TaintClient:  &daemonTaintAdapter{dPtr: &dPtr},
+		LeaseClient:  &daemonLeaseAdapter{dPtr: &dPtr},
+		HITLClient:   &daemonHITLAdapter{dPtr: &dPtr},
+		DockerClient: &daemonDockerAdapter{dPtr: &dPtr},
 		IsDaemonKilled: func() bool {
 			if cur := dPtr.Load(); cur != nil {
 				return cur.IsKilled()
@@ -836,6 +851,136 @@ func (a *daemonPinStoreAdapter) List(ctx context.Context, serverID string) ([]sc
 		return nil, ipc.ErrUnavailable
 	}
 	return d.PinStore().List(ctx, serverID)
+}
+
+type daemonTaintAdapter struct {
+	dPtr *atomic.Pointer[daemon.Daemon]
+}
+
+func (a *daemonTaintAdapter) GetSessionTaint(ctx context.Context, sessionID string) (policy.TaintState, error) {
+	d := a.dPtr.Load()
+	if d == nil {
+		return policy.TaintState{}, ipc.ErrUnavailable
+	}
+	st, err := d.GetSessionTaint(ctx, sessionID)
+	if err != nil {
+		return policy.TaintState{}, err
+	}
+	return ipcTaintStateToPolicy(st), nil
+}
+
+func (a *daemonTaintAdapter) SetSessionTaint(ctx context.Context, sessionID string, addFlags uint32, addTaints []string, reason string, clear bool) (policy.TaintState, error) {
+	d := a.dPtr.Load()
+	if d == nil {
+		return policy.TaintState{}, ipc.ErrUnavailable
+	}
+	st, err := d.SetSessionTaint(ctx, sessionID, addFlags, addTaints, reason, clear)
+	if err != nil {
+		return policy.TaintState{}, err
+	}
+	return ipcTaintStateToPolicy(st), nil
+}
+
+type daemonLeaseAdapter struct {
+	dPtr *atomic.Pointer[daemon.Daemon]
+}
+
+func (a *daemonLeaseAdapter) ConsumeScopedLease(ctx context.Context, sessionID, serverID, toolName, argScopeHash string, resolvedPaths map[string][]string, taintEpoch int64) (bool, string, int, error) {
+	d := a.dPtr.Load()
+	if d == nil {
+		return false, "", 0, ipc.ErrUnavailable
+	}
+	return d.ConsumeScopedLease(ctx, sessionID, serverID, toolName, argScopeHash, resolvedPaths, taintEpoch)
+}
+
+type daemonHITLAdapter struct {
+	dPtr *atomic.Pointer[daemon.Daemon]
+}
+
+func (a *daemonHITLAdapter) RequestHITL(ctx context.Context, card policy.HITLCard, timeoutSec int) (bool, string, error) {
+	d := a.dPtr.Load()
+	if d == nil {
+		return false, "", ipc.ErrUnavailable
+	}
+	resp, err := d.RequestHITL(ctx, policyCardToIPC(card), timeoutSec)
+	if resp != nil && (resp.Killed || strings.EqualFold(resp.Decision, "killed")) {
+		return false, "killed", &protocol.ProtocolError{
+			Code:    protocol.ErrKillSwitchActive,
+			Message: "kill switch active",
+		}
+	}
+	if err != nil {
+		return false, "", err
+	}
+	return resp.Approved, resp.Decision, nil
+}
+
+type daemonDockerAdapter struct {
+	dPtr *atomic.Pointer[daemon.Daemon]
+}
+
+func (a *daemonDockerAdapter) ExecDockerSandbox(ctx context.Context, sessionID, serverID string, req ipc.DockerExecRequest) (*ipc.DockerExecResult, error) {
+	d := a.dPtr.Load()
+	if d == nil {
+		return nil, ipc.ErrUnavailable
+	}
+	return d.ExecDockerSandbox(ctx, sessionID, serverID, req)
+}
+
+func ipcTaintStateToPolicy(st ipc.TaintState) policy.TaintState {
+	var active []string
+	if len(st.ActiveTaints) > 0 {
+		active = append([]string(nil), st.ActiveTaints...)
+	}
+	return policy.TaintState{
+		SessionID:    st.SessionID,
+		TaintFlags:   st.TaintFlags,
+		ActiveTaints: active,
+		TaintEpoch:   st.TaintEpoch,
+		TaintReason:  st.TaintReason,
+	}
+}
+
+func policyCardToIPC(c policy.HITLCard) ipc.HITLCard {
+	out := ipc.HITLCard{
+		ApprovalID:          c.ApprovalID,
+		SessionID:           c.SessionID,
+		ServerID:            c.ServerID,
+		ToolName:            c.ToolName,
+		RiskLevel:           c.RiskLevel,
+		TaintEpoch:          c.TaintEpoch,
+		TaintReason:         c.TaintReason,
+		AllowMultiCallLease: c.AllowMultiCallLease,
+		CreatedAtMs:         c.CreatedAtMs,
+		ExpiresAtMs:         c.ExpiresAtMs,
+	}
+	if len(c.ActiveTaints) > 0 {
+		out.ActiveTaints = append([]string(nil), c.ActiveTaints...)
+	}
+	if len(c.NormalizedArgs.ResolvedPaths) > 0 {
+		out.NormalizedArgs.ResolvedPaths = make(map[string][]string, len(c.NormalizedArgs.ResolvedPaths))
+		for k, vals := range c.NormalizedArgs.ResolvedPaths {
+			out.NormalizedArgs.ResolvedPaths[k] = append([]string(nil), vals...)
+		}
+	}
+	if c.NormalizedArgs.ContentBytes != nil {
+		v := *c.NormalizedArgs.ContentBytes
+		out.NormalizedArgs.ContentBytes = &v
+	}
+	out.NormalizedArgs.ContentSHA256 = c.NormalizedArgs.ContentSHA256
+	if len(c.NormalizedArgs.SafeSummary) > 0 {
+		out.NormalizedArgs.SafeSummary = make(map[string]string, len(c.NormalizedArgs.SafeSummary))
+		for k, v := range c.NormalizedArgs.SafeSummary {
+			out.NormalizedArgs.SafeSummary[k] = v
+		}
+	}
+	if len(c.SuggestedLeaseScope) > 0 {
+		out.SuggestedLeaseScope = make(map[string][]string, len(c.SuggestedLeaseScope))
+		for k, vals := range c.SuggestedLeaseScope {
+			out.SuggestedLeaseScope[k] = append([]string(nil), vals...)
+		}
+	}
+	return out
 }
 
 func parseSubcommandFlags(fs *flag.FlagSet, args []string, header string, stdout, stderr io.Writer) (map[string]bool, int, bool) {
