@@ -21,6 +21,7 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
 )
 
 // TaintClient reads and updates per-session taint state.
@@ -49,6 +50,7 @@ type pipelineClients struct {
 	lease  LeaseClient
 	hitl   HITLClient
 	docker DockerClient
+	audit  AuditClient
 }
 
 func resolvePipelineClients(
@@ -58,6 +60,7 @@ func resolvePipelineClients(
 	lease LeaseClient,
 	hitl HITLClient,
 	docker DockerClient,
+	audit AuditClient,
 	approver policy.HITLApprover,
 	hitlTimeoutSec int,
 ) (pipelineClients, policy.HITLApprover) {
@@ -66,6 +69,7 @@ func resolvePipelineClients(
 	c.lease = lease
 	c.hitl = hitl
 	c.docker = docker
+	c.audit = audit
 
 	if !standalone && ipcClient != nil {
 		if c.taint == nil {
@@ -79,6 +83,9 @@ func resolvePipelineClients(
 		}
 		if c.docker == nil {
 			c.docker = NewIPCDockerClient(ipcClient)
+		}
+		if c.audit == nil {
+			c.audit = NewIPCAuditClient(ipcClient)
 		}
 	}
 
@@ -411,28 +418,67 @@ func clonePathMap(in map[string][]string) map[string][]string {
 }
 
 type toolsCallPipelineInput struct {
-	ServerID      string
-	SessionID     string
-	Config        *config.Config
-	Server        config.ServerConfig
-	SM            *protocol.SessionStateMachine
-	NSMapper      *scanner.NamespaceMapper
-	PolicyEngine  *policy.Engine
-	Clients       pipelineClients
-	HITLApprover  policy.HITLApprover
-	HITLRegistry  *hitlCancelRegistry
-	IsKilled      func() bool
-	StrictDaemon  bool
-	Standalone    bool
-	RawItem       []byte
-	RawParams     json.RawMessage
-	RevalidateFn  func(context.Context) error
-	RecheckPinsFn func(context.Context) error
+	ServerID        string
+	SessionID       string
+	Config          *config.Config
+	Server          config.ServerConfig
+	SM              *protocol.SessionStateMachine
+	NSMapper        *scanner.NamespaceMapper
+	PolicyEngine    *policy.Engine
+	Clients         pipelineClients
+	HITLApprover    policy.HITLApprover
+	HITLRegistry    *hitlCancelRegistry
+	ClassifierHook  policy.ClassifierHook
+	LocalTaintCache *taint.LocalTaintCache
+	IsKilled        func() bool
+	StrictDaemon    bool
+	Standalone      bool
+	RequestID       json.RawMessage
+	StartTime       time.Time
+	RawItem         []byte
+	RawParams       json.RawMessage
+	RevalidateFn    func(context.Context) error
+	RecheckPinsFn   func(context.Context) error
 }
 
 type toolsCallPipelineOutput struct {
-	ForwardRaw      []byte
-	SyntheticResult json.RawMessage
+	ForwardRaw         []byte
+	SyntheticResult    json.RawMessage
+	ToolName           string
+	Tags               []string
+	RiskLevel          string
+	Decision           string
+	ArgsSHA256         string
+	TaintFlags         uint32
+	ClassifierTimedOut bool
+	PreAudited         bool
+}
+
+func requiresSyncTaintCheck(riskLevel string, tags []string, taintCfg config.TaintPolicyConfig) bool {
+	risk := strings.ToLower(strings.TrimSpace(riskLevel))
+	if risk == "high" || risk == "critical" {
+		return true
+	}
+	checkSet := make(map[string]struct{}, 3+len(taintCfg.BlockTagsWhenTainted)+len(taintCfg.RequireHitlTagsWhenTainted))
+	checkSet["network_egress"] = struct{}{}
+	checkSet["shell_exec"] = struct{}{}
+	checkSet["write_fs"] = struct{}{}
+	for _, t := range taintCfg.BlockTagsWhenTainted {
+		if trimmed := strings.ToLower(strings.TrimSpace(t)); trimmed != "" {
+			checkSet[trimmed] = struct{}{}
+		}
+	}
+	for _, t := range taintCfg.RequireHitlTagsWhenTainted {
+		if trimmed := strings.ToLower(strings.TrimSpace(t)); trimmed != "" {
+			checkSet[trimmed] = struct{}{}
+		}
+	}
+	for _, tag := range tags {
+		if _, ok := checkSet[strings.ToLower(strings.TrimSpace(tag))]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // executeToolsCallPipeline runs the 7-step serial zero-trust pipeline for tools/call:
@@ -440,14 +486,50 @@ type toolsCallPipelineOutput struct {
 //	Step 1: Kill Switch (-32014)
 //	Step 2: Tool Pin / Poison / Shadow + NamespaceMapper (-32010 / -32012)
 //	Step 3: Session Taint check (-32016 / requireFreshHITL)
-//	Step 4: Default-Deny + Schema + CEL (-32012) + Layer 1 Path Gate (-32015)
+//	Step 4: Default-Deny + Schema + CEL (-32012) + Layer 1 Path Gate (-32015) + 150ms Classifier
 //	Step 5: Scoped Lease atomic consumption (skipped when tainted / requireFreshHITL)
 //	Step 6: Out-of-Band HITL (-32013 / -32014 on Kill Switch)
+//	Pre-Forward Gate: Sync Audit Ledger check (-32019 Fail-Closed)
 //	Step 7: M4 Sandbox Execution (Layer 3 Docker when sandbox.mode == "docker")
 func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (toolsCallPipelineOutput, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	startTime := in.StartTime
+	if startTime.IsZero() {
+		startTime = time.Now()
+	}
+
+	resolvedToolName := "tools/call"
+	resolvedRiskLevel := "low"
+	var resolvedTags []string
+	rawArgsForAudit := in.RawParams
+	var currentTaintFlags uint32
+	var classifierTimedOut bool
+
+	auditFail := func(err error) error {
+		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+		if code != protocol.ErrAuditLedgerUnavailable {
+			recordInboundDenialAudit(
+				ctx,
+				in.Clients.audit,
+				in.Standalone,
+				in.SessionID,
+				in.ServerID,
+				"tools/call",
+				resolvedToolName,
+				rawArgsForAudit,
+				resolvedRiskLevel,
+				currentTaintFlags,
+				classifierTimedOut,
+				in.RequestID,
+				code,
+				startTime,
+			)
+		}
+		return err
+	}
+
 	isKilled := func() bool {
 		if in.SM != nil && in.SM.SessionState() == protocol.SessionStateKilled {
 			return true
@@ -460,101 +542,138 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 
 	// Step 1: Kill Switch (-32014).
 	if isKilled() {
-		return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+		return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrKillSwitchActive,
 			Message: "kill switch active",
-		}
+		})
 	}
 
 	// Step 2: Session lifecycle + Tool Catalog Pin state + Namespace resolution.
 	if in.SM != nil {
 		if in.SM.SessionState() != protocol.SessionStateActive {
 			if err := in.SM.CheckRequestAllowed("tools/call"); err != nil {
-				return toolsCallPipelineOutput{}, err
+				return toolsCallPipelineOutput{}, auditFail(err)
 			}
 		}
 		if in.SM.ToolCatalogState() == protocol.ToolCatalogDriftBlocked {
-			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrRugPullDetected,
 				Message: "tool catalog drift detected",
-			}
+			})
 		}
 		if in.SM.ToolCatalogState() == protocol.ToolCatalogStaleRevalidating {
 			if in.RevalidateFn != nil {
 				if err := in.RevalidateFn(ctx); err != nil {
-					return toolsCallPipelineOutput{}, err
+					return toolsCallPipelineOutput{}, auditFail(err)
 				}
 			}
 		} else if in.SM.ToolCatalogState() == protocol.ToolCatalogUnverified {
 			if in.RecheckPinsFn != nil {
 				if err := in.RecheckPinsFn(ctx); err != nil {
-					return toolsCallPipelineOutput{}, err
+					return toolsCallPipelineOutput{}, auditFail(err)
 				}
 			}
 		}
 		if err := in.SM.CheckRequestAllowed("tools/call"); err != nil {
-			return toolsCallPipelineOutput{}, err
+			return toolsCallPipelineOutput{}, auditFail(err)
 		}
 	}
 
 	if len(bytes.TrimSpace(in.RawParams)) == 0 {
-		return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+		return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrInvalidRequest,
 			Message: "tools/call requires params object",
-		}
+		})
 	}
 	var callParams struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(in.RawParams, &callParams); err != nil || strings.TrimSpace(callParams.Name) == "" {
-		return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+		return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrInvalidRequest,
 			Message: "tools/call requires non-empty params.name",
-		}
+		})
 	}
+	rawArgsForAudit = callParams.Arguments
 
 	rawToolName := callParams.Name
+	resolvedToolName = rawToolName
 	if in.Config != nil && in.Config.Security.NamespacePrefix && in.ServerID != "" {
 		if in.NSMapper == nil {
-			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: tool %q not registered for server %q", callParams.Name, in.ServerID),
-			}
+			})
 		}
 		resolved, ok := in.NSMapper.Resolve(in.ServerID, callParams.Name)
 		if !ok {
-			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: unmapped or forged tool name %q for server %q", callParams.Name, in.ServerID),
-			}
+			})
 		}
 		rawToolName = resolved
+		resolvedToolName = rawToolName
 	}
 
-	// Step 3: Taint Check Hook (-32016 / requireFreshHITL).
-	var taint policy.TaintState
-	if in.Clients.taint != nil {
-		var terr error
-		taint, terr = in.Clients.taint.GetSessionTaint(ctx, in.SessionID)
-		if terr != nil {
-			if in.StrictDaemon && !in.Standalone {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
-					Code:    protocol.ErrControlPlaneUnavailable,
-					Message: fmt.Sprintf("get session taint failed: %v", terr),
-				}
-			}
-			taint = policy.TaintState{SessionID: in.SessionID}
-		}
-	}
-
+	// Step 3: Phase B Two-Phase Taint Check Hook (-32016 / requireFreshHITL).
 	var taintCfg config.TaintPolicyConfig
 	if in.Config != nil {
 		taintCfg = in.Config.Security.TaintPolicy
 	}
+	defaultAction := config.DefaultActionDeny
+	if in.Config != nil && in.Config.Security.DefaultAction != "" {
+		defaultAction = in.Config.Security.DefaultAction
+	}
+
+	preCfg, listed := findAllowToolConfig(in.Server.AllowTools, rawToolName)
+	if listed {
+		resolvedRiskLevel = normalizeAuditRiskLevel(preCfg.RiskLevel)
+		resolvedTags = append([]string(nil), preCfg.Tags...)
+	}
+
+	needSyncTaint := (listed && requiresSyncTaintCheck(preCfg.RiskLevel, preCfg.Tags, taintCfg)) ||
+		(!listed && defaultAction == config.DefaultActionAllow)
+
+	var taintState policy.TaintState
+	if !needSyncTaint && in.LocalTaintCache != nil {
+		if snap, ok := in.LocalTaintCache.Get(in.SessionID); ok {
+			taintState = policy.TaintState{
+				SessionID:    snap.SessionID,
+				TaintFlags:   snap.TaintFlags,
+				ActiveTaints: append([]string(nil), snap.ActiveTaints...),
+				TaintEpoch:   snap.TaintEpoch,
+				TaintReason:  snap.TaintReason,
+			}
+		} else {
+			taintState = policy.TaintState{SessionID: in.SessionID}
+		}
+	} else if in.Clients.taint != nil {
+		var terr error
+		taintState, terr = in.Clients.taint.GetSessionTaint(ctx, in.SessionID)
+		if terr != nil {
+			if in.StrictDaemon && !in.Standalone {
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+					Code:    protocol.ErrControlPlaneUnavailable,
+					Message: fmt.Sprintf("get session taint failed: %v", terr),
+				})
+			}
+			taintState = policy.TaintState{SessionID: in.SessionID}
+		} else if in.LocalTaintCache != nil {
+			in.LocalTaintCache.ApplyUpdate(taint.Snapshot{
+				SessionID:    taintState.SessionID,
+				TaintFlags:   taintState.TaintFlags,
+				ActiveTaints: append([]string(nil), taintState.ActiveTaints...),
+				TaintEpoch:   taintState.TaintEpoch,
+				TaintReason:  taintState.TaintReason,
+			})
+		}
+	}
+	currentTaintFlags = taintState.TaintFlags
 
 	var requireFreshHITL bool
-	if preCfg, listed := findAllowToolConfig(in.Server.AllowTools, rawToolName); listed {
+	if listed {
 		preEval := &policy.EvalResult{
 			Allowed:   true,
 			ServerID:  in.ServerID,
@@ -563,19 +682,19 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			Tags:      preCfg.Tags,
 		}
 		var terr error
-		requireFreshHITL, terr = policy.EvaluateTaintForTool(taint, taintCfg, preEval)
+		requireFreshHITL, terr = policy.EvaluateTaintForTool(taintState, taintCfg, preEval)
 		if terr != nil {
-			return toolsCallPipelineOutput{}, terr
+			return toolsCallPipelineOutput{}, auditFail(terr)
 		}
 	}
 
-	// Step 4: Default-Deny + Schema + CEL (-32012) + Layer 1 Path Pre-Forward Check (-32015).
+	// Step 4: Default-Deny + Schema + CEL (-32012) + Layer 1 Path Pre-Forward Check (-32015) + 150ms Classifier.
 	var evalRes *policy.EvalResult
 	if in.PolicyEngine != nil {
 		var err error
 		evalRes, err = in.PolicyEngine.EvaluateToolCall(ctx, in.ServerID, rawToolName, callParams.Arguments)
 		if err != nil {
-			return toolsCallPipelineOutput{}, err
+			return toolsCallPipelineOutput{}, auditFail(err)
 		}
 	} else {
 		evalRes = &policy.EvalResult{
@@ -585,9 +704,12 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		}
 	}
 
+	resolvedRiskLevel = normalizeAuditRiskLevel(evalRes.RiskLevel)
+	resolvedTags = append([]string(nil), evalRes.Tags...)
+
 	// Re-evaluate taint against full EvalResult so both tag blocks and high/critical risk rules apply.
-	if reqFresh, terr := policy.EvaluateTaintForTool(taint, taintCfg, evalRes); terr != nil {
-		return toolsCallPipelineOutput{}, terr
+	if reqFresh, terr := policy.EvaluateTaintForTool(taintState, taintCfg, evalRes); terr != nil {
+		return toolsCallPipelineOutput{}, auditFail(terr)
 	} else if reqFresh {
 		requireFreshHITL = true
 	}
@@ -600,15 +722,15 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 	var resolvedPaths map[string][]string
 	if len(evalRes.PathArgFields) > 0 {
 		if len(allowedRoots) == 0 {
-			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPathTraversalOrSymlink,
 				Message: "no allowed_workspace_roots configured for path-scoped tool",
-			}
+			})
 		}
 
 		extractedPaths, perr := policy.ExtractPathFields(evalRes.PathArgFields, callParams.Arguments)
 		if perr != nil {
-			return toolsCallPipelineOutput{}, perr
+			return toolsCallPipelineOutput{}, auditFail(perr)
 		}
 
 		fieldNames := make([]string, 0, len(extractedPaths))
@@ -626,19 +748,19 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				cleanPath, _, verr := sandbox.ValidateLocalPath(allowedRoots, rawPath)
 				if verr != nil {
 					code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
-					return toolsCallPipelineOutput{}, &protocol.ProtocolError{Code: code, Message: msg}
+					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
 				}
 				physPath, perr := sandbox.PreForwardCheck(allowedRoots, rawPath)
 				if perr != nil {
 					code, msg := extractProtoErr(perr, protocol.ErrPathTraversalOrSymlink)
-					return toolsCallPipelineOutput{}, &protocol.ProtocolError{Code: code, Message: msg}
+					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
 				}
 				if len(evalRes.PathPrefixes) > 0 {
 					if !matchesAnyPathPrefix(evalRes.PathPrefixes, cleanPath) {
-						return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 							Code:    protocol.ErrPolicyDenied,
 							Message: fmt.Sprintf("policy denied: path %q outside tool path_prefixes", cleanPath),
-						}
+						})
 					}
 				}
 				checked = append(checked, physPath)
@@ -647,19 +769,50 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		}
 	}
 
+	var forceHITL bool
+	decision := "ALLOW"
+	if in.Config != nil && in.Config.Security.ClassifierHook.Enabled && in.ClassifierHook != nil {
+		outcome := policy.EvaluateClassifier(ctx, in.ClassifierHook, in.Config.Security.ClassifierHook.TimeoutMs, policy.ClassifyInput{
+			ServerID:  in.ServerID,
+			SessionID: in.SessionID,
+			ToolName:  rawToolName,
+			RiskLevel: resolvedRiskLevel,
+			Tags:      append([]string(nil), resolvedTags...),
+			Arguments: callParams.Arguments,
+		})
+		if !outcome.Allowed && !outcome.EscalateToHITL {
+			msg := "policy denied by classifier"
+			if strings.TrimSpace(outcome.Reason) != "" {
+				msg = fmt.Sprintf("policy denied by classifier: %s", outcome.Reason)
+			}
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: msg,
+			})
+		}
+		if outcome.EscalateToHITL {
+			forceHITL = true
+			classifierTimedOut = true
+		} else if outcome.AuditDecision == "CLASSIFIER_TIMEOUT" {
+			classifierTimedOut = true
+			decision = "CLASSIFIER_TIMEOUT"
+		}
+	}
+
 	// Step 5: Scoped Lease Atomic Consumption.
 	needsHITL := evalRes.RequireHITL ||
 		strings.EqualFold(evalRes.RiskLevel, "high") ||
 		strings.EqualFold(evalRes.RiskLevel, "critical") ||
-		requireFreshHITL
+		requireFreshHITL ||
+		forceHITL
 
 	leaseConsumed := false
 	if needsHITL {
-		tainted := requireFreshHITL || taint.IsTainted() || len(taint.ActiveTaints) > 0
+		tainted := requireFreshHITL || forceHITL || taintState.IsTainted() || len(taintState.ActiveTaints) > 0
 		if !tainted && in.Clients.lease != nil {
 			_, argScopeHash, serr := policy.CanonicalScopeDescriptor(resolvedPaths)
 			if serr != nil {
-				return toolsCallPipelineOutput{}, serr
+				return toolsCallPipelineOutput{}, auditFail(serr)
 			}
 			consumed, _, _, lerr := in.Clients.lease.ConsumeScopedLease(
 				ctx,
@@ -668,14 +821,14 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				rawToolName,
 				argScopeHash,
 				resolvedPaths,
-				taint.TaintEpoch,
+				taintState.TaintEpoch,
 			)
 			if lerr != nil {
 				if in.StrictDaemon && !in.Standalone {
-					return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 						Code:    protocol.ErrControlPlaneUnavailable,
 						Message: fmt.Sprintf("consume scoped lease failed: %v", lerr),
-					}
+					})
 				}
 			} else if consumed {
 				leaseConsumed = true
@@ -686,20 +839,20 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 	// Step 6: Out-of-Band HITL (-32013 / -32014).
 	if needsHITL && !leaseConsumed {
 		if isKilled() {
-			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrKillSwitchActive,
 				Message: "kill switch active",
-			}
+			})
 		}
 		if in.HITLApprover == nil && in.Clients.hitl == nil {
-			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrHITLTimeoutOrRejected,
 				Message: fmt.Sprintf("tool %q requires HITL approval, but no HITL handler is configured", rawToolName),
-			}
+			})
 		}
 		if in.SM != nil {
 			if serr := in.SM.SetSuspendedHITL(); serr != nil {
-				return toolsCallPipelineOutput{}, serr
+				return toolsCallPipelineOutput{}, auditFail(serr)
 			}
 			defer func() { _ = in.SM.ResumeFromHITL() }()
 		}
@@ -714,21 +867,25 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			ServerID:      in.ServerID,
 			ToolName:      rawToolName,
 			RiskLevel:     evalRes.RiskLevel,
-			Taint:         taint,
+			Taint:         taintState,
 			PathArgFields: evalRes.PathArgFields,
 			ResolvedPaths: resolvedPaths,
 			Arguments:     callParams.Arguments,
 			TTLSec:        hitlTimeoutSec,
 		})
+		if forceHITL {
+			card.AllowMultiCallLease = false
+			card.SuggestedLeaseScope = nil
+		}
 
 		hitlCtx, hitlCancel := context.WithTimeout(ctx, time.Duration(hitlTimeoutSec)*time.Second)
 		regID, alreadyKilled := in.HITLRegistry.register(hitlCancel)
 		if alreadyKilled {
 			hitlCancel()
-			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrKillSwitchActive,
 				Message: "kill switch active",
-			}
+			})
 		}
 		defer func() {
 			in.HITLRegistry.unregister(regID)
@@ -738,10 +895,10 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		if in.HITLApprover != nil {
 			cardBytes, merr := json.Marshal(card)
 			if merr != nil {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrHITLTimeoutOrRejected,
 					Message: fmt.Sprintf("marshal HITL card: %v", merr),
-				}
+				})
 			}
 			approved, aerr := in.HITLApprover.ApproveReverseRequest(hitlCtx, policy.ReverseRequestInfo{
 				ServerID:  in.ServerID,
@@ -750,81 +907,146 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				Params:    cardBytes,
 			})
 			if isKilled() {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrKillSwitchActive,
 					Message: "kill switch active",
-				}
+				})
 			}
 			if aerr != nil || !approved {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrHITLTimeoutOrRejected,
 					Message: fmt.Sprintf("HITL approval rejected or timed out for tool %q", rawToolName),
-				}
+				})
 			}
 		} else {
-			approved, decision, herr := in.Clients.hitl.RequestHITL(hitlCtx, card, hitlTimeoutSec)
-			if strings.EqualFold(decision, "killed") || isKilled() {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			approved, hitlDecision, herr := in.Clients.hitl.RequestHITL(hitlCtx, card, hitlTimeoutSec)
+			if strings.EqualFold(hitlDecision, "killed") || isKilled() {
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrKillSwitchActive,
 					Message: "kill switch active",
-				}
+				})
 			}
 			if pe, ok := protocol.AsProtocolError(herr); ok && pe.Code == protocol.ErrKillSwitchActive {
-				return toolsCallPipelineOutput{}, pe
+				return toolsCallPipelineOutput{}, auditFail(pe)
 			}
 			if herr != nil {
 				if in.StrictDaemon && !in.Standalone && errors.Is(herr, ipc.ErrUnavailable) {
-					return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 						Code:    protocol.ErrControlPlaneUnavailable,
 						Message: fmt.Sprintf("HITL control plane unavailable: %v", herr),
-					}
+					})
 				}
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrHITLTimeoutOrRejected,
 					Message: fmt.Sprintf("HITL approval failed or timed out for tool %q: %v", rawToolName, herr),
-				}
+				})
 			}
 			if !approved {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrHITLTimeoutOrRejected,
 					Message: fmt.Sprintf("HITL approval denied for tool %q", rawToolName),
-				}
+				})
 			}
 		}
+		decision = "HITL_APPROVE"
+	}
+
+	// Pre-Forward Sync Audit Gate (-32019 Fail-Closed BEFORE Step 7 / downstream forwarding).
+	argsSHA256 := sha256Hex(callParams.Arguments)
+	preAudited := false
+	requiresSyncPreAudit := resolvedRiskLevel == "medium" ||
+		resolvedRiskLevel == "high" ||
+		resolvedRiskLevel == "critical" ||
+		decision == "HITL_APPROVE"
+
+	if requiresSyncPreAudit && !in.Standalone && in.Clients.audit != nil {
+		aerr := emitAuditRecord(ctx, in.Clients.audit, in.Standalone, ipc.AuditRecord{
+			SessionID:         in.SessionID,
+			ServerID:          in.ServerID,
+			ToolName:          rawToolName,
+			ArgsSHA256:        argsSHA256,
+			Decision:          decision,
+			ErrorCode:         0,
+			RiskLevel:         resolvedRiskLevel,
+			TaintFlags:        taintState.TaintFlags,
+			LatencyUs:         time.Since(startTime).Microseconds(),
+			ClassifierTimeout: classifierTimedOut,
+			OperationName:     "execute_tool",
+			ToolCallID:        canonicalIDKey(in.RequestID),
+		}, true)
+		if aerr != nil {
+			if pe, ok := protocol.AsProtocolError(aerr); ok && pe.Code == protocol.ErrControlPlaneUnavailable && in.StrictDaemon {
+				return toolsCallPipelineOutput{}, pe
+			}
+			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				Code:    protocol.ErrAuditLedgerUnavailable,
+				Message: fmt.Sprintf("audit ledger unavailable: %v", aerr),
+			}
+		}
+		preAudited = true
 	}
 
 	// Step 7: M4 Sandbox Execution (Docker when sandbox.mode == "docker").
 	if strings.EqualFold(strings.TrimSpace(in.Server.Sandbox.Mode), "docker") {
 		if in.Clients.docker == nil {
-			return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+			err := &protocol.ProtocolError{
 				Code:    protocol.ErrControlPlaneUnavailable,
 				Message: "docker sandbox client unavailable",
 			}
+			if !preAudited {
+				_ = auditFail(err)
+			}
+			return toolsCallPipelineOutput{}, err
 		}
 		if dreq, isDockerCmd, derr := buildDockerExecRequestIfCommand(rawToolName, callParams.Arguments, in.Server, allowedRoots); derr != nil {
+			if !preAudited {
+				_ = auditFail(derr)
+			}
 			return toolsCallPipelineOutput{}, derr
 		} else if isDockerCmd {
 			dres, execErr := in.Clients.docker.ExecDockerSandbox(ctx, in.SessionID, in.ServerID, dreq)
 			if execErr != nil {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				err := &protocol.ProtocolError{
 					Code:    protocol.ErrControlPlaneUnavailable,
 					Message: fmt.Sprintf("docker sandbox execution failed: %v", execErr),
 				}
+				if !preAudited {
+					_ = auditFail(err)
+				}
+				return toolsCallPipelineOutput{}, err
 			}
 			if dres != nil && dres.TimedOut {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				err := &protocol.ProtocolError{
 					Code:    protocol.ErrPolicyDenied,
 					Message: fmt.Sprintf("docker sandbox execution timed out for tool %q", rawToolName),
 				}
+				if !preAudited {
+					_ = auditFail(err)
+				}
+				return toolsCallPipelineOutput{}, err
 			}
 			synth, merr := marshalDockerToolResult(dres)
 			if merr != nil {
-				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+				err := &protocol.ProtocolError{
 					Code:    protocol.ErrControlPlaneUnavailable,
 					Message: fmt.Sprintf("encode docker sandbox result: %v", merr),
 				}
+				if !preAudited {
+					_ = auditFail(err)
+				}
+				return toolsCallPipelineOutput{}, err
 			}
-			return toolsCallPipelineOutput{SyntheticResult: synth}, nil
+			return toolsCallPipelineOutput{
+				SyntheticResult:    synth,
+				ToolName:           rawToolName,
+				Tags:               append([]string(nil), resolvedTags...),
+				RiskLevel:          resolvedRiskLevel,
+				Decision:           decision,
+				ArgsSHA256:         argsSHA256,
+				TaintFlags:         taintState.TaintFlags,
+				ClassifierTimedOut: classifierTimedOut,
+				PreAudited:         preAudited,
+			}, nil
 		}
 	}
 
@@ -832,11 +1054,24 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 	if rawToolName != callParams.Name {
 		rewritten, rerr := rewriteToolCallParamsName(in.RawItem, rawToolName)
 		if rerr != nil {
+			if !preAudited {
+				_ = auditFail(rerr)
+			}
 			return toolsCallPipelineOutput{}, rerr
 		}
 		forwardRaw = rewritten
 	}
-	return toolsCallPipelineOutput{ForwardRaw: forwardRaw}, nil
+	return toolsCallPipelineOutput{
+		ForwardRaw:         forwardRaw,
+		ToolName:           rawToolName,
+		Tags:               append([]string(nil), resolvedTags...),
+		RiskLevel:          resolvedRiskLevel,
+		Decision:           decision,
+		ArgsSHA256:         argsSHA256,
+		TaintFlags:         taintState.TaintFlags,
+		ClassifierTimedOut: classifierTimedOut,
+		PreAudited:         preAudited,
+	}, nil
 }
 
 func findAllowToolConfig(tools []config.AllowToolConfig, name string) (config.AllowToolConfig, bool) {
@@ -1208,128 +1443,4 @@ func effectiveHTTPPort(u *url.URL) string {
 		return "443"
 	}
 	return "80"
-}
-
-// applyResponseSideTaint performs synchronous Two-Phase TAINT_SET ACK before
-// forwarding non-error upstream responses for untrusted tools/call, tainted
-// resources/read, or tasks/result / tasks/get on untrusted servers.
-func applyResponseSideTaint(
-	ctx context.Context,
-	serverID string,
-	sessionID string,
-	srv config.ServerConfig,
-	method string,
-	resourceURI string,
-	env *protocol.JSONRPCEnvelope,
-	taintClient TaintClient,
-	strictDaemon bool,
-	standalone bool,
-) error {
-	if env == nil || len(bytes.TrimSpace(env.Error)) > 0 || len(bytes.TrimSpace(env.Result)) == 0 {
-		return nil
-	}
-
-	var addFlags uint32
-	var addTaints []string
-	var reason string
-
-	addUnique := func(label string) {
-		trimmed := strings.TrimSpace(label)
-		if trimmed == "" {
-			return
-		}
-		for _, existing := range addTaints {
-			if existing == trimmed {
-				return
-			}
-		}
-		addTaints = append(addTaints, trimmed)
-		switch trimmed {
-		case "TAINT_UNTRUSTED_EXTERNAL":
-			addFlags |= policy.TaintUntrustedExternal
-		case "TAINT_SENSITIVE_READ":
-			addFlags |= policy.TaintSensitiveRead
-		}
-	}
-
-	checkResourceTaint := func(uri string) {
-		if uri == "" {
-			return
-		}
-		lowerURI := strings.ToLower(uri)
-		if strings.HasPrefix(lowerURI, "http://") || strings.HasPrefix(lowerURI, "https://") {
-			addUnique("TAINT_UNTRUSTED_EXTERNAL")
-			if reason == "" {
-				reason = fmt.Sprintf("external resource read uri=%s", uri)
-			}
-		}
-		if ar, ok := matchAllowResource(uri, srv.AllowResources); ok && len(ar.TaintOnRead) > 0 {
-			for _, label := range ar.TaintOnRead {
-				addUnique(label)
-			}
-			if reason == "" {
-				reason = fmt.Sprintf("taint_on_read resource uri=%s", uri)
-			}
-		}
-	}
-
-	switch method {
-	case "tools/call":
-		if srv.UntrustedSource {
-			addUnique("TAINT_UNTRUSTED_EXTERNAL")
-			reason = fmt.Sprintf("untrusted_source tools/call server=%s", serverID)
-		}
-	case "resources/read":
-		checkResourceTaint(resourceURI)
-		if srv.UntrustedSource && addFlags == 0 && len(addTaints) == 0 {
-			addUnique("TAINT_UNTRUSTED_EXTERNAL")
-			reason = fmt.Sprintf("untrusted_source resources/read server=%s", serverID)
-		}
-	case "tasks/result", "tasks/get":
-		if srv.UntrustedSource {
-			addUnique("TAINT_UNTRUSTED_EXTERNAL")
-			reason = fmt.Sprintf("untrusted_source %s server=%s", method, serverID)
-		}
-		var taskPayload struct {
-			Contents []struct {
-				URI string `json:"uri"`
-			} `json:"contents"`
-			Resource *struct {
-				URI string `json:"uri"`
-			} `json:"resource"`
-		}
-		if err := json.Unmarshal(env.Result, &taskPayload); err == nil {
-			for _, item := range taskPayload.Contents {
-				checkResourceTaint(item.URI)
-			}
-			if taskPayload.Resource != nil {
-				checkResourceTaint(taskPayload.Resource.URI)
-			}
-		}
-	default:
-		return nil
-	}
-
-	if addFlags == 0 && len(addTaints) == 0 {
-		return nil
-	}
-	if taintClient == nil {
-		if strictDaemon && !standalone {
-			return &protocol.ProtocolError{
-				Code:    protocol.ErrControlPlaneUnavailable,
-				Message: "taint client unavailable for two-phase TAINT_SET ACK",
-			}
-		}
-		return nil
-	}
-
-	if _, err := taintClient.SetSessionTaint(ctx, sessionID, addFlags, addTaints, reason, false); err != nil {
-		if strictDaemon && !standalone {
-			return &protocol.ProtocolError{
-				Code:    protocol.ErrControlPlaneUnavailable,
-				Message: fmt.Sprintf("two-phase TAINT_SET ACK failed: %v", err),
-			}
-		}
-	}
-	return nil
 }

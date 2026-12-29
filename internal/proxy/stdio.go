@@ -20,6 +20,7 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
 )
 
 const reservedRevalIDPrefix = "__mcp_guard_reval_"
@@ -49,17 +50,18 @@ type StdioOptions struct {
 	LeaseClient             LeaseClient
 	HITLClient              HITLClient
 	DockerClient            DockerClient
+	AuditClient             AuditClient
+	ClassifierHook          policy.ClassifierHook
+	LocalTaintCache         *taint.LocalTaintCache
 	OnSecretLeak            func(policy.SecretLeakEvent)
 	PassthroughEnvAllowlist []string
 }
 
 type inflightEntry struct {
-	method      string
-	resourceURI string
-	rawID       json.RawMessage
-	epoch       uint64
-	batch       *batchTracker
-	slotIdx     int
+	meta    outboundCallMeta
+	epoch   uint64
+	batch   *batchTracker
+	slotIdx int
 }
 
 type batchTracker struct {
@@ -203,16 +205,27 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	if hitlTimeoutSec <= 0 {
 		hitlTimeoutSec = config.DefaultHitlTimeoutSec
 	}
+	auditIPCClient := ipcClient
+	if isSingleConnPipe(ipcClient) {
+		auditIPCClient = nil
+	}
 	clients, effectiveApprover := resolvePipelineClients(
 		opts.Standalone,
-		ipcClient,
+		auditIPCClient,
 		opts.TaintClient,
 		opts.LeaseClient,
 		opts.HITLClient,
 		opts.DockerClient,
+		opts.AuditClient,
 		opts.HITLApprover,
 		hitlTimeoutSec,
 	)
+
+	localTaintCache := opts.LocalTaintCache
+	if localTaintCache == nil && !opts.Standalone && opts.TaintClient == nil && auditIPCClient != nil {
+		localTaintCache = taint.NewLocalTaintCache()
+	}
+	taskTracker := newTaskMetaTracker()
 
 	childEnv, secretValues, err := policy.BuildChildEnv(policy.EnvOptions{
 		ServerID:             opts.ServerID,
@@ -351,7 +364,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 		flushedBatches := make(map[*batchTracker]struct{})
 		for _, entry := range pending {
-			errResp, merr := protocol.MarshalErrorResponse(entry.rawID, code, msg)
+			errResp, merr := protocol.MarshalErrorResponse(entry.meta.rawID, code, msg)
 			if merr != nil {
 				continue
 			}
@@ -389,11 +402,26 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 					eventsCh = nil
 					continue
 				}
-				if ev.Event == ipc.EventKill {
+				switch ev.Event {
+				case ipc.EventKill:
 					sm.Kill()
 					hitlReg.killAll()
 					_ = procHandle.Kill()
 					failAllPending(protocol.ErrKillSwitchActive, "kill switch active")
+				case ipc.EventTaintUpdated:
+					if localTaintCache != nil && ev.TaintState != nil {
+						sid := ev.TaintState.SessionID
+						if sid == "" {
+							sid = ev.SessionID
+						}
+						localTaintCache.ApplyUpdate(taint.Snapshot{
+							SessionID:    sid,
+							TaintFlags:   ev.TaintState.TaintFlags,
+							ActiveTaints: append([]string(nil), ev.TaintState.ActiveTaints...),
+							TaintEpoch:   ev.TaintState.TaintEpoch,
+							TaintReason:  ev.TaintState.TaintReason,
+						})
+					}
 				}
 			case serr, ok := <-subErrCh:
 				if !ok {
@@ -518,7 +546,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 			if found {
 				if len(bytes.TrimSpace(env.Error)) == 0 && len(bytes.TrimSpace(env.Result)) > 0 {
-					switch entry.method {
+					switch entry.meta.method {
 					case "initialize":
 						var initRes struct {
 							ProtocolVersion string `json:"protocolVersion"`
@@ -534,6 +562,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 						)
 						if verr != nil {
 							code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+							recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, entry.meta.startTime)
 							errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
 							if merr == nil {
 								if entry.batch != nil {
@@ -551,8 +580,9 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							env.Result = rewritten
 						}
 					case "resources/list", "prompts/list":
-						if verr := validateListScanResult(opts.ServerID, entry.method, env.Result); verr != nil {
+						if verr := validateListScanResult(opts.ServerID, entry.meta.method, env.Result); verr != nil {
 							code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+							recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, entry.meta.startTime)
 							errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
 							if merr == nil {
 								if entry.batch != nil {
@@ -567,25 +597,22 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 					}
 				}
 
-				if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, entry.method, env); rerr != nil {
-					errResp, merr := protocol.MarshalErrorResponse(env.ID, protocol.ErrInvalidRequest, "failed to redact upstream payload")
-					if merr == nil {
-						if entry.batch != nil {
-							if out, ready := completeBatchSlot(entry.batch, entry.slotIdx, errResp); ready {
-								return out, true
-							}
-							return nil, false
-						}
-						return errResp, true
-					}
-					return nil, false
-				}
-
-				if terr := applyResponseSideTaint(
-					ctx, opts.ServerID, sessionID, srv, entry.method, entry.resourceURI, env,
-					clients.taint, strictDaemon, opts.Standalone,
-				); terr != nil {
-					code, msg := extractProtoErr(terr, protocol.ErrControlPlaneUnavailable)
+				if oerr := processOutboundEnvelope(ctx, outboundPipelineInput{
+					ServerID:        opts.ServerID,
+					SessionID:       sessionID,
+					Config:          cfg,
+					Server:          srv,
+					Redactor:        redactor,
+					TaintClient:     clients.taint,
+					LocalTaintCache: localTaintCache,
+					AuditClient:     clients.audit,
+					TaskTracker:     taskTracker,
+					StrictDaemon:    strictDaemon,
+					Standalone:      opts.Standalone,
+					Envelope:        env,
+					Meta:            entry.meta,
+				}); oerr != nil {
+					code, msg := extractProtoErr(oerr, protocol.ErrControlPlaneUnavailable)
 					errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
 					if merr == nil {
 						if entry.batch != nil {
@@ -796,25 +823,36 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	}
 
 	// Process a single inbound JSON-RPC item (for both single frames and batch array items).
-	prepareInboundItem := func(rawItem json.RawMessage) (env protocol.JSONRPCEnvelope, canon []byte, resourceURI string, trackInflight bool, immediateResp json.RawMessage) {
+	prepareInboundItem := func(rawItem json.RawMessage) (env protocol.JSONRPCEnvelope, canon []byte, meta outboundCallMeta, trackInflight bool, immediateResp json.RawMessage) {
+		startTime := time.Now()
 		if uerr := json.Unmarshal(rawItem, &env); uerr != nil || !env.HasValidVersion() {
 			resp, _ := protocol.MarshalErrorResponse(extractTopLevelID(rawItem), protocol.ErrInvalidRequest, "invalid json-rpc 2.0 request")
-			return env, nil, "", false, resp
+			return env, nil, meta, false, resp
+		}
+		meta = outboundCallMeta{
+			method:     env.Method,
+			toolName:   env.Method,
+			riskLevel:  "low",
+			argsSHA256: sha256Hex(env.Params),
+			rawID:      append(json.RawMessage(nil), env.ID...),
+			startTime:  startTime,
 		}
 
 		if sm.SessionState() == protocol.SessionStateKilled {
 			if !env.IsNotification() && !env.IsResponse() {
+				recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, protocol.ErrKillSwitchActive, startTime)
 				resp, _ := protocol.MarshalErrorResponse(env.ID, protocol.ErrKillSwitchActive, "kill switch active")
-				return env, nil, "", false, resp
+				return env, nil, meta, false, resp
 			}
-			return env, nil, "", false, nil
+			return env, nil, meta, false, nil
 		}
 		if controlPlaneLost.Load() {
 			if !env.IsNotification() && !env.IsResponse() {
+				recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, protocol.ErrControlPlaneUnavailable, startTime)
 				resp, _ := protocol.MarshalErrorResponse(env.ID, protocol.ErrControlPlaneUnavailable, "control plane unavailable")
-				return env, nil, "", false, resp
+				return env, nil, meta, false, resp
 			}
-			return env, nil, "", false, nil
+			return env, nil, meta, false, nil
 		}
 
 		// Handle client -> child response to a HITL-approved reverse request.
@@ -829,31 +867,31 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				reverseMu.Unlock()
 				if matched {
 					if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, "", &env); rerr != nil {
-						return env, nil, "", false, nil
+						return env, nil, meta, false, nil
 					}
 					marshaled, merr := env.MarshalJSON()
 					if merr != nil {
-						return env, nil, "", false, nil
+						return env, nil, meta, false, nil
 					}
 					c, cerr := protocol.CanonicalizeJSON(marshaled, maxJSONDepth)
 					if cerr != nil {
-						return env, nil, "", false, nil
+						return env, nil, meta, false, nil
 					}
-					return env, c, "", false, nil
+					return env, c, meta, false, nil
 				}
 			}
 			resp, _ := protocol.MarshalErrorResponse(env.ID, protocol.ErrInvalidRequest, "json-rpc object must specify method")
-			return env, nil, "", false, resp
+			return env, nil, meta, false, resp
 		}
 
 		if !env.IsRequest() && !env.IsNotification() {
 			resp, _ := protocol.MarshalErrorResponse(env.ID, protocol.ErrInvalidRequest, "json-rpc object must specify method")
-			return env, nil, "", false, resp
+			return env, nil, meta, false, resp
 		}
 
 		if isReservedRevalID(env.ID) {
 			resp, _ := protocol.MarshalErrorResponse(env.ID, protocol.ErrInvalidRequest, "reserved internal request id namespace")
-			return env, nil, "", false, resp
+			return env, nil, meta, false, resp
 		}
 
 		forwardRaw := rawItem
@@ -869,55 +907,114 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				return recheckCachedPins(cctx, pinServerID, srv, pinStore, sm, pinsCopy)
 			}
 			res, perr := executeToolsCallPipeline(ctx, toolsCallPipelineInput{
-				ServerID:      opts.ServerID,
-				SessionID:     sessionID,
-				Config:        cfg,
-				Server:        srv,
-				SM:            sm,
-				NSMapper:      nsMapper,
-				PolicyEngine:  policyEngine,
-				Clients:       clients,
-				HITLApprover:  opts.HITLApprover,
-				HITLRegistry:  hitlReg,
-				StrictDaemon:  strictDaemon,
-				Standalone:    opts.Standalone,
-				RawItem:       rawItem,
-				RawParams:     env.Params,
-				RevalidateFn:  revalidateCatalogStdio,
-				RecheckPinsFn: recheckFn,
+				ServerID:        opts.ServerID,
+				SessionID:       sessionID,
+				Config:          cfg,
+				Server:          srv,
+				SM:              sm,
+				NSMapper:        nsMapper,
+				PolicyEngine:    policyEngine,
+				Clients:         clients,
+				HITLApprover:    opts.HITLApprover,
+				HITLRegistry:    hitlReg,
+				ClassifierHook:  opts.ClassifierHook,
+				LocalTaintCache: localTaintCache,
+				StrictDaemon:    strictDaemon,
+				Standalone:      opts.Standalone,
+				RequestID:       env.ID,
+				StartTime:       startTime,
+				RawItem:         rawItem,
+				RawParams:       env.Params,
+				RevalidateFn:    revalidateCatalogStdio,
+				RecheckPinsFn:   recheckFn,
 			})
 			if perr != nil {
 				if !env.IsNotification() {
 					code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
 					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
-					return env, nil, "", false, resp
+					return env, nil, meta, false, resp
 				}
-				return env, nil, "", false, nil
+				return env, nil, meta, false, nil
 			}
+			meta.toolName = res.ToolName
+			meta.tags = res.Tags
+			meta.riskLevel = res.RiskLevel
+			meta.decision = res.Decision
+			meta.argsSHA256 = res.ArgsSHA256
+			meta.taintFlags = res.TaintFlags
+			meta.classifierTimedOut = res.ClassifierTimedOut
+			meta.preAudited = res.PreAudited
+
 			if len(res.SyntheticResult) > 0 {
 				if env.IsNotification() {
-					return env, nil, "", false, nil
+					if !res.PreAudited {
+						decision := res.Decision
+						if decision == "" {
+							decision = "ALLOW"
+						}
+						_ = emitAuditRecord(ctx, clients.audit, opts.Standalone, ipc.AuditRecord{
+							SessionID:         sessionID,
+							ServerID:          opts.ServerID,
+							ToolName:          res.ToolName,
+							ArgsSHA256:        res.ArgsSHA256,
+							Decision:          decision,
+							RiskLevel:         res.RiskLevel,
+							TaintFlags:        res.TaintFlags,
+							LatencyUs:         time.Since(startTime).Microseconds(),
+							ClassifierTimeout: res.ClassifierTimedOut,
+							OperationName:     "execute_tool",
+						}, false)
+					}
+					return env, nil, meta, false, nil
 				}
 				synthEnv := protocol.JSONRPCEnvelope{
 					JSONRPC: "2.0",
 					ID:      env.ID,
 					Result:  res.SyntheticResult,
 				}
-				if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, "tools/call", &synthEnv); rerr != nil {
-					resp, _ := protocol.MarshalErrorResponse(env.ID, protocol.ErrInvalidRequest, "failed to redact upstream payload")
-					return env, nil, "", false, resp
-				}
-				if terr := applyResponseSideTaint(ctx, opts.ServerID, sessionID, srv, "tools/call", "", &synthEnv, clients.taint, strictDaemon, opts.Standalone); terr != nil {
-					code, msg := extractProtoErr(terr, protocol.ErrControlPlaneUnavailable)
+				if oerr := processOutboundEnvelope(ctx, outboundPipelineInput{
+					ServerID:        opts.ServerID,
+					SessionID:       sessionID,
+					Config:          cfg,
+					Server:          srv,
+					Redactor:        redactor,
+					TaintClient:     clients.taint,
+					LocalTaintCache: localTaintCache,
+					AuditClient:     clients.audit,
+					TaskTracker:     taskTracker,
+					StrictDaemon:    strictDaemon,
+					Standalone:      opts.Standalone,
+					Envelope:        &synthEnv,
+					Meta:            meta,
+				}); oerr != nil {
+					code, msg := extractProtoErr(oerr, protocol.ErrControlPlaneUnavailable)
 					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
-					return env, nil, "", false, resp
+					return env, nil, meta, false, resp
 				}
 				marshaled, merr := synthEnv.MarshalJSON()
 				if merr != nil {
 					resp, _ := protocol.MarshalErrorResponse(env.ID, protocol.ErrInvalidRequest, "failed to marshal synthetic result")
-					return env, nil, "", false, resp
+					return env, nil, meta, false, resp
 				}
-				return env, nil, "", false, marshaled
+				return env, nil, meta, false, marshaled
+			}
+			if env.IsNotification() && !res.PreAudited {
+				decision := res.Decision
+				if decision == "" {
+					decision = "ALLOW"
+				}
+				_ = emitAuditRecord(ctx, clients.audit, opts.Standalone, ipc.AuditRecord{
+					SessionID:         sessionID,
+					ServerID:          opts.ServerID,
+					ToolName:          res.ToolName,
+					ArgsSHA256:        res.ArgsSHA256,
+					Decision:          decision,
+					RiskLevel:         res.RiskLevel,
+					TaintFlags:        res.TaintFlags,
+					LatencyUs:         time.Since(startTime).Microseconds(),
+					ClassifierTimeout: res.ClassifierTimedOut,
+					OperationName:     "execute_tool",
+				}, false)
 			}
 			forwardRaw = res.ForwardRaw
 
@@ -926,21 +1023,35 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			if rerr != nil {
 				if !env.IsNotification() {
 					code, msg := extractProtoErr(rerr, protocol.ErrPolicyDenied)
+					recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, "resources/read", "resources/read", env.Params, "low", 0, false, env.ID, code, startTime)
 					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
-					return env, nil, "", false, resp
+					return env, nil, meta, false, resp
 				}
-				return env, nil, "", false, nil
+				return env, nil, meta, false, nil
 			}
-			resourceURI = uri
+			meta.resourceURI = uri
+
+		case "tasks/get", "tasks/result":
+			if err := checkAndTransitionInbound(sm, &env); err != nil {
+				if !env.IsNotification() {
+					code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
+					recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
+					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					return env, nil, meta, false, resp
+				}
+				return env, nil, meta, false, nil
+			}
+			meta.taskID = extractTaskIDFromParams(env.Params)
 
 		default:
 			if err := checkAndTransitionInbound(sm, &env); err != nil {
 				if !env.IsNotification() {
 					code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
+					recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
 					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
-					return env, nil, "", false, resp
+					return env, nil, meta, false, resp
 				}
-				return env, nil, "", false, nil
+				return env, nil, meta, false, nil
 			}
 		}
 
@@ -949,11 +1060,11 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			if !env.IsNotification() {
 				code, msg := extractProtoErr(cerr, protocol.ErrInvalidRequest)
 				resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
-				return env, nil, "", false, resp
+				return env, nil, meta, false, resp
 			}
-			return env, nil, "", false, nil
+			return env, nil, meta, false, nil
 		}
-		return env, c, resourceURI, env.IsRequest(), nil
+		return env, c, meta, env.IsRequest(), nil
 	}
 
 	// Read client stdin frames until EOF or ctx cancellation.
@@ -998,7 +1109,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		}
 
 		if !isBatch {
-			env, canon, resourceURI, trackInflight, immResp := prepareInboundItem(items[0])
+			env, canon, meta, trackInflight, immResp := prepareInboundItem(items[0])
 			if immResp != nil {
 				_ = writeOut(immResp)
 				continue
@@ -1012,10 +1123,8 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				if idKey != "" {
 					inflightMu.Lock()
 					inflight[idKey] = inflightEntry{
-						method:      env.Method,
-						resourceURI: resourceURI,
-						rawID:       append(json.RawMessage(nil), env.ID...),
-						epoch:       sm.CatalogEpoch(),
+						meta:  meta,
+						epoch: sm.CatalogEpoch(),
 					}
 					inflightMu.Unlock()
 				}
@@ -1049,13 +1158,13 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			slotIdx       int
 			env           protocol.JSONRPCEnvelope
 			canon         []byte
-			resourceURI   string
+			meta          outboundCallMeta
 			trackInflight bool
 		}
 		var toForward []forwardItem
 
 		for idx, rawItem := range items {
-			env, canon, resourceURI, trackInflight, immResp := prepareInboundItem(rawItem)
+			env, canon, meta, trackInflight, immResp := prepareInboundItem(rawItem)
 			if immResp != nil {
 				tracker.slots[idx] = immResp
 				continue
@@ -1070,7 +1179,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				slotIdx:       idx,
 				env:           env,
 				canon:         canon,
-				resourceURI:   resourceURI,
+				meta:          meta,
 				trackInflight: trackInflight,
 			})
 		}
@@ -1091,12 +1200,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				if idKey != "" {
 					inflightMu.Lock()
 					inflight[idKey] = inflightEntry{
-						method:      fw.env.Method,
-						resourceURI: fw.resourceURI,
-						rawID:       append(json.RawMessage(nil), fw.env.ID...),
-						epoch:       sm.CatalogEpoch(),
-						batch:       tracker,
-						slotIdx:     fw.slotIdx,
+						meta:    fw.meta,
+						epoch:   sm.CatalogEpoch(),
+						batch:   tracker,
+						slotIdx: fw.slotIdx,
 					}
 					inflightMu.Unlock()
 				}
@@ -1660,4 +1767,12 @@ func cloneEnvelope(env *protocol.JSONRPCEnvelope) *protocol.JSONRPCEnvelope {
 		}
 	}
 	return cp
+}
+
+func isSingleConnPipe(c *ipc.Client) bool {
+	if c == nil || c.Conn() == nil {
+		return false
+	}
+	addr := c.Conn().LocalAddr()
+	return addr != nil && addr.Network() == "pipe" && addr.String() == "pipe"
 }

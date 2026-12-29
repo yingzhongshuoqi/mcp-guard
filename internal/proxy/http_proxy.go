@@ -25,6 +25,7 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
 )
 
 // HTTPProxyOptions configures the Streamable HTTP proxy handler (/mcp/{server_id}).
@@ -41,11 +42,14 @@ type HTTPProxyOptions struct {
 	PinStore     scanner.PinStore
 	PolicyEngine *policy.Engine
 	HITLApprover policy.HITLApprover
-	TaintClient  TaintClient
-	LeaseClient  LeaseClient
-	HITLClient   HITLClient
-	DockerClient DockerClient
-	OnSecretLeak func(policy.SecretLeakEvent)
+	TaintClient     TaintClient
+	LeaseClient     LeaseClient
+	HITLClient      HITLClient
+	DockerClient    DockerClient
+	AuditClient     AuditClient
+	ClassifierHook  policy.ClassifierHook
+	LocalTaintCache *taint.LocalTaintCache
+	OnSecretLeak    func(policy.SecretLeakEvent)
 }
 
 type httpSession struct {
@@ -55,6 +59,7 @@ type httpSession struct {
 	upstreamSessionID string
 	sm                *protocol.SessionStateMachine
 	nsMapper          *scanner.NamespaceMapper
+	taskMeta          *taskMetaTracker
 	revalMu           sync.Mutex
 	catalogMu         sync.Mutex
 	cachedPins        []scanner.PinVerifyInput
@@ -77,6 +82,8 @@ type HTTPProxyHandler struct {
 	hitlApprover      policy.HITLApprover
 	effectiveApprover policy.HITLApprover
 	pipeClients       pipelineClients
+	classifierHook    policy.ClassifierHook
+	localTaintCache   *taint.LocalTaintCache
 	hitlReg           *hitlCancelRegistry
 	onSecretLeak      func(policy.SecretLeakEvent)
 
@@ -152,6 +159,7 @@ func NewHTTPProxyHandler(opts HTTPProxyOptions) *HTTPProxyHandler {
 		opts.LeaseClient,
 		opts.HITLClient,
 		opts.DockerClient,
+		opts.AuditClient,
 		opts.HITLApprover,
 		hitlTimeoutSec,
 	)
@@ -172,6 +180,8 @@ func NewHTTPProxyHandler(opts HTTPProxyOptions) *HTTPProxyHandler {
 		hitlApprover:      opts.HITLApprover,
 		effectiveApprover: effectiveApprover,
 		pipeClients:       pipeClients,
+		classifierHook:    opts.ClassifierHook,
+		localTaintCache:   opts.LocalTaintCache,
 		hitlReg:           newHITLCancelRegistry(),
 		onSecretLeak:      opts.OnSecretLeak,
 		clients:           make(map[string]*http.Client),
@@ -456,7 +466,7 @@ func (h *HTTPProxyHandler) handleGETStream(
 		fl.Flush()
 	}
 
-	h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, "", "", nil, 0, maxFrame, maxDepth, true)
+	h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, outboundCallMeta{startTime: time.Now()}, nil, 0, maxFrame, maxDepth, true)
 }
 
 func (h *HTTPProxyHandler) handleInitialize(
@@ -469,6 +479,7 @@ func (h *HTTPProxyHandler) handleInitialize(
 	maxFrame int,
 	maxDepth int,
 ) {
+	startTime := time.Now()
 	redactor, err := h.redactorForServer(serverID)
 	if err != nil {
 		writeHTTPJSONRPCError(w, http.StatusForbidden, initEnv.ID, protocol.ErrPolicyDenied, fmt.Sprintf("credential broker error: %v", err))
@@ -549,9 +560,21 @@ func (h *HTTPProxyHandler) handleInitialize(
 		rawResp = bytes.TrimSpace(upBody)
 	}
 
-	if _, rerr := redactor.RedactEnvelope(serverID, sessionID, "initialize", &upEnv); rerr != nil {
+	if redacted, rerr := redactor.RedactEnvelope(serverID, sessionID, "initialize", &upEnv); rerr != nil {
 		writeHTTPJSONRPCError(w, http.StatusBadGateway, initEnv.ID, protocol.ErrInvalidRequest, "failed to redact upstream response")
 		return
+	} else if redacted {
+		_ = emitAuditRecord(r.Context(), h.pipeClients.audit, h.standalone, ipc.AuditRecord{
+			SessionID:     sessionID,
+			ServerID:      serverID,
+			ToolName:      "initialize",
+			Decision:      "SECRET_LEAK_ATTEMPT",
+			ErrorCode:     extractErrorCode(upEnv.Error),
+			RiskLevel:     "low",
+			LatencyUs:     time.Since(startTime).Microseconds(),
+			OperationName: "initialize",
+			ToolCallID:    canonicalIDKey(initEnv.ID),
+		}, true)
 	}
 
 	if len(bytes.TrimSpace(upEnv.Error)) > 0 {
@@ -587,6 +610,7 @@ func (h *HTTPProxyHandler) handleInitialize(
 		upstreamSessionID: strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")),
 		sm:                sm,
 		nsMapper:          h.getOrCreateSessionMapper(sessionID),
+		taskMeta:          newTaskMetaTracker(),
 	}
 
 	h.sessionsMu.Lock()
@@ -620,7 +644,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 		return
 	}
 
-	env, canon, resourceURI, syntheticResult, errCode, errMsg, ok := h.prepareInboundHTTPItem(r.Context(), serverID, srv, sess, redactor, rawItem, maxFrame, maxDepth)
+	env, canon, meta, syntheticResult, errCode, errMsg, ok := h.prepareInboundHTTPItem(r.Context(), serverID, srv, sess, redactor, rawItem, maxFrame, maxDepth)
 	if !ok {
 		if !env.IsNotification() {
 			writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(errCode), env.ID, errCode, errMsg)
@@ -633,6 +657,24 @@ func (h *HTTPProxyHandler) handleSingleItem(
 	reqEpoch := sess.sm.CatalogEpoch()
 	if len(syntheticResult) > 0 {
 		if env.IsNotification() {
+			if !meta.preAudited {
+				decision := meta.decision
+				if decision == "" {
+					decision = "ALLOW"
+				}
+				_ = emitAuditRecord(r.Context(), h.pipeClients.audit, h.standalone, ipc.AuditRecord{
+					SessionID:         sess.sessionID,
+					ServerID:          serverID,
+					ToolName:          meta.toolName,
+					ArgsSHA256:        meta.argsSHA256,
+					Decision:          decision,
+					RiskLevel:         meta.riskLevel,
+					TaintFlags:        meta.taintFlags,
+					LatencyUs:         time.Since(meta.startTime).Microseconds(),
+					ClassifierTimeout: meta.classifierTimedOut,
+					OperationName:     "execute_tool",
+				}, false)
+			}
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
@@ -641,7 +683,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 			ID:      env.ID,
 			Result:  syntheticResult,
 		}
-		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, env.Method, resourceURI, &upEnv, true, reqEpoch); verr != nil {
+		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpoch); verr != nil {
 			code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 			writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), env.ID, code, msg)
 			return
@@ -669,7 +711,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 	defer func() { _ = resp.Body.Close() }()
 
 	if isSSEContentType(resp.Header) {
-		h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, env.Method, resourceURI, env.ID, reqEpoch, maxFrame, maxDepth, false)
+		h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, meta, env.ID, reqEpoch, maxFrame, maxDepth, false)
 		return
 	}
 
@@ -723,7 +765,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 		return
 	}
 
-	if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, env.Method, resourceURI, &upEnv, true, reqEpoch); verr != nil {
+	if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpoch); verr != nil {
 		code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 		writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), env.ID, code, msg)
 		return
@@ -758,7 +800,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 	var responses []json.RawMessage
 
 	for _, rawItem := range items {
-		env, canon, resourceURI, syntheticResult, errCode, errMsg, ok := h.prepareInboundHTTPItem(r.Context(), serverID, srv, sess, redactor, rawItem, maxFrame, maxDepth)
+		env, canon, meta, syntheticResult, errCode, errMsg, ok := h.prepareInboundHTTPItem(r.Context(), serverID, srv, sess, redactor, rawItem, maxFrame, maxDepth)
 		if !ok {
 			if !env.IsNotification() {
 				if resp, merr := protocol.MarshalErrorResponse(env.ID, errCode, errMsg); merr == nil {
@@ -771,6 +813,24 @@ func (h *HTTPProxyHandler) handleBatchItems(
 		reqEpoch := sess.sm.CatalogEpoch()
 		if len(syntheticResult) > 0 {
 			if env.IsNotification() {
+				if !meta.preAudited {
+					decision := meta.decision
+					if decision == "" {
+						decision = "ALLOW"
+					}
+					_ = emitAuditRecord(r.Context(), h.pipeClients.audit, h.standalone, ipc.AuditRecord{
+						SessionID:         sess.sessionID,
+						ServerID:          serverID,
+						ToolName:          meta.toolName,
+						ArgsSHA256:        meta.argsSHA256,
+						Decision:          decision,
+						RiskLevel:         meta.riskLevel,
+						TaintFlags:        meta.taintFlags,
+						LatencyUs:         time.Since(meta.startTime).Microseconds(),
+						ClassifierTimeout: meta.classifierTimedOut,
+						OperationName:     "execute_tool",
+					}, false)
+				}
 				continue
 			}
 			upEnv := protocol.JSONRPCEnvelope{
@@ -778,7 +838,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 				ID:      env.ID,
 				Result:  syntheticResult,
 			}
-			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, env.Method, resourceURI, &upEnv, true, reqEpoch); verr != nil {
+			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpoch); verr != nil {
 				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
 					responses = append(responses, errResp)
@@ -828,7 +888,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 			if upEnv == nil {
 				continue
 			}
-			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, env.Method, resourceURI, upEnv, true, reqEpoch); verr != nil {
+			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, upEnv, true, reqEpoch); verr != nil {
 				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
 					responses = append(responses, errResp)
@@ -908,7 +968,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 			continue
 		}
 
-		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, env.Method, resourceURI, &upEnv, true, reqEpoch); verr != nil {
+		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpoch); verr != nil {
 			if !env.IsNotification() {
 				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
@@ -946,23 +1006,33 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 	rawItem json.RawMessage,
 	maxFrame int,
 	maxDepth int,
-) (env protocol.JSONRPCEnvelope, canon []byte, resourceURI string, syntheticResult json.RawMessage, errCode int, errMsg string, ok bool) {
+) (env protocol.JSONRPCEnvelope, canon []byte, meta outboundCallMeta, syntheticResult json.RawMessage, errCode int, errMsg string, ok bool) {
+	startTime := time.Now()
 	if err := json.Unmarshal(rawItem, &env); err != nil || !env.HasValidVersion() {
 		env.ID = extractTopLevelID(rawItem)
-		return env, nil, "", nil, protocol.ErrInvalidRequest, "invalid json-rpc 2.0 request", false
+		return env, nil, meta, nil, protocol.ErrInvalidRequest, "invalid json-rpc 2.0 request", false
+	}
+	meta = outboundCallMeta{
+		method:     env.Method,
+		toolName:   env.Method,
+		riskLevel:  "low",
+		argsSHA256: sha256Hex(env.Params),
+		rawID:      append(json.RawMessage(nil), env.ID...),
+		startTime:  startTime,
 	}
 	if !env.IsRequest() && !env.IsNotification() {
-		return env, nil, "", nil, protocol.ErrInvalidRequest, "json-rpc object must specify method", false
+		return env, nil, meta, nil, protocol.ErrInvalidRequest, "json-rpc object must specify method", false
 	}
 	if isReservedRevalID(env.ID) {
-		return env, nil, "", nil, protocol.ErrInvalidRequest, "reserved internal request id namespace", false
+		return env, nil, meta, nil, protocol.ErrInvalidRequest, "reserved internal request id namespace", false
 	}
 
 	forwardRaw := rawItem
 	switch env.Method {
 	case "tools/call":
 		if h.policyErr != nil {
-			return env, nil, "", nil, protocol.ErrPolicyDenied, fmt.Sprintf("policy engine error: %v", h.policyErr), false
+			recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, "tools/call", "tools/call", env.Params, "low", 0, false, env.ID, protocol.ErrPolicyDenied, startTime)
+			return env, nil, meta, nil, protocol.ErrPolicyDenied, fmt.Sprintf("policy engine error: %v", h.policyErr), false
 		}
 		revalidateFn := func(rctx context.Context) error {
 			return h.revalidateCatalogHTTP(rctx, serverID, srv, sess, redactor, maxFrame, maxDepth)
@@ -977,30 +1047,61 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 			return recheckCachedPins(rctx, serverID, srv, h.pinStore, sess.sm, pinsCopy)
 		}
 		res, perr := executeToolsCallPipeline(ctx, toolsCallPipelineInput{
-			ServerID:      serverID,
-			SessionID:     sess.sessionID,
-			Config:        h.cfg,
-			Server:        srv,
-			SM:            sess.sm,
-			NSMapper:      sess.nsMapper,
-			PolicyEngine:  h.policyEngine,
-			Clients:       h.pipeClients,
-			HITLApprover:  h.hitlApprover,
-			HITLRegistry:  h.hitlReg,
-			IsKilled:      h.isDaemonKilled,
-			StrictDaemon:  h.strictDaemon,
-			Standalone:    h.standalone,
-			RawItem:       rawItem,
-			RawParams:     env.Params,
-			RevalidateFn:  revalidateFn,
-			RecheckPinsFn: recheckFn,
+			ServerID:        serverID,
+			SessionID:       sess.sessionID,
+			Config:          h.cfg,
+			Server:          srv,
+			SM:              sess.sm,
+			NSMapper:        sess.nsMapper,
+			PolicyEngine:    h.policyEngine,
+			Clients:         h.pipeClients,
+			HITLApprover:    h.hitlApprover,
+			HITLRegistry:    h.hitlReg,
+			ClassifierHook:  h.classifierHook,
+			LocalTaintCache: h.localTaintCache,
+			IsKilled:        h.isDaemonKilled,
+			StrictDaemon:    h.strictDaemon,
+			Standalone:      h.standalone,
+			RequestID:       env.ID,
+			StartTime:       startTime,
+			RawItem:         rawItem,
+			RawParams:       env.Params,
+			RevalidateFn:    revalidateFn,
+			RecheckPinsFn:   recheckFn,
 		})
 		if perr != nil {
 			code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
-			return env, nil, "", nil, code, msg, false
+			return env, nil, meta, nil, code, msg, false
 		}
+		meta.toolName = res.ToolName
+		meta.tags = res.Tags
+		meta.riskLevel = res.RiskLevel
+		meta.decision = res.Decision
+		meta.argsSHA256 = res.ArgsSHA256
+		meta.taintFlags = res.TaintFlags
+		meta.classifierTimedOut = res.ClassifierTimedOut
+		meta.preAudited = res.PreAudited
+
 		if len(res.SyntheticResult) > 0 {
-			return env, nil, "", res.SyntheticResult, 0, "", true
+			return env, nil, meta, res.SyntheticResult, 0, "", true
+		}
+		if env.IsNotification() && !res.PreAudited {
+			decision := res.Decision
+			if decision == "" {
+				decision = "ALLOW"
+			}
+			_ = emitAuditRecord(ctx, h.pipeClients.audit, h.standalone, ipc.AuditRecord{
+				SessionID:         sess.sessionID,
+				ServerID:          serverID,
+				ToolName:          res.ToolName,
+				ArgsSHA256:        res.ArgsSHA256,
+				Decision:          decision,
+				RiskLevel:         res.RiskLevel,
+				TaintFlags:        res.TaintFlags,
+				LatencyUs:         time.Since(startTime).Microseconds(),
+				ClassifierTimeout: res.ClassifierTimedOut,
+				OperationName:     "execute_tool",
+			}, false)
 		}
 		forwardRaw = res.ForwardRaw
 
@@ -1008,23 +1109,33 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 		uri, rerr := evaluateResourcesReadPipeline(h.cfg, srv, sess.sm, h.isDaemonKilled, env.Params)
 		if rerr != nil {
 			code, msg := extractProtoErr(rerr, protocol.ErrPolicyDenied)
-			return env, nil, "", nil, code, msg, false
+			recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, "resources/read", "resources/read", env.Params, "low", 0, false, env.ID, code, startTime)
+			return env, nil, meta, nil, code, msg, false
 		}
-		resourceURI = uri
+		meta.resourceURI = uri
+
+	case "tasks/get", "tasks/result":
+		if err := checkAndTransitionInbound(sess.sm, &env); err != nil {
+			code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
+			recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
+			return env, nil, meta, nil, code, msg, false
+		}
+		meta.taskID = extractTaskIDFromParams(env.Params)
 
 	default:
 		if err := checkAndTransitionInbound(sess.sm, &env); err != nil {
 			code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
-			return env, nil, "", nil, code, msg, false
+			recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
+			return env, nil, meta, nil, code, msg, false
 		}
 	}
 
 	c, cerr := protocol.CanonicalizeJSON(forwardRaw, maxDepth)
 	if cerr != nil {
 		code, msg := extractProtoErr(cerr, protocol.ErrInvalidRequest)
-		return env, nil, "", nil, code, msg, false
+		return env, nil, meta, nil, code, msg, false
 	}
-	return env, c, resourceURI, nil, 0, "", true
+	return env, c, meta, nil, 0, "", true
 }
 
 func (h *HTTPProxyHandler) revalidateCatalogHTTP(
@@ -1143,14 +1254,13 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 	srv config.ServerConfig,
 	sess *httpSession,
 	redactor *policy.Redactor,
-	reqMethod string,
-	reqResourceURI string,
+	meta outboundCallMeta,
 	upEnv *protocol.JSONRPCEnvelope,
 	checkEpoch bool,
 	expectedEpoch uint64,
 ) error {
 	if len(bytes.TrimSpace(upEnv.Error)) == 0 && len(bytes.TrimSpace(upEnv.Result)) > 0 {
-		switch reqMethod {
+		switch meta.method {
 		case "tools/list":
 			rewritten, pins, verr := validateAndProcessToolsListWithEpoch(
 				ctx, serverID, serverID, upEnv.Result,
@@ -1158,6 +1268,8 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 				checkEpoch, expectedEpoch, true,
 			)
 			if verr != nil {
+				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+				recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, meta.startTime)
 				return verr
 			}
 			sess.catalogMu.Lock()
@@ -1165,22 +1277,29 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 			sess.catalogMu.Unlock()
 			upEnv.Result = rewritten
 		case "resources/list", "prompts/list":
-			if verr := validateListScanResult(serverID, reqMethod, upEnv.Result); verr != nil {
+			if verr := validateListScanResult(serverID, meta.method, upEnv.Result); verr != nil {
+				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+				recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, meta.startTime)
 				return verr
 			}
 		}
 	}
 
-	if _, rerr := redactor.RedactEnvelope(serverID, sess.sessionID, reqMethod, upEnv); rerr != nil {
-		return &protocol.ProtocolError{
-			Code:    protocol.ErrInvalidRequest,
-			Message: "failed to redact upstream payload",
-		}
-	}
-	return applyResponseSideTaint(
-		ctx, serverID, sess.sessionID, srv, reqMethod, reqResourceURI, upEnv,
-		h.pipeClients.taint, h.strictDaemon, h.standalone,
-	)
+	return processOutboundEnvelope(ctx, outboundPipelineInput{
+		ServerID:        serverID,
+		SessionID:       sess.sessionID,
+		Config:          h.cfg,
+		Server:          srv,
+		Redactor:        redactor,
+		TaintClient:     h.pipeClients.taint,
+		LocalTaintCache: h.localTaintCache,
+		AuditClient:     h.pipeClients.audit,
+		TaskTracker:     sess.taskMeta,
+		StrictDaemon:    h.strictDaemon,
+		Standalone:      h.standalone,
+		Envelope:        upEnv,
+		Meta:            meta,
+	})
 }
 
 func (h *HTTPProxyHandler) streamSSE(
@@ -1191,8 +1310,7 @@ func (h *HTTPProxyHandler) streamSSE(
 	srv config.ServerConfig,
 	sess *httpSession,
 	redactor *policy.Redactor,
-	reqMethod string,
-	reqResourceURI string,
+	meta outboundCallMeta,
 	reqID json.RawMessage,
 	reqEpoch uint64,
 	maxFrame int,
@@ -1306,7 +1424,7 @@ func (h *HTTPProxyHandler) streamSSE(
 		}
 
 		// JSON-RPC response on SSE stream.
-		if verr := h.processUpstreamEnvelope(ctx, serverID, srv, sess, redactor, reqMethod, reqResourceURI, &evEnv, reqMethod == "tools/list", reqEpoch); verr != nil {
+		if verr := h.processUpstreamEnvelope(ctx, serverID, srv, sess, redactor, meta, &evEnv, meta.method == "tools/list", reqEpoch); verr != nil {
 			code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 			if errPayload, merr := protocol.MarshalErrorResponse(evEnv.ID, code, msg); merr == nil {
 				emitFrame(ev.event, ev.id, errPayload)
@@ -1805,7 +1923,8 @@ func httpStatusForJSONRPCCode(code int) int {
 		return http.StatusForbidden
 	case protocol.ErrSSRFBlocked:
 		return http.StatusBadGateway
-	case protocol.ErrControlPlaneUnavailable:
+	case protocol.ErrControlPlaneUnavailable,
+		protocol.ErrAuditLedgerUnavailable:
 		return http.StatusServiceUnavailable
 	default:
 		return http.StatusBadRequest

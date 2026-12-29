@@ -462,6 +462,12 @@ type stdioHarness struct {
 
 func startStdioHarness(t *testing.T, opts StdioOptions) *stdioHarness {
 	t.Helper()
+	if !opts.Standalone && opts.IPCConnector == nil {
+		t.Fatalf("startStdioHarness requires Standalone: true or explicit IPCConnector to prevent EnsureDaemon fork bomb")
+	}
+	if opts.StateDir == "" {
+		opts.StateDir = t.TempDir()
+	}
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	opts.Stdin = inR
