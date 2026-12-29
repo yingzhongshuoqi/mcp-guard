@@ -1,0 +1,603 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"unsafe"
+
+	"context"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	landlockAccessFSExecute    uint64 = 1 << 0
+	landlockAccessFSWriteFile  uint64 = 1 << 1
+	landlockAccessFSReadFile   uint64 = 1 << 2
+	landlockAccessFSReadDir    uint64 = 1 << 3
+	landlockAccessFSRemoveDir  uint64 = 1 << 4
+	landlockAccessFSRemoveFile uint64 = 1 << 5
+	landlockAccessFSMakeChar   uint64 = 1 << 6
+	landlockAccessFSMakeDir    uint64 = 1 << 7
+	landlockAccessFSMakeReg    uint64 = 1 << 8
+	landlockAccessFSMakeSock   uint64 = 1 << 9
+	landlockAccessFSMakeFIFO   uint64 = 1 << 10
+	landlockAccessFSMakeBlock  uint64 = 1 << 11
+	landlockAccessFSMakeSym    uint64 = 1 << 12
+
+	landlockABIV1AllFS uint64 = (1 << 13) - 1
+	landlockFileMask   uint64 = landlockAccessFSExecute | landlockAccessFSWriteFile | landlockAccessFSReadFile
+	landlockReadExec   uint64 = landlockAccessFSExecute | landlockAccessFSReadFile | landlockAccessFSReadDir
+	landlockReadWrite  uint64 = landlockReadExec | landlockAccessFSWriteFile | landlockAccessFSRemoveDir | landlockAccessFSRemoveFile | landlockAccessFSMakeDir | landlockAccessFSMakeReg | landlockAccessFSMakeSym | landlockAccessFSMakeFIFO | landlockAccessFSMakeSock
+)
+
+type landlockRulesetAttr struct {
+	HandledAccessFS uint64
+}
+
+// ManagedProcess represents a subprocess running under Linux Layer 2 isolation.
+type ManagedProcess struct {
+	cmd       *exec.Cmd
+	pid       int
+	pgid      int
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	cgroupDir string
+
+	waitOnce sync.Once
+	waitErr  error
+	waitDone chan struct{}
+}
+
+func (p *ManagedProcess) PID() int {
+	if p == nil {
+		return 0
+	}
+	return p.pid
+}
+
+func (p *ManagedProcess) PGID() int {
+	if p == nil {
+		return 0
+	}
+	return p.pgid
+}
+
+func (p *ManagedProcess) Stdin() io.WriteCloser {
+	if p == nil {
+		return nil
+	}
+	return p.stdin
+}
+
+func (p *ManagedProcess) Stdout() io.ReadCloser {
+	if p == nil {
+		return nil
+	}
+	return p.stdout
+}
+
+func (p *ManagedProcess) Wait() error {
+	if p == nil {
+		return nil
+	}
+	p.waitOnce.Do(func() {
+		p.waitErr = p.cmd.Wait()
+		close(p.waitDone)
+		p.cleanupCgroup()
+	})
+	return p.waitErr
+}
+
+func (p *ManagedProcess) Kill() error {
+	if p == nil {
+		return nil
+	}
+	var firstErr error
+	if p.pgid > 0 {
+		if err := syscall.Kill(-p.pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			firstErr = err
+		}
+	}
+	if p.pid > 0 {
+		if err := syscall.Kill(p.pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (p *ManagedProcess) Close() error {
+	if p == nil {
+		return nil
+	}
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+	}
+	p.cleanupCgroup()
+	return nil
+}
+
+func (p *ManagedProcess) cleanupCgroup() {
+	if p.cgroupDir != "" {
+		_ = os.Remove(p.cgroupDir)
+		p.cgroupDir = ""
+	}
+}
+
+func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, error) {
+	if strings.TrimSpace(opts.Command) == "" {
+		return nil, errors.New("sandbox: command cannot be empty")
+	}
+
+	stderrOut := opts.Stderr
+	if stderrOut == nil {
+		stderrOut = os.Stderr
+	}
+
+	var (
+		cmd   *exec.Cmd
+		shimW *os.File
+		shimR *os.File
+	)
+
+	useShim := !IsTestBinary() && opts.Layer2.enabled()
+	if useShim {
+		exePath, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(stderrOut, "mcp-guard sandbox: os.Executable failed (%v); falling back to direct Layer 2 spawn\n", err)
+			useShim = false
+		} else {
+			r, w, perr := os.Pipe()
+			if perr != nil {
+				return nil, fmt.Errorf("create shim config pipe: %w", perr)
+			}
+			shimR = r
+			shimW = w
+			shimArgs := make([]string, 0, 4+len(opts.Args))
+			shimArgs = append(shimArgs, "__sandbox-shim", fmt.Sprintf("--shim-fd=%d", ShimFD), "--", opts.Command)
+			shimArgs = append(shimArgs, opts.Args...)
+			cmd = exec.Command(exePath, shimArgs...)
+			cmd.ExtraFiles = []*os.File{shimR}
+		}
+	}
+
+	if !useShim {
+		cmd = exec.Command(opts.Command, opts.Args...)
+	}
+
+	cmd.Env = opts.Env
+	cmd.Dir = opts.Dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid: true,
+	}
+
+	var stdinPipe io.WriteCloser
+	var stdoutPipe io.ReadCloser
+	var err error
+
+	if opts.Stdin != nil {
+		cmd.Stdin = opts.Stdin
+	} else {
+		stdinPipe, err = cmd.StdinPipe()
+		if err != nil {
+			closePair(shimR, shimW)
+			return nil, fmt.Errorf("create stdin pipe: %w", err)
+		}
+	}
+
+	if opts.Stdout != nil {
+		cmd.Stdout = opts.Stdout
+	} else {
+		stdoutPipe, err = cmd.StdoutPipe()
+		if err != nil {
+			if stdinPipe != nil {
+				_ = stdinPipe.Close()
+			}
+			closePair(shimR, shimW)
+			return nil, fmt.Errorf("create stdout pipe: %w", err)
+		}
+	}
+	cmd.Stderr = stderrOut
+
+	if err := cmd.Start(); err != nil {
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
+		if stdoutPipe != nil {
+			_ = stdoutPipe.Close()
+		}
+		closePair(shimR, shimW)
+		return nil, fmt.Errorf("start child command %q: %w", opts.Command, err)
+	}
+
+	if shimR != nil {
+		_ = shimR.Close()
+	}
+	if shimW != nil {
+		payload, merr := json.Marshal(opts.Layer2)
+		if merr == nil {
+			_, _ = shimW.Write(payload)
+		}
+		_ = shimW.Close()
+	}
+
+	pid := cmd.Process.Pid
+	mp := &ManagedProcess{
+		cmd:      cmd,
+		pid:      pid,
+		pgid:     pid,
+		stdin:    stdinPipe,
+		stdout:   stdoutPipe,
+		waitDone: make(chan struct{}),
+	}
+
+	if opts.Layer2.enabled() {
+		if !useShim {
+			applyParentPrlimitsLinux(pid, opts.Layer2, stderrOut)
+		}
+		if !opts.Layer2.DisableCgroups {
+			mp.cgroupDir = tryAttachCgroupV2(pid, opts.Layer2)
+		}
+	}
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = mp.Kill()
+		case <-mp.waitDone:
+		}
+	}()
+
+	return mp, nil
+}
+
+func closePair(a, b *os.File) {
+	if a != nil {
+		_ = a.Close()
+	}
+	if b != nil {
+		_ = b.Close()
+	}
+}
+
+func applyParentPrlimitsLinux(pid int, cfg Layer2Config, warnOut io.Writer) {
+	nofile := cfg.NofileLimit
+	if nofile == 0 {
+		nofile = DefaultNofileLimit
+	}
+	var curNofile unix.Rlimit
+	if err := unix.Prlimit(pid, unix.RLIMIT_NOFILE, nil, &curNofile); err == nil {
+		limit := clampToMax(nofile, curNofile.Max)
+		newNofile := unix.Rlimit{Cur: limit, Max: limit}
+		_ = unix.Prlimit(pid, unix.RLIMIT_NOFILE, &newNofile, nil)
+	}
+
+	var curNproc unix.Rlimit
+	if err := unix.Prlimit(pid, unix.RLIMIT_NPROC, nil, &curNproc); err == nil {
+		limit := computeSafeNprocLimit(cfg, curNproc.Max, warnOut)
+		newNproc := unix.Rlimit{Cur: limit, Max: limit}
+		_ = unix.Prlimit(pid, unix.RLIMIT_NPROC, &newNproc, nil)
+	}
+}
+
+func clampToMax(val, max uint64) uint64 {
+	if max != unix.RLIM_INFINITY && val > max {
+		return max
+	}
+	return val
+}
+
+// countUIDTasks scans /proc/*/status to count active threads/tasks owned by uid.
+func countUIDTasks(uid int) int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		if _, err := strconv.Atoi(name); err != nil {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", name, "status"))
+		if err != nil {
+			continue
+		}
+		var (
+			realUID = -1
+			threads = 1
+		)
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "Uid:") {
+				fields := strings.Fields(line[4:])
+				if len(fields) >= 1 {
+					if v, err := strconv.Atoi(fields[0]); err == nil {
+						realUID = v
+					}
+				}
+			} else if strings.HasPrefix(line, "Threads:") {
+				fields := strings.Fields(line[8:])
+				if len(fields) >= 1 {
+					if v, err := strconv.Atoi(fields[0]); err == nil && v > 0 {
+						threads = v
+					}
+				}
+			}
+		}
+		if realUID == uid {
+			total += threads
+		}
+	}
+	return total
+}
+
+func computeSafeNprocLimit(cfg Layer2Config, rlimMax uint64, warnOut io.Writer) uint64 {
+	requested := cfg.NprocLimit
+	if requested == 0 {
+		requested = DefaultNprocLimit
+	}
+	if !cfg.StrictNproc {
+		uid := os.Getuid()
+		tasks := countUIDTasks(uid)
+		safeFloor := uint64(tasks) + 16
+		if requested < safeFloor {
+			if warnOut != nil {
+				fmt.Fprintf(warnOut, "mcp-guard sandbox: clamping RLIMIT_NPROC from %d to %d (uid=%d active_tasks=%d)\n", requested, safeFloor, uid, tasks)
+			}
+			requested = safeFloor
+		}
+	}
+	return clampToMax(requested, rlimMax)
+}
+
+func tryAttachCgroupV2(pid int, cfg Layer2Config) string {
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+		return ""
+	}
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return ""
+	}
+	var relCgroup string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.HasPrefix(line, "0::") {
+			relCgroup = strings.TrimPrefix(line, "0::")
+			break
+		}
+	}
+	if relCgroup == "" {
+		return ""
+	}
+	parentCgroup := filepath.Join("/sys/fs/cgroup", filepath.Clean(relCgroup))
+	subDir := filepath.Join(parentCgroup, fmt.Sprintf("mcp-guard-%d", pid))
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		return ""
+	}
+	memLimit := cfg.MemoryLimitBytes
+	if memLimit == 0 {
+		memLimit = DefaultMemoryLimitBytes
+	}
+	nprocLimit := cfg.NprocLimit
+	if nprocLimit == 0 {
+		nprocLimit = DefaultNprocLimit
+	}
+	_ = os.WriteFile(filepath.Join(subDir, "memory.max"), []byte(strconv.FormatUint(memLimit, 10)), 0o644)
+	_ = os.WriteFile(filepath.Join(subDir, "pids.max"), []byte(strconv.FormatUint(nprocLimit, 10)), 0o644)
+	if err := os.WriteFile(filepath.Join(subDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
+		_ = os.Remove(subDir)
+		return ""
+	}
+	return subDir
+}
+
+func applySelfLayer2OS(cfg Layer2Config, warnOut io.Writer) error {
+	if warnOut == nil {
+		warnOut = os.Stderr
+	}
+	if !cfg.enabled() {
+		return nil
+	}
+
+	// 1. PR_SET_NO_NEW_PRIVS (required for Landlock and privilege drop).
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		fmt.Fprintf(warnOut, "mcp-guard sandbox: warning: prctl(PR_SET_NO_NEW_PRIVS) failed: %v\n", err)
+	}
+
+	// 2. Apply RLIMIT_NOFILE and RLIMIT_NPROC (NEVER RLIMIT_AS!).
+	nofile := cfg.NofileLimit
+	if nofile == 0 {
+		nofile = DefaultNofileLimit
+	}
+	var curNofile unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &curNofile); err == nil {
+		limit := clampToMax(nofile, curNofile.Max)
+		_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: limit, Max: limit})
+	}
+
+	var curNproc unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NPROC, &curNproc); err == nil {
+		limit := computeSafeNprocLimit(cfg, curNproc.Max, warnOut)
+		_ = unix.Setrlimit(unix.RLIMIT_NPROC, &unix.Rlimit{Cur: limit, Max: limit})
+	}
+
+	// 3. Apply Landlock LSM when WriteTokenFile or RequireDirIsolation is enabled.
+	if cfg.WriteTokenFile || cfg.RequireDirIsolation {
+		if err := applyLandlockLSM(cfg, warnOut); err != nil {
+			fmt.Fprintf(warnOut, "mcp-guard sandbox: warning: Landlock LSM unavailable (%v); continuing with non-Landlock isolation\n", err)
+		}
+	}
+
+	return nil
+}
+
+func isPathWithin(parent, child string) bool {
+	if parent == "" || child == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(child))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
+}
+
+func applyLandlockLSM(cfg Layer2Config, warnOut io.Writer) error {
+	attr := landlockRulesetAttr{
+		HandledAccessFS: landlockABIV1AllFS,
+	}
+	r1, _, errno := unix.Syscall(
+		unix.SYS_LANDLOCK_CREATE_RULESET,
+		uintptr(unsafe.Pointer(&attr)),
+		unsafe.Sizeof(attr),
+		0,
+	)
+	if errno != 0 {
+		if errno == unix.ENOSYS || errno == unix.EOPNOTSUPP {
+			return fmt.Errorf("kernel does not support Landlock (%v)", errno)
+		}
+		return fmt.Errorf("landlock_create_ruleset: %v", errno)
+	}
+	rulesetFD := int(r1)
+	defer func() { _ = unix.Close(rulesetFD) }()
+
+	stateDirClean := ""
+	if strings.TrimSpace(cfg.StateDir) != "" {
+		stateDirClean = filepath.Clean(cfg.StateDir)
+	}
+
+	addRule := func(path string, access uint64) {
+		clean := filepath.Clean(path)
+		if stateDirClean != "" && (isPathWithin(stateDirClean, clean) || isPathWithin(clean, stateDirClean)) {
+			// Never allow broad access to a parent containing StateDir (e.g. /tmp when StateDir is inside /tmp).
+			return
+		}
+		fd, oerr := unix.Open(clean, unix.O_PATH|unix.O_CLOEXEC, 0)
+		if oerr != nil {
+			return
+		}
+		defer func() { _ = unix.Close(fd) }()
+
+		var st unix.Stat_t
+		if ferr := unix.Fstat(fd, &st); ferr != nil {
+			return
+		}
+		effAccess := access
+		if (st.Mode & unix.S_IFMT) != unix.S_IFDIR {
+			effAccess &= landlockFileMask
+		}
+		if effAccess == 0 {
+			return
+		}
+
+		// struct landlock_path_beneath_attr { __u64 allowed_access; __s32 parent_fd; } __attribute__((packed));
+		var buf [12]byte
+		binary.NativeEndian.PutUint64(buf[0:8], effAccess)
+		binary.NativeEndian.PutUint32(buf[8:12], uint32(int32(fd)))
+
+		_, _, rerr := unix.Syscall6(
+			unix.SYS_LANDLOCK_ADD_RULE,
+			uintptr(rulesetFD),
+			uintptr(unix.LANDLOCK_RULE_PATH_BENEATH),
+			uintptr(unsafe.Pointer(&buf[0])),
+			0, 0, 0,
+		)
+		if rerr != 0 && warnOut != nil {
+			fmt.Fprintf(warnOut, "mcp-guard sandbox: warning: landlock_add_rule(%q) failed: %v\n", clean, rerr)
+		}
+	}
+
+	// Standard system runtime read/exec roots.
+	for _, sysPath := range []string{"/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt", "/proc", "/dev"} {
+		addRule(sysPath, landlockReadExec)
+	}
+	if exe, err := os.Executable(); err == nil {
+		addRule(filepath.Dir(exe), landlockReadExec)
+	}
+	if wd, err := os.Getwd(); err == nil && (stateDirClean == "" || !isPathWithin(wd, stateDirClean)) {
+		addRule(wd, landlockReadExec)
+	}
+	// Allow /tmp only if StateDir does not live inside /tmp.
+	if tmpDir := os.TempDir(); tmpDir != "" && (stateDirClean == "" || !isPathWithin(tmpDir, stateDirClean)) {
+		addRule(tmpDir, landlockReadWrite)
+	}
+
+	for _, root := range cfg.AllowedRoots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		addRule(root, landlockReadWrite)
+	}
+
+	_, _, rerr := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, uintptr(rulesetFD), 0, 0)
+	if rerr != 0 {
+		return fmt.Errorf("landlock_restrict_self: %v", rerr)
+	}
+	return nil
+}
+
+func runSelfLayer2ShimOS(args []string) error {
+	shimFD := -1
+	sepIdx := -1
+	for i, arg := range args {
+		if arg == "--" {
+			sepIdx = i
+			break
+		}
+		if strings.HasPrefix(arg, "--shim-fd=") {
+			val := strings.TrimPrefix(arg, "--shim-fd=")
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 3 {
+				return fmt.Errorf("invalid --shim-fd value %q", val)
+			}
+			shimFD = n
+		}
+	}
+	if shimFD < 3 {
+		return errors.New("missing --shim-fd=<fd> argument")
+	}
+	if sepIdx < 0 || sepIdx+1 >= len(args) {
+		return errors.New("missing target command after '--'")
+	}
+
+	shimFile := os.NewFile(uintptr(shimFD), "shim-fd")
+	rawCfg, rerr := io.ReadAll(io.LimitReader(shimFile, 1<<20))
+	_ = shimFile.Close()
+	if rerr != nil {
+		return fmt.Errorf("read shim config from fd %d: %w", shimFD, rerr)
+	}
+
+	var cfg Layer2Config
+	if len(strings.TrimSpace(string(rawCfg))) > 0 {
+		if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+			return fmt.Errorf("decode shim config: %w", err)
+		}
+	}
+
+	if err := applySelfLayer2OS(cfg, os.Stderr); err != nil {
+		return err
+	}
+
+	targetCmd := args[sepIdx+1]
+	resolvedCmd, err := exec.LookPath(targetCmd)
+	if err != nil {
+		return fmt.Errorf("resolve command %q: %w", targetCmd, err)
+	}
+	targetArgs := append([]string{targetCmd}, args[sepIdx+2:]...)
+	return unix.Exec(resolvedCmd, targetArgs, os.Environ())
+}

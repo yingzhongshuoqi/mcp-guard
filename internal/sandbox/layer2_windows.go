@@ -1,0 +1,530 @@
+//go:build windows
+
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	disableMaxPrivilegeFlag uint32 = 0x1
+)
+
+var procCreateRestrictedToken = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateRestrictedToken")
+
+// ManagedProcess represents a subprocess running under Windows Layer 2 isolation
+// (CREATE_SUSPENDED + StartupInfoEx PROC_THREAD_ATTRIBUTE_HANDLE_LIST + JobObject + optional Restricted Token).
+type ManagedProcess struct {
+	mu      sync.Mutex
+	pid     int
+	job     windows.Handle
+	proc    windows.Handle
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	drainWg sync.WaitGroup
+
+	waitOnce sync.Once
+	waitErr  error
+	waitDone chan struct{}
+}
+
+func (p *ManagedProcess) PID() int {
+	if p == nil {
+		return 0
+	}
+	return p.pid
+}
+
+func (p *ManagedProcess) PGID() int {
+	if p == nil {
+		return 0
+	}
+	return p.pid
+}
+
+func (p *ManagedProcess) Stdin() io.WriteCloser {
+	if p == nil {
+		return nil
+	}
+	return p.stdin
+}
+
+func (p *ManagedProcess) Stdout() io.ReadCloser {
+	if p == nil {
+		return nil
+	}
+	return p.stdout
+}
+
+func (p *ManagedProcess) Wait() error {
+	if p == nil {
+		return nil
+	}
+	p.waitOnce.Do(func() {
+		p.mu.Lock()
+		proc := p.proc
+		p.mu.Unlock()
+
+		var waitErr error
+		if proc != 0 {
+			event, err := windows.WaitForSingleObject(proc, windows.INFINITE)
+			if err != nil {
+				waitErr = err
+			} else if event != windows.WAIT_OBJECT_0 {
+				waitErr = fmt.Errorf("WaitForSingleObject returned %d", event)
+			} else {
+				var code uint32
+				if gerr := windows.GetExitCodeProcess(proc, &code); gerr != nil {
+					waitErr = gerr
+				} else if code != 0 {
+					waitErr = fmt.Errorf("exit status %d", code)
+				}
+			}
+		}
+
+		// Wait for stdout/stderr drain goroutines before returning.
+		p.drainWg.Wait()
+		close(p.waitDone)
+
+		p.mu.Lock()
+		if p.proc != 0 {
+			_ = windows.CloseHandle(p.proc)
+			p.proc = 0
+		}
+		p.mu.Unlock()
+
+		p.waitErr = waitErr
+	})
+	return p.waitErr
+}
+
+func (p *ManagedProcess) Kill() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	job := p.job
+	p.job = 0
+	proc := p.proc
+	stdin := p.stdin
+	p.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+
+	var firstErr error
+	hadJob := job != 0
+	if hadJob {
+		if err := windows.TerminateJobObject(job, 1); err != nil {
+			firstErr = err
+		}
+		_ = windows.CloseHandle(job)
+	}
+	if proc != 0 {
+		if err := windows.TerminateProcess(proc, 1); err != nil && !hadJob && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (p *ManagedProcess) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	job := p.job
+	p.job = 0
+	proc := p.proc
+	p.proc = 0
+	stdin := p.stdin
+	p.mu.Unlock()
+
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	var firstErr error
+	if job != 0 {
+		if err := windows.CloseHandle(job); err != nil {
+			firstErr = err
+		}
+	}
+	if proc != 0 {
+		if err := windows.CloseHandle(proc); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func createUnicodeEnvBlock(env []string) *uint16 {
+	if env == nil {
+		return nil
+	}
+	if len(env) == 0 {
+		empty := []uint16{0, 0}
+		return &empty[0]
+	}
+	var total []uint16
+	for _, entry := range env {
+		if strings.IndexByte(entry, 0) >= 0 {
+			continue
+		}
+		total = append(total, utf16.Encode([]rune(entry))...)
+		total = append(total, 0)
+	}
+	total = append(total, 0)
+	if len(total) < 2 {
+		total = []uint16{0, 0}
+	}
+	return &total[0]
+}
+
+func createRestrictedPrimaryToken() (windows.Token, error) {
+	var procTok windows.Token
+	err := windows.OpenProcessToken(
+		windows.CurrentProcess(),
+		windows.TOKEN_DUPLICATE|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_QUERY,
+		&procTok,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("OpenProcessToken: %w", err)
+	}
+	defer func() { _ = procTok.Close() }()
+
+	var restricted windows.Token
+	r1, _, callErr := procCreateRestrictedToken.Call(
+		uintptr(procTok),
+		uintptr(disableMaxPrivilegeFlag),
+		0, 0,
+		0, 0,
+		0, 0,
+		uintptr(unsafe.Pointer(&restricted)),
+	)
+	if r1 == 0 {
+		return 0, fmt.Errorf("CreateRestrictedToken: %w", callErr)
+	}
+	return restricted, nil
+}
+
+func deduplicateHandles(handles []windows.Handle) []windows.Handle {
+	seen := make(map[windows.Handle]struct{}, len(handles))
+	out := make([]windows.Handle, 0, len(handles))
+	for _, h := range handles {
+		if h == 0 || h == windows.InvalidHandle {
+			continue
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		out = append(out, h)
+	}
+	return out
+}
+
+func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, error) {
+	if strings.TrimSpace(opts.Command) == "" {
+		return nil, errors.New("sandbox: command cannot be empty")
+	}
+
+	resolvedCmd, err := exec.LookPath(opts.Command)
+	if err != nil {
+		return nil, fmt.Errorf("resolve command %q: %w", opts.Command, err)
+	}
+
+	stderrOut := opts.Stderr
+	if stderrOut == nil {
+		stderrOut = os.Stderr
+	}
+
+	// Create 3 OS pipes (Go os.Pipe sets HANDLE_FLAG_INHERIT=0 on all ends).
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("create stdin pipe: %w", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return nil, fmt.Errorf("create stdout pipe: %w", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return nil, fmt.Errorf("create stderr pipe: %w", err)
+	}
+
+	closeAllPipes := func() {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
+	}
+
+	childStdinH := windows.Handle(stdinR.Fd())
+	childStdoutH := windows.Handle(stdoutW.Fd())
+	childStderrH := windows.Handle(stderrW.Fd())
+
+	for _, h := range []windows.Handle{childStdinH, childStdoutH, childStderrH} {
+		if err := windows.SetHandleInformation(h, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
+			closeAllPipes()
+			return nil, fmt.Errorf("SetHandleInformation: %w", err)
+		}
+	}
+
+	handleList := deduplicateHandles([]windows.Handle{childStdinH, childStdoutH, childStderrH})
+	attrList, err := windows.NewProcThreadAttributeList(1)
+	if err != nil {
+		closeAllPipes()
+		return nil, fmt.Errorf("NewProcThreadAttributeList: %w", err)
+	}
+	defer attrList.Delete()
+
+	if err := attrList.Update(
+		windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+		unsafe.Pointer(&handleList[0]),
+		uintptr(len(handleList))*unsafe.Sizeof(handleList[0]),
+	); err != nil {
+		closeAllPipes()
+		return nil, fmt.Errorf("UpdateProcThreadAttribute(HANDLE_LIST): %w", err)
+	}
+
+	var siEx windows.StartupInfoEx
+	siEx.StartupInfo.Cb = uint32(unsafe.Sizeof(siEx))
+	siEx.StartupInfo.Flags = windows.STARTF_USESTDHANDLES | windows.STARTF_USESHOWWINDOW
+	siEx.StartupInfo.ShowWindow = windows.SW_HIDE
+	siEx.StartupInfo.StdInput = childStdinH
+	siEx.StartupInfo.StdOutput = childStdoutH
+	siEx.StartupInfo.StdErr = childStderrH
+	siEx.ProcThreadAttributeList = attrList.List()
+
+	app16, err := windows.UTF16PtrFromString(resolvedCmd)
+	if err != nil {
+		closeAllPipes()
+		return nil, err
+	}
+	cmdLineStr := windows.ComposeCommandLine(append([]string{resolvedCmd}, opts.Args...))
+	cmdLine16, err := windows.UTF16PtrFromString(cmdLineStr)
+	if err != nil {
+		closeAllPipes()
+		return nil, err
+	}
+
+	var dir16 *uint16
+	if strings.TrimSpace(opts.Dir) != "" {
+		dir16, err = windows.UTF16PtrFromString(opts.Dir)
+		if err != nil {
+			closeAllPipes()
+			return nil, err
+		}
+	}
+
+	envBlock := createUnicodeEnvBlock(opts.Env)
+
+	flags := uint32(windows.CREATE_SUSPENDED |
+		windows.CREATE_UNICODE_ENVIRONMENT |
+		windows.CREATE_NEW_PROCESS_GROUP |
+		windows.CREATE_NO_WINDOW |
+		windows.EXTENDED_STARTUPINFO_PRESENT)
+
+	var pi windows.ProcessInformation
+	launched := false
+
+	// Step 1/2: Attempt restricted token launch when WriteTokenFile || RequireDirIsolation.
+	if opts.Layer2.enabled() && (opts.Layer2.WriteTokenFile || opts.Layer2.RequireDirIsolation) {
+		tok, terr := createRestrictedPrimaryToken()
+		if terr != nil {
+			fmt.Fprintf(stderrOut, "mcp-guard sandbox: warning: restricted token unavailable (%v); falling back to standard Launch\n", terr)
+		} else {
+			cerr := windows.CreateProcessAsUser(
+				tok,
+				app16,
+				cmdLine16,
+				nil,
+				nil,
+				true,
+				flags,
+				envBlock,
+				dir16,
+				&siEx.StartupInfo,
+				&pi,
+			)
+			_ = tok.Close()
+			if cerr == nil {
+				launched = true
+			} else {
+				fmt.Fprintf(stderrOut, "mcp-guard sandbox: warning: CreateProcessAsUser failed (%v); falling back to CreateProcessW\n", cerr)
+			}
+		}
+	}
+
+	if !launched {
+		if err := windows.CreateProcess(
+			app16,
+			cmdLine16,
+			nil,
+			nil,
+			true,
+			flags,
+			envBlock,
+			dir16,
+			&siEx.StartupInfo,
+			&pi,
+		); err != nil {
+			closeAllPipes()
+			return nil, fmt.Errorf("CreateProcess(%q): %w", opts.Command, err)
+		}
+	}
+
+	runtime.KeepAlive(handleList)
+	runtime.KeepAlive(envBlock)
+	runtime.KeepAlive(app16)
+	runtime.KeepAlive(cmdLine16)
+	runtime.KeepAlive(dir16)
+
+	// Close child-side pipe ends in parent immediately so EOF propagates cleanly.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+
+	// Step 3: Bind Job Object while the child main thread is still CREATE_SUSPENDED.
+	var jobHandle windows.Handle
+	if opts.Layer2.enabled() {
+		job, jerr := windows.CreateJobObject(nil, nil)
+		if jerr != nil {
+			_ = windows.TerminateProcess(pi.Process, 1)
+			_ = windows.CloseHandle(pi.Thread)
+			_ = windows.CloseHandle(pi.Process)
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			return nil, fmt.Errorf("CreateJobObject: %w", jerr)
+		}
+
+		nprocLimit := opts.Layer2.NprocLimit
+		if nprocLimit == 0 {
+			nprocLimit = DefaultNprocLimit
+		}
+		memLimit := opts.Layer2.MemoryLimitBytes
+		if memLimit == 0 {
+			memLimit = DefaultMemoryLimitBytes
+		}
+
+		var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+			windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+			windows.JOB_OBJECT_LIMIT_PROCESS_MEMORY
+		info.BasicLimitInformation.ActiveProcessLimit = uint32(nprocLimit)
+		info.ProcessMemoryLimit = uintptr(memLimit)
+
+		if _, serr := windows.SetInformationJobObject(
+			job,
+			windows.JobObjectExtendedLimitInformation,
+			uintptr(unsafe.Pointer(&info)),
+			uint32(unsafe.Sizeof(info)),
+		); serr != nil {
+			_ = windows.CloseHandle(job)
+			_ = windows.TerminateProcess(pi.Process, 1)
+			_ = windows.CloseHandle(pi.Thread)
+			_ = windows.CloseHandle(pi.Process)
+			_ = stdinW.Close()
+			_ = stdoutR.Close()
+			_ = stderrR.Close()
+			return nil, fmt.Errorf("SetInformationJobObject: %w", serr)
+		}
+
+		if aerr := windows.AssignProcessToJobObject(job, pi.Process); aerr != nil {
+			_ = windows.CloseHandle(job)
+			fmt.Fprintf(stderrOut, "mcp-guard sandbox: warning: AssignProcessToJobObject failed (%v); continuing without job limits\n", aerr)
+		} else {
+			jobHandle = job
+		}
+	}
+
+	// Step 4: ResumeThread -> close pi.Thread.
+	if _, rerr := windows.ResumeThread(pi.Thread); rerr != nil {
+		if jobHandle != 0 {
+			_ = windows.TerminateJobObject(jobHandle, 1)
+			_ = windows.CloseHandle(jobHandle)
+		}
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return nil, fmt.Errorf("ResumeThread: %w", rerr)
+	}
+	_ = windows.CloseHandle(pi.Thread)
+
+	mp := &ManagedProcess{
+		pid:      int(pi.ProcessId),
+		job:      jobHandle,
+		proc:     pi.Process,
+		waitDone: make(chan struct{}),
+	}
+
+	if opts.Stdin != nil {
+		go func() {
+			_, _ = io.Copy(stdinW, opts.Stdin)
+			_ = stdinW.Close()
+		}()
+	} else {
+		mp.stdin = stdinW
+	}
+
+	if opts.Stdout != nil {
+		mp.drainWg.Add(1)
+		go func() {
+			defer mp.drainWg.Done()
+			_, _ = io.Copy(opts.Stdout, stdoutR)
+			_ = stdoutR.Close()
+		}()
+	} else {
+		mp.stdout = stdoutR
+	}
+
+	mp.drainWg.Add(1)
+	go func() {
+		defer mp.drainWg.Done()
+		_, _ = io.Copy(stderrOut, stderrR)
+		_ = stderrR.Close()
+	}()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = mp.Kill()
+		case <-mp.waitDone:
+		}
+	}()
+
+	return mp, nil
+}
+
+func applySelfLayer2OS(_ Layer2Config, _ io.Writer) error {
+	return nil
+}
+
+func runSelfLayer2ShimOS(_ []string) error {
+	return errors.New("sandbox self-shim is only supported on Linux")
+}

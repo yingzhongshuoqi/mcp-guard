@@ -1,0 +1,353 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"golang.org/x/sys/unix"
+)
+
+func TestHelperSandboxLinuxProcess(t *testing.T) {
+	mode := os.Getenv("MCP_GUARD_SANDBOX_HELPER")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "v8_reserve":
+		const twoGiB = 2 << 30
+		mem, err := unix.Mmap(-1, 0, twoGiB, unix.PROT_NONE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+		if err != nil {
+			t.Fatalf("mmap 2GiB PROT_NONE failed (RLIMIT_AS must NOT be set): %v", err)
+		}
+		_ = unix.Munmap(mem)
+		os.Stdout.WriteString("V8_RESERVE_OK\n")
+	case "check_self_layer2":
+		stateDir := os.Getenv("MCP_GUARD_TEST_STATE_DIR")
+		allowedDir := os.Getenv("MCP_GUARD_TEST_ALLOWED_DIR")
+		cfg := Layer2Config{
+			WriteTokenFile: true,
+			AllowedRoots:   []string{allowedDir},
+			StateDir:       stateDir,
+		}
+		if err := ApplySelfLayer2(cfg); err != nil {
+			t.Fatalf("ApplySelfLayer2: %v", err)
+		}
+		noNewPrivs, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+		if err != nil || noNewPrivs != 1 {
+			t.Fatalf("expected PR_GET_NO_NEW_PRIVS=1, got %d err=%v", noNewPrivs, err)
+		}
+		var nofile unix.Rlimit
+		if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &nofile); err != nil {
+			t.Fatalf("Getrlimit(NOFILE): %v", err)
+		}
+		if nofile.Cur > DefaultNofileLimit {
+			t.Fatalf("expected RLIMIT_NOFILE <= %d, got %d", DefaultNofileLimit, nofile.Cur)
+		}
+		if allowedDir != "" {
+			if err := os.WriteFile(filepath.Join(allowedDir, "ok.txt"), []byte("ok"), 0o600); err != nil {
+				t.Fatalf("write inside allowedDir failed: %v", err)
+			}
+		}
+		os.Stdout.WriteString("SELF_LAYER2_OK\n")
+	case "shim_exec":
+		// Invoke RunSelfLayer2Shim directly using FD 3 passed via ExtraFiles.
+		if err := RunSelfLayer2Shim([]string{
+			"--shim-fd=3",
+			"--",
+			"/bin/sh",
+			"-c",
+			"env",
+		}); err != nil {
+			t.Fatalf("RunSelfLayer2Shim: %v", err)
+		}
+	case "spawn_grandchild":
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSandboxProcess$")
+		cmd.Env = []string{"MCP_GUARD_SANDBOX_HELPER=sleep"}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("spawn grandchild: %v", err)
+		}
+		os.Stdout.WriteString("GRANDCHILD_PID=" + strconv.Itoa(cmd.Process.Pid) + "\n")
+		_ = cmd.Wait()
+	}
+	os.Exit(0)
+}
+
+func TestLinux_SymlinkAndParentDirEscapeBlocked(t *testing.T) {
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("TOP_SECRET"), 0o600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+
+	workspace := t.TempDir()
+	roots := []string{workspace}
+
+	// 1. Direct file symlink pointing outside workspace.
+	fileLink := filepath.Join(workspace, "link.txt")
+	if err := os.Symlink(secretPath, fileLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	_, err := PreForwardCheck(roots, fileLink)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+	_, err = ManagedReadFile(roots, fileLink, 1024)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+	err = ManagedWriteFile(roots, fileLink, []byte("overwrite"), 0o600)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// Confirm outside secret was never touched.
+	got, _ := os.ReadFile(secretPath)
+	if string(got) != "TOP_SECRET" {
+		t.Fatalf("outside secret was modified: %q", string(got))
+	}
+
+	// 2. Intermediate parent directory symlink pointing outside workspace.
+	dirLink := filepath.Join(workspace, "sublink")
+	if err := os.Symlink(outside, dirLink); err != nil {
+		t.Fatalf("dir symlink: %v", err)
+	}
+	nestedTarget := filepath.Join(dirLink, "secret.txt")
+	_, err = PreForwardCheck(roots, nestedTarget)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+	_, err = ManagedReadFile(roots, nestedTarget, 1024)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+	err = ManagedWriteFile(roots, filepath.Join(dirLink, "new.txt"), []byte("hacked"), 0o600)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// 3. Dangling symlink must also be rejected with -32015.
+	dangling := filepath.Join(workspace, "dangling.txt")
+	if err := os.Symlink(filepath.Join(outside, "nonexistent.txt"), dangling); err != nil {
+		t.Fatalf("dangling symlink: %v", err)
+	}
+	_, err = PreForwardCheck(roots, dangling)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+}
+
+func TestLinux_ConcurrentSymlinkTOCTOURace(t *testing.T) {
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "shadow.txt")
+	if err := os.WriteFile(secretPath, []byte("SECRET_SHADOW_DATA"), 0o600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+
+	workspace := t.TempDir()
+	roots := []string{workspace}
+	normalSrc := filepath.Join(workspace, "normal.txt")
+	linkSrc := filepath.Join(workspace, "symlink_tmp.txt")
+	target := filepath.Join(workspace, "data.txt")
+	if err := os.WriteFile(normalSrc, []byte("SAFE_DATA"), 0o600); err != nil {
+		t.Fatalf("write normal: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var racerWg sync.WaitGroup
+	racerWg.Add(1)
+	go func() {
+		defer racerWg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.Remove(linkSrc)
+			if i%2 == 0 {
+				_ = os.Symlink(secretPath, linkSrc)
+			} else {
+				_ = os.WriteFile(linkSrc, []byte("SAFE_DATA"), 0o600)
+			}
+			_ = os.Rename(linkSrc, target)
+		}
+	}()
+
+	const attempts = 250
+	for i := 0; i < attempts; i++ {
+		data, err := ManagedReadFile(roots, target, 1024)
+		if err == nil {
+			if bytes.Contains(data, []byte("SECRET_SHADOW_DATA")) {
+				close(stop)
+				racerWg.Wait()
+				t.Fatalf("TOCTOU leak on attempt %d: read outside secret %q", i, string(data))
+			}
+		} else if pe, ok := protocol.AsProtocolError(err); ok && pe.Code != protocol.ErrPathTraversalOrSymlink {
+			close(stop)
+			racerWg.Wait()
+			t.Fatalf("unexpected protocol error code %d: %v", pe.Code, err)
+		}
+
+		werr := ManagedWriteFile(roots, target, []byte("SAFE_WRITE"), 0o600)
+		if werr != nil {
+			if pe, ok := protocol.AsProtocolError(werr); ok && pe.Code != protocol.ErrPathTraversalOrSymlink {
+				close(stop)
+				racerWg.Wait()
+				t.Fatalf("unexpected write protocol error code %d: %v", pe.Code, werr)
+			}
+		}
+	}
+
+	close(stop)
+	racerWg.Wait()
+
+	// Verify outside file untouched.
+	got, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatalf("read secret: %v", err)
+	}
+	if string(got) != "SECRET_SHADOW_DATA" {
+		t.Fatalf("outside secret modified during TOCTOU race: %q", string(got))
+	}
+}
+
+func TestLinux_ApplySelfLayer2AndShimFD(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	allowedDir := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
+		t.Fatalf("mkdir allowed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. ApplySelfLayer2 inside child helper.
+	var out, errBuf syncBuf
+	mp, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
+		Env: []string{
+			"MCP_GUARD_SANDBOX_HELPER=check_self_layer2",
+			"MCP_GUARD_TEST_STATE_DIR=" + stateDir,
+			"MCP_GUARD_TEST_ALLOWED_DIR=" + allowedDir,
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	if err := mp.Wait(); err != nil {
+		t.Fatalf("helper failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errBuf.String())
+	}
+	_ = mp.Close()
+	if !strings.Contains(out.String(), "SELF_LAYER2_OK") {
+		t.Fatalf("expected SELF_LAYER2_OK, got %q", out.String())
+	}
+
+	// 2. Test RunSelfLayer2Shim via pipe FD 3 and confirm zero shim env vars leak.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	cfgBytes, _ := json.Marshal(Layer2Config{
+		WriteTokenFile: true,
+		AllowedRoots:   []string{allowedDir},
+		StateDir:       stateDir,
+	})
+	_, _ = w.Write(cfgBytes)
+	_ = w.Close()
+
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperSandboxLinuxProcess$")
+	cmd.Env = []string{"MCP_GUARD_SANDBOX_HELPER=shim_exec"}
+	cmd.ExtraFiles = []*os.File{r}
+	var shimOut, shimErr bytes.Buffer
+	cmd.Stdout = &shimOut
+	cmd.Stderr = &shimErr
+
+	// Note: shim_exec swaps helper mode only via env; check that no MCP_GUARD_SHIM* env exists.
+	if err := cmd.Run(); err != nil {
+		_ = r.Close()
+		t.Fatalf("shim_exec failed: %v\nstdout=%s\nstderr=%s", err, shimOut.String(), shimErr.String())
+	}
+	_ = r.Close()
+	if strings.Contains(shimOut.String(), "SHIM") {
+		t.Fatalf("unexpected shim env var leaked: %q", shimOut.String())
+	}
+}
+
+func TestLinux_ProcessGroupKillTree(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var out syncBuf
+	mp, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
+		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=spawn_grandchild"},
+		Stdout:  &out,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	defer func() { _ = mp.Close() }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var grandchildPID int
+	for time.Now().Before(deadline) {
+		s := out.String()
+		if idx := strings.Index(s, "GRANDCHILD_PID="); idx >= 0 {
+			line := strings.TrimSpace(s[idx+len("GRANDCHILD_PID="):])
+			if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+				line = line[:nl]
+			}
+			grandchildPID, _ = strconv.Atoi(strings.TrimSpace(line))
+			if grandchildPID > 0 {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if grandchildPID <= 0 {
+		_ = mp.Kill()
+		t.Fatalf("grandchild pid not observed; stdout=%q", out.String())
+	}
+
+	if err := mp.Kill(); err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	_ = mp.Wait()
+
+	// Verify grandchild process group member is dead (ESRCH).
+	time.Sleep(25 * time.Millisecond)
+	if err := unix.Kill(grandchildPID, 0); err != unix.ESRCH {
+		t.Fatalf("expected grandchild pid %d to be terminated (ESRCH), got err=%v", grandchildPID, err)
+	}
+}
+
+
+func TestLinux_V8VirtualReserve(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var v8Out, v8Err syncBuf
+	v8Proc, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
+		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=v8_reserve"},
+		Stdout:  &v8Out,
+		Stderr:  &v8Err,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(v8_reserve): %v", err)
+	}
+	if err := v8Proc.Wait(); err != nil {
+		t.Fatalf("V8 2GiB virtual reserve failed under Layer 2: %v (stdout=%q stderr=%q)", err, v8Out.String(), v8Err.String())
+	}
+	_ = v8Proc.Close()
+	if !strings.Contains(v8Out.String(), "V8_RESERVE_OK") {
+		t.Fatalf("expected V8_RESERVE_OK, got stdout=%q stderr=%q", v8Out.String(), v8Err.String())
+	}
+}

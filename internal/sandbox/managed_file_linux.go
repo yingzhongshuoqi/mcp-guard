@@ -1,0 +1,305 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"golang.org/x/sys/unix"
+)
+
+func isSymlinkOrEscapeErrno(err error) bool {
+	return errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EXDEV)
+}
+
+func openRootDirFD(matchedRoot string) (int, error) {
+	evalRoot, err := filepath.EvalSymlinks(matchedRoot)
+	if err != nil {
+		return -1, err
+	}
+	fd, err := unix.Open(evalRoot, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	return fd, nil
+}
+
+func preForwardCheckOS(allowedRoots []string, rawPath string) (string, error) {
+	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
+	if err != nil {
+		return "", err
+	}
+
+	rel, err := filepath.Rel(matchedRoot, cleanPath)
+	if err != nil {
+		return "", pathErr("path escapes allowed workspace root")
+	}
+
+	rootFD, err := openRootDirFD(matchedRoot)
+	if err != nil {
+		return "", fmt.Errorf("open workspace root %q: %w", matchedRoot, err)
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+
+	segments := splitRelSegments(rel)
+	if len(segments) == 0 {
+		return cleanPath, nil
+	}
+
+	// Fast path via openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) when target exists.
+	relSlash := filepath.ToSlash(rel)
+	fd2, err2 := unix.Openat2(rootFD, relSlash, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err2 == nil {
+		_ = unix.Close(fd2)
+		return cleanPath, nil
+	}
+	if isSymlinkOrEscapeErrno(err2) {
+		return "", pathErr("symlink or path escape detected")
+	}
+
+	// Fallback / missing-tail check: walk existing ancestors segment-by-segment with O_NOFOLLOW.
+	curFD := rootFD
+	ownsCur := false
+	defer func() {
+		if ownsCur && curFD >= 0 {
+			_ = unix.Close(curFD)
+		}
+	}()
+
+	for i, seg := range segments {
+		isLast := i == len(segments)-1
+		if isLast {
+			var st unix.Stat_t
+			ferr := unix.Fstatat(curFD, seg, &st, unix.AT_SYMLINK_NOFOLLOW)
+			if ferr == nil {
+				if (st.Mode & unix.S_IFMT) == unix.S_IFLNK {
+					return "", pathErr("symlink detected at target path")
+				}
+				return cleanPath, nil
+			}
+			if errors.Is(ferr, unix.ENOENT) {
+				return cleanPath, nil
+			}
+			if isSymlinkOrEscapeErrno(ferr) {
+				return "", pathErr("symlink or path escape detected")
+			}
+			return "", ferr
+		}
+
+		nextFD, oerr := unix.Openat(curFD, seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if oerr != nil {
+			if errors.Is(oerr, unix.ENOENT) {
+				// Ensure the missing segment isn't a dangling symlink or non-directory.
+				var st unix.Stat_t
+				if serr := unix.Fstatat(curFD, seg, &st, unix.AT_SYMLINK_NOFOLLOW); serr == nil && (st.Mode&unix.S_IFMT) == unix.S_IFLNK {
+					return "", pathErr("symlink detected in parent directory")
+				}
+				return cleanPath, nil
+			}
+			if isSymlinkOrEscapeErrno(oerr) || errors.Is(oerr, unix.ENOTDIR) {
+				return "", pathErr("symlink or non-directory escape detected in parent path")
+			}
+			return "", oerr
+		}
+		if ownsCur {
+			_ = unix.Close(curFD)
+		}
+		curFD = nextFD
+		ownsCur = true
+	}
+
+	return cleanPath, nil
+}
+
+func openFileReadFallbackLinux(rootFD int, segments []string) (int, error) {
+	curFD := rootFD
+	ownsCur := false
+	defer func() {
+		if ownsCur && curFD >= 0 {
+			_ = unix.Close(curFD)
+		}
+	}()
+
+	for i := 0; i < len(segments)-1; i++ {
+		nextFD, err := unix.Openat(curFD, segments[i], unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if isSymlinkOrEscapeErrno(err) || errors.Is(err, unix.ENOTDIR) {
+				return -1, pathErr("symlink or path escape detected in parent directory")
+			}
+			return -1, err
+		}
+		if ownsCur {
+			_ = unix.Close(curFD)
+		}
+		curFD = nextFD
+		ownsCur = true
+	}
+
+	leaf := segments[len(segments)-1]
+	leafFD, err := unix.Openat(curFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if isSymlinkOrEscapeErrno(err) {
+			return -1, pathErr("symlink or path escape detected at target")
+		}
+		return -1, err
+	}
+	return leafFD, nil
+}
+
+func managedReadFileOS(allowedRoots []string, rawPath string, maxBytes int) ([]byte, error) {
+	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
+	if err != nil {
+		return nil, err
+	}
+
+	rel, err := filepath.Rel(matchedRoot, cleanPath)
+	if err != nil {
+		return nil, pathErr("path escapes allowed workspace root")
+	}
+	segments := splitRelSegments(rel)
+	if len(segments) == 0 {
+		return nil, pathErr("cannot read workspace root directory as a file")
+	}
+
+	rootFD, err := openRootDirFD(matchedRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root %q: %w", matchedRoot, err)
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+
+	relSlash := filepath.ToSlash(rel)
+	fd, err := unix.Openat2(rootFD, relSlash, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) {
+			fd, err = openFileReadFallbackLinux(rootFD, segments)
+		} else if isSymlinkOrEscapeErrno(err) || errors.Is(err, unix.ENOTDIR) {
+			return nil, pathErr("symlink or path escape detected")
+		}
+	}
+	if err != nil {
+		var pe *protocol.ProtocolError
+		if errors.As(err, &pe) {
+			return nil, err
+		}
+		return nil, err
+	}
+
+	f := os.NewFile(uintptr(fd), cleanPath)
+	defer func() { _ = f.Close() }()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, err
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		return nil, pathErr("target is not a regular file")
+	}
+
+	if maxBytes > 0 {
+		data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxBytes {
+			return nil, fmt.Errorf("file size exceeds maxBytes (%d)", maxBytes)
+		}
+		return data, nil
+	}
+	return io.ReadAll(f)
+}
+
+func managedWriteFileOS(allowedRoots []string, rawPath string, data []byte, perm os.FileMode) error {
+	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
+	if err != nil {
+		return err
+	}
+
+	rel, err := filepath.Rel(matchedRoot, cleanPath)
+	if err != nil {
+		return pathErr("path escapes allowed workspace root")
+	}
+	segments := splitRelSegments(rel)
+	if len(segments) == 0 {
+		return pathErr("cannot write workspace root directory as a file")
+	}
+
+	rootFD, err := openRootDirFD(matchedRoot)
+	if err != nil {
+		return fmt.Errorf("open workspace root %q: %w", matchedRoot, err)
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+
+	curFD := rootFD
+	ownsCur := false
+	defer func() {
+		if ownsCur && curFD >= 0 {
+			_ = unix.Close(curFD)
+		}
+	}()
+
+	for i := 0; i < len(segments)-1; i++ {
+		seg := segments[i]
+		nextFD, oerr := unix.Openat(curFD, seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if errors.Is(oerr, unix.ENOENT) {
+			if merr := unix.Mkdirat(curFD, seg, 0o750); merr != nil && !errors.Is(merr, unix.EEXIST) {
+				if isSymlinkOrEscapeErrno(merr) {
+					return pathErr("symlink or path escape detected during directory creation")
+				}
+				return merr
+			}
+			nextFD, oerr = unix.Openat(curFD, seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		}
+		if oerr != nil {
+			if isSymlinkOrEscapeErrno(oerr) || errors.Is(oerr, unix.ENOTDIR) {
+				return pathErr("symlink or path escape detected in parent directory")
+			}
+			return oerr
+		}
+		if ownsCur {
+			_ = unix.Close(curFD)
+		}
+		curFD = nextFD
+		ownsCur = true
+	}
+
+	leaf := segments[len(segments)-1]
+	leafFD, err := unix.Openat(curFD, leaf, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm.Perm()))
+	if err != nil {
+		if isSymlinkOrEscapeErrno(err) || errors.Is(err, unix.EISDIR) {
+			return pathErr("symlink or directory target rejected on write")
+		}
+		return err
+	}
+
+	f := os.NewFile(uintptr(leafFD), cleanPath)
+	var st unix.Stat_t
+	if serr := unix.Fstat(leafFD, &st); serr != nil {
+		_ = f.Close()
+		return serr
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		_ = f.Close()
+		return pathErr("target is not a regular file")
+	}
+
+	for len(data) > 0 {
+		n, werr := f.Write(data)
+		if werr != nil {
+			_ = f.Close()
+			return werr
+		}
+		data = data[n:]
+	}
+	return f.Close()
+}
