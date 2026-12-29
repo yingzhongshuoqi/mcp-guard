@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -440,6 +441,11 @@ func applySelfLayer2WithTarget(cfg Layer2Config, targetBinary string, warnOut io
 		return nil
 	}
 
+	// PR_SET_NO_NEW_PRIVS and landlock_restrict_self are per-OS-thread attributes on Linux.
+	// Pin the goroutine to its OS thread so subsequent Landlock restriction and unix.Exec
+	// cannot migrate to an unrestricted thread.
+	runtime.LockOSThread()
+
 	// 1. PR_SET_NO_NEW_PRIVS (required for Landlock and privilege drop).
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		fmt.Fprintf(warnOut, "mcp-guard sandbox: warning: prctl(PR_SET_NO_NEW_PRIVS) failed: %v\n", err)
@@ -629,6 +635,8 @@ func runSelfLayer2ShimOS(args []string) error {
 		return fmt.Errorf("resolve command %q: %w", targetCmd, err)
 	}
 
+	// Pin to one OS thread across PR_SET_NO_NEW_PRIVS -> landlock_restrict_self -> unix.Exec.
+	runtime.LockOSThread()
 	if err := applySelfLayer2WithTarget(cfg, resolvedCmd, os.Stderr); err != nil {
 		return err
 	}
