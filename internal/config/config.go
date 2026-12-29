@@ -1,0 +1,409 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	DefaultVersion             = 1
+	DefaultListen              = "127.0.0.1:8787"
+	DefaultHitlTimeoutSec      = 60
+	DefaultActionDeny          = "deny"
+	DefaultActionAllow         = "allow"
+	DefaultMaxFrameBytes       = 4194304 // 4 MiB
+	DefaultMaxResponseBytes    = 1048576 // 1 MiB
+	DefaultMaxJSONDepth        = 64
+	DefaultClassifierTimeoutMs = 150
+	DefaultSQLitePath          = "~/.mcp-guard/ledger.db"
+	DefaultSQLiteSynchronous   = "NORMAL"
+	DefaultAuditLowRiskFlushMs = 10
+	DefaultOtelRingBufferBytes = 4194304 // 4 MiB
+	DefaultServerTimeoutMs     = 5000
+	EnvStateDir                = "MCP_GUARD_STATE_DIR"
+)
+
+type Config struct {
+	Version       int                     `yaml:"version"`
+	Daemon        DaemonConfig            `yaml:"daemon"`
+	Security      SecurityConfig          `yaml:"security"`
+	Observability ObservabilityConfig     `yaml:"observability"`
+	Servers       map[string]ServerConfig `yaml:"servers"`
+}
+
+type DaemonConfig struct {
+	Listen         string   `yaml:"listen"`           // default "127.0.0.1:8787"
+	StrictDaemon   bool     `yaml:"strict_daemon"`    // default true
+	WriteTokenFile bool     `yaml:"write_token_file"` // default false
+	HitlTimeoutSec int      `yaml:"hitl_timeout_sec"` // default 60
+	AllowedOrigins []string `yaml:"allowed_origins"`  // default ["http://127.0.0.1:<port>", "http://localhost:<port>"] derived dynamically when empty
+	StateDir       string   `yaml:"state_dir,omitempty"`
+}
+
+type SecurityConfig struct {
+	DefaultAction         string               `yaml:"default_action"`          // default "deny"
+	MaxFrameBytes         int                  `yaml:"max_frame_bytes"`         // default 4194304 (4 MiB)
+	MaxResponseBytes      int                  `yaml:"max_response_bytes"`      // default 1048576 (1 MiB)
+	MaxJSONDepth          int                  `yaml:"max_json_depth"`          // default 64
+	NamespacePrefix       bool                 `yaml:"namespace_prefix"`        // default true
+	AllowedWorkspaceRoots []string             `yaml:"allowed_workspace_roots"`
+	ClassifierHook        ClassifierHookConfig `yaml:"classifier_hook"`
+	TaintPolicy           TaintPolicyConfig    `yaml:"taint_policy"`
+}
+
+type ClassifierHookConfig struct {
+	Enabled   bool `yaml:"enabled"`    // default false
+	TimeoutMs int  `yaml:"timeout_ms"` // default 150
+}
+
+type TaintPolicyConfig struct {
+	BlockTagsWhenTainted       []string `yaml:"block_tags_when_tainted"`
+	RequireHitlTagsWhenTainted []string `yaml:"require_hitl_tags_when_tainted"`
+}
+
+type ObservabilityConfig struct {
+	SQLitePath          string `yaml:"sqlite_path"`             // default "~/.mcp-guard/ledger.db"
+	SQLiteSynchronous   string `yaml:"sqlite_synchronous"`      // default "NORMAL"
+	AuditLowRiskFlushMs int    `yaml:"audit_low_risk_flush_ms"` // default 10
+	OtelEndpoint        string `yaml:"otel_endpoint"`
+	OtelRingBufferBytes int    `yaml:"otel_ring_buffer_bytes"` // default 4194304
+}
+
+type ServerConfig struct {
+	Transport            string                `yaml:"transport"`              // "stdio" | "streamable-http"
+	UpstreamURL          string                `yaml:"upstream_url"`
+	AllowPrivateUpstream bool                  `yaml:"allow_private_upstream"` // default false
+	TrustOnFirstUse      bool                  `yaml:"trust_on_first_use"`     // default false
+	TimeoutMs            int                   `yaml:"timeout_ms"`             // default 5000
+	UntrustedSource      bool                  `yaml:"untrusted_source"`
+	ReverseRequests      ReverseRequestsConfig `yaml:"reverse_requests"`
+	Sandbox              SandboxConfig         `yaml:"sandbox"`
+	InjectedSecrets      map[string]string     `yaml:"injected_secrets"`
+	AllowTools           []AllowToolConfig     `yaml:"allow_tools"`
+	AllowResources       []AllowResourceConfig `yaml:"allow_resources"`
+}
+
+type ReverseRequestsConfig struct {
+	Sampling    string `yaml:"sampling"`    // "deny" | "hitl"
+	Elicitation string `yaml:"elicitation"` // "deny" | "hitl"
+}
+
+type SandboxConfig struct {
+	Mode          string              `yaml:"mode"` // "os" | "docker" | "none"
+	DockerOptions DockerOptionsConfig `yaml:"docker_options"`
+}
+
+type DockerOptionsConfig struct {
+	Network        string `yaml:"network"`
+	ReadOnlyRoot   bool   `yaml:"read_only_root"`
+	ReadOnly       bool   `yaml:"read_only"`
+	MemoryMB       int    `yaml:"memory_mb"`
+	Memory         string `yaml:"memory"`
+	PidsLimit      int    `yaml:"pids_limit"`
+	ContainerReuse string `yaml:"container_reuse"`
+}
+
+type AllowToolConfig struct {
+	Name          string   `yaml:"name"`
+	RiskLevel     string   `yaml:"risk_level"`
+	Tags          []string `yaml:"tags"`
+	RequireHitl   bool     `yaml:"require_hitl"`
+	PathArgFields []string `yaml:"path_arg_fields"`
+	PathPrefixes  []string `yaml:"path_prefixes"`
+	CelCondition  string   `yaml:"cel_condition"`
+}
+
+type AllowResourceConfig struct {
+	URIPrefix   string   `yaml:"uri_prefix"`
+	TaintOnRead []string `yaml:"taint_on_read"`
+}
+
+// DefaultConfig returns a Config populated with secure M0 default values.
+// When daemon.allowed_origins is omitted, it remains empty so the HTTP server
+// derives defaults from its bound listener address.
+func DefaultConfig() *Config {
+	return &Config{
+		Version: DefaultVersion,
+		Daemon: DaemonConfig{
+			Listen:         DefaultListen,
+			StrictDaemon:   true,
+			WriteTokenFile: false,
+			HitlTimeoutSec: DefaultHitlTimeoutSec,
+		},
+		Security: SecurityConfig{
+			DefaultAction:    DefaultActionDeny,
+			MaxFrameBytes:    DefaultMaxFrameBytes,
+			MaxResponseBytes: DefaultMaxResponseBytes,
+			MaxJSONDepth:     DefaultMaxJSONDepth,
+			NamespacePrefix:  true,
+			ClassifierHook: ClassifierHookConfig{
+				Enabled:   false,
+				TimeoutMs: DefaultClassifierTimeoutMs,
+			},
+		},
+		Observability: ObservabilityConfig{
+			SQLitePath:          DefaultSQLitePath,
+			SQLiteSynchronous:   DefaultSQLiteSynchronous,
+			AuditLowRiskFlushMs: DefaultAuditLowRiskFlushMs,
+			OtelRingBufferBytes: DefaultOtelRingBufferBytes,
+		},
+		Servers: make(map[string]ServerConfig),
+	}
+}
+
+// Load reads a YAML configuration file, overlays it onto DefaultConfig(),
+// applies per-server defaults, and validates the resulting configuration.
+func Load(path string) (*Config, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("config path cannot be empty")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+
+	cfg := DefaultConfig()
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	if cfg.Servers == nil {
+		cfg.Servers = make(map[string]ServerConfig)
+	}
+
+	for id, srv := range cfg.Servers {
+		if srv.Transport == "" {
+			srv.Transport = "stdio"
+		}
+		if srv.TimeoutMs == 0 {
+			srv.TimeoutMs = DefaultServerTimeoutMs
+		}
+		cfg.Servers[id] = srv
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// Validate verifies configuration invariants and constraints.
+func (c *Config) Validate() error {
+	if c == nil {
+		return errors.New("config cannot be nil")
+	}
+	if c.Version != DefaultVersion {
+		return fmt.Errorf("unsupported config version %d: expected %d", c.Version, DefaultVersion)
+	}
+
+	switch c.Security.DefaultAction {
+	case DefaultActionDeny, DefaultActionAllow:
+	default:
+		return fmt.Errorf("invalid security.default_action %q: must be %q or %q", c.Security.DefaultAction, DefaultActionDeny, DefaultActionAllow)
+	}
+
+	if c.Security.MaxFrameBytes <= 0 {
+		return fmt.Errorf("invalid security.max_frame_bytes %d: must be > 0", c.Security.MaxFrameBytes)
+	}
+	if c.Security.MaxResponseBytes <= 0 {
+		return fmt.Errorf("invalid security.max_response_bytes %d: must be > 0", c.Security.MaxResponseBytes)
+	}
+	if c.Security.MaxJSONDepth <= 0 {
+		return fmt.Errorf("invalid security.max_json_depth %d: must be > 0", c.Security.MaxJSONDepth)
+	}
+
+	for _, origin := range c.Daemon.AllowedOrigins {
+		if err := ValidateOriginEntry(origin); err != nil {
+			return fmt.Errorf("invalid daemon.allowed_origins entry %q: %w", origin, err)
+		}
+	}
+
+	for id, srv := range c.Servers {
+		if strings.TrimSpace(id) == "" {
+			return errors.New("server id cannot be empty")
+		}
+		transport := srv.Transport
+		if transport == "" {
+			transport = "stdio"
+		}
+		switch transport {
+		case "stdio":
+		case "streamable-http":
+			if strings.TrimSpace(srv.UpstreamURL) == "" {
+				return fmt.Errorf("server %q: streamable-http requires non-empty upstream_url", id)
+			}
+			u, err := url.Parse(srv.UpstreamURL)
+			if err != nil {
+				return fmt.Errorf("server %q: invalid upstream_url %q: %w", id, srv.UpstreamURL, err)
+			}
+			if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("server %q: upstream_url %q must use http or https scheme with host", id, srv.UpstreamURL)
+			}
+		default:
+			return fmt.Errorf("server %q: invalid transport %q (expected \"stdio\" or \"streamable-http\")", id, srv.Transport)
+		}
+
+		if srv.TimeoutMs < 0 {
+			return fmt.Errorf("server %q: invalid timeout_ms %d: must be >= 0", id, srv.TimeoutMs)
+		}
+
+		if err := validateReverseRequestAction(srv.ReverseRequests.Sampling); err != nil {
+			return fmt.Errorf("server %q: reverse_requests.sampling: %w", id, err)
+		}
+		if err := validateReverseRequestAction(srv.ReverseRequests.Elicitation); err != nil {
+			return fmt.Errorf("server %q: reverse_requests.elicitation: %w", id, err)
+		}
+
+		if srv.Sandbox.Mode != "" {
+			switch srv.Sandbox.Mode {
+			case "os", "docker", "none":
+			default:
+				return fmt.Errorf("server %q: invalid sandbox.mode %q (expected \"os\", \"docker\", or \"none\")", id, srv.Sandbox.Mode)
+			}
+		}
+	}
+
+	return nil
+}
+
+func validateReverseRequestAction(action string) error {
+	if action == "" {
+		return nil
+	}
+	switch action {
+	case "deny", "hitl":
+		return nil
+	default:
+		return fmt.Errorf("invalid action %q (expected \"deny\" or \"hitl\")", action)
+	}
+}
+
+// ValidateOriginEntry validates a single entry in daemon.allowed_origins.
+// Allowed forms:
+//   - http://<host>[:port] or https://<host>[:port] (explicit host, no wildcards/paths/queries/fragments/userinfo)
+//   - chrome-extension://<id> (non-empty ASCII alphanumeric/underscore/hyphen id)
+func ValidateOriginEntry(origin string) error {
+	if origin == "" || strings.TrimSpace(origin) != origin {
+		return errors.New("origin cannot be empty or have surrounding whitespace")
+	}
+	if strings.EqualFold(origin, "null") {
+		return errors.New("origin \"null\" is forbidden")
+	}
+	if origin == "*" || strings.Contains(origin, "*") {
+		return errors.New("wildcard origins are forbidden")
+	}
+	if strings.ContainsAny(origin, "?#@") {
+		return errors.New("origin must not contain query, fragment, or userinfo")
+	}
+
+	u, err := url.Parse(origin)
+	if err != nil {
+		return fmt.Errorf("parse origin: %w", err)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("origin must not contain userinfo, query, or fragment")
+	}
+	if u.Path != "" {
+		return errors.New("origin must not contain a path or trailing slash")
+	}
+
+	switch {
+	case strings.HasPrefix(origin, "http://"), strings.HasPrefix(origin, "https://"):
+		if u.Host == "" {
+			return errors.New("origin host cannot be empty")
+		}
+		if strings.HasSuffix(u.Host, ":") {
+			return errors.New("origin port cannot be empty")
+		}
+		if port := u.Port(); port != "" {
+			p, err := strconv.Atoi(port)
+			if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != port {
+				return fmt.Errorf("invalid origin port %q", port)
+			}
+		}
+		host := u.Hostname()
+		if !isValidOriginHost(host) {
+			return fmt.Errorf("invalid origin host %q", host)
+		}
+		return nil
+
+	case strings.HasPrefix(origin, "chrome-extension://"):
+		id := u.Host
+		if id == "" || origin != "chrome-extension://"+id {
+			return errors.New("invalid chrome-extension origin")
+		}
+		if !isValidExtensionID(id) {
+			return fmt.Errorf("invalid chrome-extension id %q", id)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported origin scheme in %q", origin)
+	}
+}
+
+func isValidOriginHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Zone() == ""
+	}
+	if len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isValidExtensionID(id string) bool {
+	if len(id) == 0 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveStateDir resolves the runtime state directory in priority order:
+// 1. explicit override flag
+// 2. MCP_GUARD_STATE_DIR environment variable
+// 3. ~/.mcp-guard
+func ResolveStateDir(override string) (string, error) {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		return filepath.Clean(trimmed), nil
+	}
+	if envDir := strings.TrimSpace(os.Getenv(EnvStateDir)); envDir != "" {
+		return filepath.Clean(envDir), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".mcp-guard"), nil
+}

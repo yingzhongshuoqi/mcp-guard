@@ -1,0 +1,427 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDefaultConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Version != 1 {
+		t.Fatalf("expected Version=1, got %d", cfg.Version)
+	}
+	if cfg.Daemon.Listen != "127.0.0.1:8787" {
+		t.Fatalf("unexpected Daemon.Listen: %q", cfg.Daemon.Listen)
+	}
+	if !cfg.Daemon.StrictDaemon {
+		t.Fatal("expected Daemon.StrictDaemon=true by default")
+	}
+	if cfg.Daemon.WriteTokenFile {
+		t.Fatal("expected Daemon.WriteTokenFile=false by default")
+	}
+	if cfg.Daemon.HitlTimeoutSec != 60 {
+		t.Fatalf("expected HitlTimeoutSec=60, got %d", cfg.Daemon.HitlTimeoutSec)
+	}
+	if len(cfg.Daemon.AllowedOrigins) != 0 {
+		t.Fatalf("expected empty default AllowedOrigins, got %v", cfg.Daemon.AllowedOrigins)
+	}
+	if cfg.Security.DefaultAction != "deny" {
+		t.Fatalf("expected DefaultAction=deny, got %q", cfg.Security.DefaultAction)
+	}
+	if cfg.Security.MaxFrameBytes != 4194304 {
+		t.Fatalf("expected MaxFrameBytes=4194304, got %d", cfg.Security.MaxFrameBytes)
+	}
+	if cfg.Security.MaxResponseBytes != 1048576 {
+		t.Fatalf("expected MaxResponseBytes=1048576, got %d", cfg.Security.MaxResponseBytes)
+	}
+	if cfg.Security.MaxJSONDepth != 64 {
+		t.Fatalf("expected MaxJSONDepth=64, got %d", cfg.Security.MaxJSONDepth)
+	}
+	if !cfg.Security.NamespacePrefix {
+		t.Fatal("expected NamespacePrefix=true by default")
+	}
+	if cfg.Security.ClassifierHook.Enabled {
+		t.Fatal("expected ClassifierHook.Enabled=false by default")
+	}
+	if cfg.Security.ClassifierHook.TimeoutMs != 150 {
+		t.Fatalf("expected ClassifierHook.TimeoutMs=150, got %d", cfg.Security.ClassifierHook.TimeoutMs)
+	}
+	if cfg.Observability.SQLitePath != "~/.mcp-guard/ledger.db" {
+		t.Fatalf("unexpected SQLitePath: %q", cfg.Observability.SQLitePath)
+	}
+	if cfg.Observability.SQLiteSynchronous != "NORMAL" {
+		t.Fatalf("unexpected SQLiteSynchronous: %q", cfg.Observability.SQLiteSynchronous)
+	}
+	if cfg.Observability.AuditLowRiskFlushMs != 10 {
+		t.Fatalf("expected AuditLowRiskFlushMs=10, got %d", cfg.Observability.AuditLowRiskFlushMs)
+	}
+	if cfg.Observability.OtelRingBufferBytes != 4194304 {
+		t.Fatalf("expected OtelRingBufferBytes=4194304, got %d", cfg.Observability.OtelRingBufferBytes)
+	}
+	if cfg.Servers == nil {
+		t.Fatal("expected non-nil Servers map")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultConfig should validate cleanly, got: %v", err)
+	}
+}
+
+func TestLoadBooleanDefaultsAndExplicitFalse(t *testing.T) {
+	dir := t.TempDir()
+
+	omittedPath := filepath.Join(dir, "omitted.yaml")
+	if err := os.WriteFile(omittedPath, []byte("version: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgOmitted, err := Load(omittedPath)
+	if err != nil {
+		t.Fatalf("Load omitted.yaml failed: %v", err)
+	}
+	if !cfgOmitted.Daemon.StrictDaemon {
+		t.Fatal("expected omitted strict_daemon to default to true")
+	}
+	if !cfgOmitted.Security.NamespacePrefix {
+		t.Fatal("expected omitted namespace_prefix to default to true")
+	}
+
+	explicitFalsePath := filepath.Join(dir, "explicit_false.yaml")
+	yamlFalse := `version: 1
+daemon:
+  strict_daemon: false
+security:
+  namespace_prefix: false
+`
+	if err := os.WriteFile(explicitFalsePath, []byte(yamlFalse), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgFalse, err := Load(explicitFalsePath)
+	if err != nil {
+		t.Fatalf("Load explicit_false.yaml failed: %v", err)
+	}
+	if cfgFalse.Daemon.StrictDaemon {
+		t.Fatal("expected explicit strict_daemon: false to override default true")
+	}
+	if cfgFalse.Security.NamespacePrefix {
+		t.Fatal("expected explicit namespace_prefix: false to override default true")
+	}
+}
+
+func TestLoadFullSchemaRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "mcp-guard.yaml")
+	fullYAML := `version: 1
+daemon:
+  listen: "127.0.0.1:9988"
+  strict_daemon: false
+  write_token_file: true
+  hitl_timeout_sec: 120
+  allowed_origins:
+    - "http://127.0.0.1:9988"
+    - "http://localhost:9988"
+    - "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+  state_dir: "/tmp/custom-state"
+
+security:
+  default_action: deny
+  max_frame_bytes: 2097152
+  max_response_bytes: 524288
+  max_json_depth: 32
+  namespace_prefix: false
+  allowed_workspace_roots:
+    - "/workspace/project"
+  classifier_hook:
+    enabled: true
+    timeout_ms: 200
+  taint_policy:
+    block_tags_when_tainted:
+      - "shell_exec"
+    require_hitl_tags_when_tainted:
+      - "network_egress"
+      - "write_fs"
+
+observability:
+  sqlite_path: "/var/lib/mcp-guard/ledger.db"
+  sqlite_synchronous: "FULL"
+  audit_low_risk_flush_ms: 25
+  otel_endpoint: "http://127.0.0.1:4318/v1/traces"
+  otel_ring_buffer_bytes: 8388608
+
+servers:
+  filesystem:
+    trust_on_first_use: true
+    reverse_requests:
+      sampling: deny
+      elicitation: hitl
+    sandbox:
+      mode: os
+      docker_options:
+        network: "none"
+        read_only_root: true
+        read_only: true
+        memory_mb: 256
+        memory: "256m"
+        pids_limit: 64
+        container_reuse: "none"
+    allow_tools:
+      - name: "read_file"
+        risk_level: "low"
+        tags: ["sensitive_read"]
+        require_hitl: false
+        path_arg_fields: ["path"]
+        path_prefixes: ["/workspace/project"]
+        cel_condition: "!args.path.contains('.env')"
+    allow_resources:
+      - uri_prefix: "file:///workspace/project/"
+        taint_on_read: ["TAINT_SENSITIVE_READ"]
+
+  github:
+    transport: streamable-http
+    upstream_url: "https://api.githubcopilot.com/mcp/"
+    allow_private_upstream: false
+    trust_on_first_use: false
+    timeout_ms: 10000
+    untrusted_source: true
+    reverse_requests:
+      sampling: deny
+      elicitation: deny
+    sandbox:
+      mode: none
+    injected_secrets:
+      GITHUB_TOKEN: "env:MCP_SECRET_GITHUB_TOKEN"
+    allow_tools:
+      - name: "get_issue"
+        risk_level: "low"
+        tags: ["untrusted_read"]
+`
+	if err := os.WriteFile(cfgPath, []byte(fullYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load fullYAML failed: %v", err)
+	}
+
+	if cfg.Daemon.Listen != "127.0.0.1:9988" || cfg.Daemon.StrictDaemon || !cfg.Daemon.WriteTokenFile || cfg.Daemon.HitlTimeoutSec != 120 {
+		t.Fatalf("unexpected daemon config: %+v", cfg.Daemon)
+	}
+	if cfg.Daemon.StateDir != "/tmp/custom-state" || len(cfg.Daemon.AllowedOrigins) != 3 {
+		t.Fatalf("unexpected daemon state_dir or origins: %+v", cfg.Daemon)
+	}
+	if cfg.Security.MaxFrameBytes != 2097152 || cfg.Security.MaxResponseBytes != 524288 || cfg.Security.MaxJSONDepth != 32 || cfg.Security.NamespacePrefix {
+		t.Fatalf("unexpected security config: %+v", cfg.Security)
+	}
+	if !cfg.Security.ClassifierHook.Enabled || cfg.Security.ClassifierHook.TimeoutMs != 200 {
+		t.Fatalf("unexpected classifier_hook: %+v", cfg.Security.ClassifierHook)
+	}
+	if len(cfg.Security.TaintPolicy.BlockTagsWhenTainted) != 1 || len(cfg.Security.TaintPolicy.RequireHitlTagsWhenTainted) != 2 {
+		t.Fatalf("unexpected taint_policy: %+v", cfg.Security.TaintPolicy)
+	}
+	if cfg.Observability.SQLiteSynchronous != "FULL" || cfg.Observability.AuditLowRiskFlushMs != 25 || cfg.Observability.OtelRingBufferBytes != 8388608 {
+		t.Fatalf("unexpected observability config: %+v", cfg.Observability)
+	}
+
+	fsSrv, ok := cfg.Servers["filesystem"]
+	if !ok {
+		t.Fatal("missing filesystem server")
+	}
+	if fsSrv.Transport != "stdio" {
+		t.Fatalf("expected omitted transport to default to stdio, got %q", fsSrv.Transport)
+	}
+	if fsSrv.TimeoutMs != 5000 {
+		t.Fatalf("expected omitted timeout_ms to default to 5000, got %d", fsSrv.TimeoutMs)
+	}
+	if !fsSrv.TrustOnFirstUse || fsSrv.ReverseRequests.Elicitation != "hitl" || fsSrv.Sandbox.Mode != "os" {
+		t.Fatalf("unexpected filesystem server fields: %+v", fsSrv)
+	}
+	if !fsSrv.Sandbox.DockerOptions.ReadOnlyRoot || !fsSrv.Sandbox.DockerOptions.ReadOnly || fsSrv.Sandbox.DockerOptions.Memory != "256m" || fsSrv.Sandbox.DockerOptions.PidsLimit != 64 {
+		t.Fatalf("unexpected docker_options: %+v", fsSrv.Sandbox.DockerOptions)
+	}
+	if len(fsSrv.AllowTools) != 1 || fsSrv.AllowTools[0].CelCondition == "" || len(fsSrv.AllowResources) != 1 {
+		t.Fatalf("unexpected allow_tools/allow_resources: %+v", fsSrv)
+	}
+
+	ghSrv, ok := cfg.Servers["github"]
+	if !ok {
+		t.Fatal("missing github server")
+	}
+	if ghSrv.Transport != "streamable-http" || ghSrv.TimeoutMs != 10000 || !ghSrv.UntrustedSource {
+		t.Fatalf("unexpected github server fields: %+v", ghSrv)
+	}
+	if ghSrv.InjectedSecrets["GITHUB_TOKEN"] != "env:MCP_SECRET_GITHUB_TOKEN" {
+		t.Fatalf("unexpected injected_secrets: %+v", ghSrv.InjectedSecrets)
+	}
+}
+
+func TestLoadValidationErrors(t *testing.T) {
+	if _, err := Load(""); err == nil {
+		t.Fatal("expected error for empty path")
+	}
+	if _, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yaml")); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "invalid yaml",
+			yaml: "version: [not-an-int",
+		},
+		{
+			name: "bad version",
+			yaml: "version: 2\n",
+		},
+		{
+			name: "bad default_action",
+			yaml: "version: 1\nsecurity:\n  default_action: prompt\n",
+		},
+		{
+			name: "zero max_frame_bytes",
+			yaml: "version: 1\nsecurity:\n  max_frame_bytes: 0\n",
+		},
+		{
+			name: "negative max_response_bytes",
+			yaml: "version: 1\nsecurity:\n  max_response_bytes: -1\n",
+		},
+		{
+			name: "zero max_json_depth",
+			yaml: "version: 1\nsecurity:\n  max_json_depth: 0\n",
+		},
+		{
+			name: "bad allowed_origin",
+			yaml: "version: 1\ndaemon:\n  allowed_origins:\n    - \"*\"\n",
+		},
+		{
+			name: "bad server transport",
+			yaml: "version: 1\nservers:\n  s1:\n    transport: websocket\n",
+		},
+		{
+			name: "streamable-http missing upstream_url",
+			yaml: "version: 1\nservers:\n  s1:\n    transport: streamable-http\n",
+		},
+		{
+			name: "streamable-http invalid scheme",
+			yaml: "version: 1\nservers:\n  s1:\n    transport: streamable-http\n    upstream_url: ftp://example.com/mcp\n",
+		},
+		{
+			name: "negative timeout_ms",
+			yaml: "version: 1\nservers:\n  s1:\n    timeout_ms: -5\n",
+		},
+		{
+			name: "bad reverse_requests sampling",
+			yaml: "version: 1\nservers:\n  s1:\n    reverse_requests:\n      sampling: allow\n",
+		},
+		{
+			name: "bad reverse_requests elicitation",
+			yaml: "version: 1\nservers:\n  s1:\n    reverse_requests:\n      elicitation: prompt\n",
+		},
+		{
+			name: "bad sandbox mode",
+			yaml: "version: 1\nservers:\n  s1:\n    sandbox:\n      mode: vm\n",
+		},
+	}
+
+	dir := t.TempDir()
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("case %d write failed: %v", i, err)
+			}
+			if _, err := Load(p); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateOriginEntry(t *testing.T) {
+	valid := []string{
+		"http://127.0.0.1:8787",
+		"http://localhost:8787",
+		"http://127.0.0.1",
+		"https://localhost:8443",
+		"http://[::1]:8787",
+		"https://console.example.com",
+		"chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+		"chrome-extension://ext_id-123",
+	}
+	for _, origin := range valid {
+		if err := ValidateOriginEntry(origin); err != nil {
+			t.Errorf("expected origin %q to be valid, got error: %v", origin, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		" ",
+		" http://127.0.0.1:8787",
+		"null",
+		"NULL",
+		"*",
+		"http://*",
+		"http://*.127.0.0.1:8787",
+		"http://*.localhost:8787",
+		"https://*.example.com",
+		"http://127.0.0.1:8787/",
+		"http://127.0.0.1:8787/mcp",
+		"http://127.0.0.1:8787?foo=bar",
+		"http://127.0.0.1:8787#frag",
+		"http://user:pass@127.0.0.1:8787",
+		"http://127.0.0.1:",
+		"http://127.0.0.1:99999",
+		"http://127.0.0.1:0",
+		"ftp://127.0.0.1:8787",
+		"javascript:alert(1)",
+		"127.0.0.1:8787",
+		"chrome-extension://",
+		"chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html",
+		"chrome-extension://abcdefghijklmnopabcdefghijklmnop:8080",
+		"chrome-extension://abcdefghijklmnopabcdefghijklmnop?x=1",
+		"chrome-extension://user@abcdefghijklmnopabcdefghijklmnop",
+	}
+	for _, origin := range invalid {
+		if err := ValidateOriginEntry(origin); err == nil {
+			t.Errorf("expected origin %q to be invalid, got nil error", origin)
+		}
+	}
+}
+
+func TestResolveStateDirPrecedence(t *testing.T) {
+	homeDir := t.TempDir()
+	envDir := filepath.Join(t.TempDir(), "from-env")
+	overrideDir := filepath.Join(t.TempDir(), "from-flag")
+
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv(EnvStateDir, envDir)
+
+	got, err := ResolveStateDir(overrideDir)
+	if err != nil {
+		t.Fatalf("ResolveStateDir override failed: %v", err)
+	}
+	if got != filepath.Clean(overrideDir) {
+		t.Fatalf("expected override %q, got %q", filepath.Clean(overrideDir), got)
+	}
+
+	got, err = ResolveStateDir("")
+	if err != nil {
+		t.Fatalf("ResolveStateDir env failed: %v", err)
+	}
+	if got != filepath.Clean(envDir) {
+		t.Fatalf("expected env dir %q, got %q", filepath.Clean(envDir), got)
+	}
+
+	t.Setenv(EnvStateDir, "")
+	got, err = ResolveStateDir("")
+	if err != nil {
+		t.Fatalf("ResolveStateDir home fallback failed: %v", err)
+	}
+	wantHome := filepath.Join(homeDir, ".mcp-guard")
+	if got != wantHome {
+		t.Fatalf("expected home fallback %q, got %q", wantHome, got)
+	}
+}
