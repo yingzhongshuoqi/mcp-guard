@@ -254,6 +254,25 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
+// ServerOSType queries `GET /version` and returns the Docker Engine target OS (e.g. "linux" or "windows").
+func (c *Client) ServerOSType(ctx context.Context) (string, error) {
+	resp, err := c.doRequest(ctx, http.MethodGet, "/version", nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", decodeAPIError(resp)
+	}
+	var ver struct {
+		OS string `json:"Os"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&ver); err != nil {
+		return "", fmt.Errorf("decode docker version: %w", err)
+	}
+	return strings.ToLower(strings.TrimSpace(ver.OS)), nil
+}
+
 // ImageExists checks whether an image is already present locally in Docker Engine.
 func (c *Client) ImageExists(ctx context.Context, image string) (bool, error) {
 	if strings.TrimSpace(image) == "" {

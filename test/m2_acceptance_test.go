@@ -1294,6 +1294,11 @@ func TestM2_Acceptance_TC15_Docker(t *testing.T) {
 		if err := client.Ping(pingCtx); err != nil {
 			t.Skipf("docker daemon unavailable: %v", err)
 		}
+		if osType, err := client.ServerOSType(pingCtx); err != nil {
+			t.Skipf("docker server version check failed: %v", err)
+		} else if osType != "linux" {
+			t.Skipf("docker daemon runs %q containers; hardened Layer 3 live test requires a Linux container engine", osType)
+		}
 
 		image := strings.TrimSpace(os.Getenv("MCP_GUARD_TEST_DOCKER_IMAGE"))
 		if image == "" {
