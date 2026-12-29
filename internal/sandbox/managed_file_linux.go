@@ -52,13 +52,23 @@ func preForwardCheckOS(allowedRoots []string, rawPath string) (string, error) {
 	}
 
 	// Fast path via openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) when target exists.
+	// Note: on Linux, O_PATH|O_NOFOLLOW opens a trailing symlink itself with err == nil
+	// rather than returning ELOOP, so we MUST fstat the returned fd and reject S_IFLNK.
 	relSlash := filepath.ToSlash(rel)
 	fd2, err2 := unix.Openat2(rootFD, relSlash, &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
 	})
 	if err2 == nil {
+		var st unix.Stat_t
+		ferr := unix.Fstat(fd2, &st)
 		_ = unix.Close(fd2)
+		if ferr != nil {
+			return "", ferr
+		}
+		if (st.Mode & unix.S_IFMT) == unix.S_IFLNK {
+			return "", pathErr("symlink detected at target path")
+		}
 		return cleanPath, nil
 	}
 	if isSymlinkOrEscapeErrno(err2) {

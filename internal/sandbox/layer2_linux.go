@@ -137,6 +137,17 @@ func (p *ManagedProcess) cleanupCgroup() {
 	}
 }
 
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
 func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, error) {
 	if strings.TrimSpace(opts.Command) == "" {
 		return nil, errors.New("sandbox: command cannot be empty")
@@ -145,6 +156,10 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 	stderrOut := opts.Stderr
 	if stderrOut == nil {
 		stderrOut = os.Stderr
+	} else if stderrOut != os.Stderr && stderrOut != os.Stdout {
+		// Guard custom io.Writer (such as a caller's *bytes.Buffer) shared between
+		// exec.Cmd's stderr copier goroutine and parent-side sandbox diagnostics.
+		stderrOut = &lockedWriter{w: stderrOut}
 	}
 
 	var (
@@ -355,7 +370,14 @@ func computeSafeNprocLimit(cfg Layer2Config, rlimMax uint64, warnOut io.Writer) 
 	if !cfg.StrictNproc {
 		uid := os.Getuid()
 		tasks := countUIDTasks(uid)
-		safeFloor := uint64(tasks) + 16
+		// RLIMIT_NPROC is accounted per-UID across all concurrent processes/threads.
+		// Leave sufficient headroom for concurrent MCP wrap/child trees (e.g. Go -race / Node.js)
+		// while still capping runaway fork bombs.
+		headroom := requested * 4
+		if headroom < 256 {
+			headroom = 256
+		}
+		safeFloor := uint64(tasks) + headroom
 		if requested < safeFloor {
 			if warnOut != nil {
 				fmt.Fprintf(warnOut, "mcp-guard sandbox: clamping RLIMIT_NPROC from %d to %d (uid=%d active_tasks=%d)\n", requested, safeFloor, uid, tasks)
