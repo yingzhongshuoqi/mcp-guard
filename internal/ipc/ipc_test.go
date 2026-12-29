@@ -796,3 +796,41 @@ func TestLongStateDirTransportRoundTrip(t *testing.T) {
 	}
 }
 
+func TestClientCallCancelAfterReturnDoesNotPoisonNextRPC(t *testing.T) {
+	stateDir := t.TempDir()
+	ln, err := Listen(stateDir)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	srv := newMockIPCServer(ln)
+	go srv.serve()
+	defer srv.close()
+
+	baseCtx, baseCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer baseCancel()
+
+	client, err := Dial(baseCtx, stateDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Repeatedly mirror EnsureDaemon's pattern: call with a short child ctx, cancel it immediately
+	// upon return, and reuse the same Client connection for the next RPC.
+	for i := 0; i < 200; i++ {
+		callCtx, cancel := context.WithTimeout(baseCtx, 250*time.Millisecond)
+		if _, err := client.Ping(callCtx); err != nil {
+			cancel()
+			t.Fatalf("iter %d first Ping failed: %v", i, err)
+		}
+		cancel()
+
+		nextCtx, nextCancel := context.WithTimeout(baseCtx, 2*time.Second)
+		_, err := client.RegisterPIDTree(nextCtx, 2000+i, 2000+i, "srv", "sess")
+		nextCancel()
+		if err != nil {
+			t.Fatalf("iter %d subsequent RegisterPIDTree poisoned by prior canceled ctx: %v", i, err)
+		}
+	}
+}
+

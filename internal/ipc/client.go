@@ -128,18 +128,25 @@ func (c *Client) call(ctx context.Context, req Request) (*Response, error) {
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.conn.SetDeadline(deadline)
-		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
 	}
 
-	// Cancel blocked I/O promptly if ctx is canceled mid-call.
+	// Cancel blocked I/O promptly if ctx is canceled mid-call, and wait for the watcher
+	// goroutine to exit BEFORE clearing the deadline so a caller canceling ctx right
+	// after call() returns can never poison a subsequent RPC on the same connection.
 	done := make(chan struct{})
-	defer close(done)
+	watchExited := make(chan struct{})
 	go func() {
+		defer close(watchExited)
 		select {
 		case <-ctx.Done():
 			_ = c.conn.SetDeadline(time.Now())
 		case <-done:
 		}
+	}()
+	defer func() {
+		close(done)
+		<-watchExited
+		_ = c.conn.SetDeadline(time.Time{})
 	}()
 
 	if err := writeFull(c.conn, payload); err != nil {
