@@ -481,6 +481,18 @@ servers:
 			name: "invalid sqlite_synchronous",
 			yaml: "version: 1\nobservability:\n  sqlite_synchronous: OFF\n",
 		},
+		{
+			name: "negative classifier timeout_ms",
+			yaml: "version: 1\nsecurity:\n  classifier_hook:\n    enabled: true\n    timeout_ms: -1\n",
+		},
+		{
+			name: "negative audit_low_risk_flush_ms",
+			yaml: "version: 1\nobservability:\n  audit_low_risk_flush_ms: -5\n",
+		},
+		{
+			name: "negative otel_ring_buffer_bytes",
+			yaml: "version: 1\nobservability:\n  otel_ring_buffer_bytes: -1\n",
+		},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -492,6 +504,17 @@ servers:
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+
+	if MaxOtelRingBufferBytes != 8388608 {
+		t.Fatalf("expected MaxOtelRingBufferBytes=8388608, got %d", MaxOtelRingBufferBytes)
+	}
+	zeroCfg := DefaultConfig()
+	zeroCfg.Security.ClassifierHook.TimeoutMs = 0
+	zeroCfg.Observability.AuditLowRiskFlushMs = 0
+	zeroCfg.Observability.OtelRingBufferBytes = 0
+	if err := zeroCfg.Validate(); err != nil {
+		t.Fatalf("expected zero timeout/flush/ring buffer values to remain valid for defaults: %v", err)
 	}
 
 	// ResolveSQLitePath behavior.

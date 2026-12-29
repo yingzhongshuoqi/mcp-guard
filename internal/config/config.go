@@ -27,6 +27,7 @@ const (
 	DefaultSQLiteSynchronous   = "NORMAL"
 	DefaultAuditLowRiskFlushMs = 10
 	DefaultOtelRingBufferBytes = 4194304 // 4 MiB
+	MaxOtelRingBufferBytes     = 8388608 // 8 MiB
 	DefaultServerTimeoutMs     = 5000
 	EnvStateDir                = "MCP_GUARD_STATE_DIR"
 )
@@ -220,11 +221,21 @@ func (c *Config) Validate() error {
 	if c.Security.MaxJSONDepth <= 0 {
 		return fmt.Errorf("invalid security.max_json_depth %d: must be > 0", c.Security.MaxJSONDepth)
 	}
+	if c.Security.ClassifierHook.TimeoutMs < 0 {
+		return fmt.Errorf("invalid security.classifier_hook.timeout_ms %d: must be >= 0", c.Security.ClassifierHook.TimeoutMs)
+	}
 
 	for _, origin := range c.Daemon.AllowedOrigins {
 		if err := ValidateOriginEntry(origin); err != nil {
 			return fmt.Errorf("invalid daemon.allowed_origins entry %q: %w", origin, err)
 		}
+	}
+
+	if c.Observability.AuditLowRiskFlushMs < 0 {
+		return fmt.Errorf("invalid observability.audit_low_risk_flush_ms %d: must be >= 0", c.Observability.AuditLowRiskFlushMs)
+	}
+	if c.Observability.OtelRingBufferBytes < 0 {
+		return fmt.Errorf("invalid observability.otel_ring_buffer_bytes %d: must be >= 0", c.Observability.OtelRingBufferBytes)
 	}
 
 	if trimmedSync := strings.TrimSpace(c.Observability.SQLiteSynchronous); trimmedSync != "" {
