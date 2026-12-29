@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +22,8 @@ import (
 
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
 
 const envCLITestHelper = "MCP_GUARD_CLI_TEST_HELPER"
@@ -127,12 +131,16 @@ func TestVersionAndHelp(t *testing.T) {
 		{"help", "proxy"},
 		{"help", "ui"},
 		{"help", "kill"},
+		{"help", "trust"},
+		{"help", "scan"},
 		{"version", "--help"},
 		{"daemon", "--help"},
 		{"wrap", "-h"},
 		{"proxy", "--help"},
 		{"ui", "-h"},
 		{"kill", "--help"},
+		{"trust", "--help"},
+		{"scan", "-h"},
 	}
 	for _, args := range helpCases {
 		var out, errBuf bytes.Buffer
@@ -169,6 +177,14 @@ func TestCLIUsageErrors(t *testing.T) {
 		{"ui", "extra-pos"},
 		{"kill", "--no-such-flag"},
 		{"kill", "extra-pos"},
+		{"trust"},
+		{"trust", "--force"},
+		{"trust", "srv1", "srv2"},
+		{"trust", "--no-such-flag", "srv1"},
+		{"trust", "srv1", "--tool"},
+		{"scan", "--format", "xml"},
+		{"scan", "extra-pos"},
+		{"scan", "--no-such-flag"},
 	}
 
 	for _, args := range badCases {
@@ -214,6 +230,21 @@ func TestWrapZeroStdoutPollutionAndRoundTrip(t *testing.T) {
 		}
 		t.Setenv(envCLITestHelper, "mock-stdio")
 
+		cfgPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+		cfgYAML := `version: 1
+security:
+  default_action: deny
+servers:
+  mock:
+    transport: stdio
+    trust_on_first_use: true
+    allow_tools:
+      - name: echo
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
 		inR, inW := io.Pipe()
 		outR, outW := io.Pipe()
 		var errBuf syncBuffer
@@ -222,6 +253,7 @@ func TestWrapZeroStdoutPollutionAndRoundTrip(t *testing.T) {
 			done <- run([]string{
 				"wrap",
 				"--standalone",
+				"--config", cfgPath,
 				"--server-id", "mock",
 				"--session-key", "cli-test-key",
 				"--workspace-root", t.TempDir(),
@@ -267,7 +299,7 @@ func TestWrapZeroStdoutPollutionAndRoundTrip(t *testing.T) {
 		_ = readResp()
 
 		// 3. tools/call (allowed only after tools/list response transitions ToolCatalogState -> PIN_VERIFIED)
-		sendLine(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{}}}`)
+		sendLine(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mock__echo","arguments":{}}}`)
 		_ = readResp()
 
 		_ = inW.Close()
@@ -634,6 +666,304 @@ func TestUIAndKillFailWhenDaemonUnreachable(t *testing.T) {
 		}
 		if errBuf.Len() == 0 {
 			t.Fatalf("%s expected error on stderr", sub)
+		}
+	}
+}
+
+func TestTrustSubcommand(t *testing.T) {
+	t.Run("daemon IPC mode and flag placement before/after server_id", func(t *testing.T) {
+		stateDir := t.TempDir()
+		dCtx, dCancel := context.WithCancel(context.Background())
+		defer dCancel()
+		var dOut, dErr syncBuffer
+		dDone := make(chan int, 1)
+		go func() {
+			dDone <- runWithContext(dCtx, []string{"daemon", "--state-dir", stateDir, "--listen", "127.0.0.1:0"}, strings.NewReader(""), &dOut, &dErr)
+		}()
+
+		var client *ipc.Client
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			dialCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			c, err := ipc.Dial(dialCtx, stateDir)
+			if err == nil {
+				if _, perr := c.Ping(dialCtx); perr == nil {
+					cancel()
+					client = c
+					break
+				}
+				_ = c.Close()
+			}
+			cancel()
+			time.Sleep(25 * time.Millisecond)
+		}
+		if client == nil {
+			dCancel()
+			<-dDone
+			t.Fatalf("daemon not ready: %s", dErr.String())
+		}
+		defer func() {
+			_ = client.Close()
+			dCancel()
+			if code := <-dDone; code != 0 {
+				t.Fatalf("daemon exited %d: %s", code, dErr.String())
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		if _, err := client.VerifyToolPins(ctx, "srv_a", false, []ipc.PinVerifyInput{
+			{ToolName: "tool_1", PinHash: "hash_1", SchemaSnapshot: `{"name":"tool_1"}`},
+			{ToolName: "tool_2", PinHash: "hash_2", SchemaSnapshot: `{"name":"tool_2"}`},
+		}); err != nil {
+			t.Fatalf("seed VerifyToolPins: %v", err)
+		}
+
+		// Flags AFTER <server_id>
+		var out1, err1 bytes.Buffer
+		if code := run([]string{"trust", "srv_a", "--tool", "tool_1", "--state-dir", stateDir}, nil, &out1, &err1); code != 0 {
+			t.Fatalf("trust flags-after failed (%d): %s", code, err1.String())
+		}
+		var res1 struct {
+			Status   string `json:"status"`
+			ServerID string `json:"server_id"`
+			ToolName string `json:"tool_name"`
+			Updated  int    `json:"updated"`
+		}
+		if err := json.Unmarshal(out1.Bytes(), &res1); err != nil {
+			t.Fatalf("unmarshal trust output %q: %v", out1.String(), err)
+		}
+		if res1.Status != "trusted" || res1.ServerID != "srv_a" || res1.ToolName != "tool_1" || res1.Updated != 1 {
+			t.Fatalf("unexpected trust result: %+v", res1)
+		}
+
+		// Flags BEFORE <server_id>
+		var out2, err2 bytes.Buffer
+		if code := run([]string{"trust", "--tool", "tool_2", "--state-dir", stateDir, "srv_a"}, nil, &out2, &err2); code != 0 {
+			t.Fatalf("trust flags-before failed (%d): %s", code, err2.String())
+		}
+		var res2 struct {
+			Updated int `json:"updated"`
+		}
+		if err := json.Unmarshal(out2.Bytes(), &res2); err != nil || res2.Updated != 1 {
+			t.Fatalf("unexpected trust flags-before output %q (err=%v)", out2.String(), err)
+		}
+
+		// Trigger DRIFT_BLOCKED on tool_1 and verify --force is required.
+		if _, err := client.VerifyToolPins(ctx, "srv_a", false, []ipc.PinVerifyInput{
+			{ToolName: "tool_1", PinHash: "hash_1_mutated", SchemaSnapshot: `{"name":"tool_1","mut":true}`},
+		}); err != nil {
+			t.Fatalf("drift VerifyToolPins: %v", err)
+		}
+
+		var outNoForce, errNoForce bytes.Buffer
+		if code := run([]string{"trust", "srv_a", "--tool", "tool_1", "--state-dir", stateDir}, nil, &outNoForce, &errNoForce); code != 1 {
+			t.Fatalf("expected exit 1 for DRIFT_BLOCKED without --force, got %d (stdout=%q stderr=%q)", code, outNoForce.String(), errNoForce.String())
+		}
+		if outNoForce.Len() != 0 {
+			t.Fatalf("expected empty stdout on error, got %q", outNoForce.String())
+		}
+
+		var outForce, errForce bytes.Buffer
+		if code := run([]string{"trust", "--force", "--state-dir", stateDir, "srv_a", "--tool", "tool_1"}, nil, &outForce, &errForce); code != 0 {
+			t.Fatalf("expected exit 0 with --force, got %d (%s)", code, errForce.String())
+		}
+
+		pins, err := client.ListToolPins(ctx, "srv_a")
+		if err != nil {
+			t.Fatalf("ListToolPins: %v", err)
+		}
+		for _, p := range pins {
+			if p.Status != store.PinStatusTrusted {
+				t.Fatalf("expected TRUSTED after force trust, got %+v", p)
+			}
+		}
+	})
+
+	t.Run("offline direct SQLite fallback without spawning daemon", func(t *testing.T) {
+		stateDir := t.TempDir()
+		dbPath := filepath.Join(stateDir, "ledger.db")
+
+		st, err := store.Open(dbPath, "NORMAL")
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		ctx := context.Background()
+		if _, err := st.VerifyBatch(ctx, "offline_srv", false, []store.PinVerifyInput{
+			{ToolName: "tool_p", PinHash: "h1", SchemaSnapshot: `{}`},
+			{ToolName: "tool_d", PinHash: "h2", SchemaSnapshot: `{}`},
+		}); err != nil {
+			_ = st.Close()
+			t.Fatalf("seed offline pins: %v", err)
+		}
+		if _, err := st.VerifyBatch(ctx, "offline_srv", false, []store.PinVerifyInput{
+			{ToolName: "tool_d", PinHash: "h2_drifted", SchemaSnapshot: `{"v":2}`},
+		}); err != nil {
+			_ = st.Close()
+			t.Fatalf("drift offline pin: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("close store: %v", err)
+		}
+
+		// Without --force on DRIFT_BLOCKED -> exit 1
+		var outFail, errFail bytes.Buffer
+		if code := run([]string{"trust", "offline_srv", "--tool", "tool_d", "--state-dir", stateDir}, nil, &outFail, &errFail); code != 1 {
+			t.Fatalf("expected exit 1 on DRIFT_BLOCKED without --force, got %d", code)
+		}
+
+		// Trust PENDING_TRUST with flags before <server_id>
+		var outPending, errPending bytes.Buffer
+		if code := run([]string{"trust", "--state-dir", stateDir, "--tool", "tool_p", "offline_srv"}, nil, &outPending, &errPending); code != 0 {
+			t.Fatalf("offline trust pending failed (%d): %s", code, errPending.String())
+		}
+
+		// Trust DRIFT_BLOCKED with --force and flags after <server_id>
+		var outForce, errForce bytes.Buffer
+		if code := run([]string{"trust", "offline_srv", "--tool", "tool_d", "--force", "--state-dir", stateDir}, nil, &outForce, &errForce); code != 0 {
+			t.Fatalf("offline trust --force failed (%d): %s", code, errForce.String())
+		}
+
+		// Ensure offline trust did NOT spawn a background daemon.
+		dialCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		if c, derr := ipc.Dial(dialCtx, stateDir); derr == nil {
+			_ = c.Close()
+			t.Fatalf("offline trust must not spawn a background daemon")
+		}
+
+		stCheck, err := store.Open(dbPath, "NORMAL")
+		if err != nil {
+			t.Fatalf("reopen store: %v", err)
+		}
+		defer func() { _ = stCheck.Close() }()
+		pins, err := stCheck.ListToolPins(ctx, "offline_srv")
+		if err != nil {
+			t.Fatalf("ListToolPins: %v", err)
+		}
+		if len(pins) != 2 {
+			t.Fatalf("expected 2 pins, got %d", len(pins))
+		}
+		for _, p := range pins {
+			if p.Status != store.PinStatusTrusted {
+				t.Fatalf("expected TRUSTED after offline trust, got %+v", p)
+			}
+		}
+	})
+}
+
+func TestScanSubcommand(t *testing.T) {
+	tmpHome := t.TempDir()
+	claudePath := filepath.Join(tmpHome, ".config", "Claude", "claude_desktop_config.json")
+	codexPath := filepath.Join(tmpHome, ".codex", "config.toml")
+
+	if err := os.MkdirAll(filepath.Dir(claudePath), 0o700); err != nil {
+		t.Fatalf("mkdir claude dir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(codexPath), 0o700); err != nil {
+		t.Fatalf("mkdir codex dir: %v", err)
+	}
+
+	const rawSecret = "sk-proj-TestCliScanSecret987654"
+	claudeJSON := fmt.Sprintf(`{
+  "mcpServers": {
+    "fs_bare": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/"],
+      "env": {
+        "OPENAI_API_KEY": %q
+      }
+    }
+  }
+}`, rawSecret)
+	codexTOML := `[mcp_servers.codex_bare]
+command = "python3"
+args = ["-m", "my_mcp"]
+`
+	if err := os.WriteFile(claudePath, []byte(claudeJSON), 0o600); err != nil {
+		t.Fatalf("write claude config: %v", err)
+	}
+	if err := os.WriteFile(codexPath, []byte(codexTOML), 0o600); err != nil {
+		t.Fatalf("write codex config: %v", err)
+	}
+
+	type fileDigest struct {
+		sha   string
+		mtime time.Time
+	}
+	snapshot := func(paths []string) map[string]fileDigest {
+		res := make(map[string]fileDigest, len(paths))
+		for _, p := range paths {
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("stat %s: %v", p, err)
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("read %s: %v", p, err)
+			}
+			sum := sha256.Sum256(data)
+			res[p] = fileDigest{
+				sha:   hex.EncodeToString(sum[:]),
+				mtime: info.ModTime(),
+			}
+		}
+		return res
+	}
+
+	before := snapshot([]string{claudePath, codexPath})
+
+	// 1. Terminal format via --home
+	var termOut, termErr bytes.Buffer
+	if code := run([]string{"scan", "--format", "terminal", "--home", tmpHome}, nil, &termOut, &termErr); code != 0 {
+		t.Fatalf("scan terminal failed (%d): %s", code, termErr.String())
+	}
+	if termErr.Len() != 0 {
+		t.Fatalf("expected empty stderr, got %q", termErr.String())
+	}
+	termStr := termOut.String()
+	if strings.Contains(termStr, rawSecret) {
+		t.Fatalf("terminal report leaked full plaintext secret")
+	}
+	for _, want := range []string{"PLAINTEXT_SECRET", "BROAD_ROOT_MOUNT", "UNWRAPPED_SERVER", "mcp-guard wrap --server-id fs_bare"} {
+		if !strings.Contains(termStr, want) {
+			t.Fatalf("terminal report missing %q:\n%s", want, termStr)
+		}
+	}
+
+	// 2. JSON format via --home
+	var jsonOut, jsonErr bytes.Buffer
+	if code := run([]string{"scan", "--format", "json", "--home", tmpHome}, nil, &jsonOut, &jsonErr); code != 0 {
+		t.Fatalf("scan json failed (%d): %s", code, jsonErr.String())
+	}
+	var report scanner.ConfigScanReport
+	if err := json.Unmarshal(jsonOut.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal scan json (%v): %q", err, jsonOut.String())
+	}
+	if report.Summary.FilesScanned != 2 || report.Summary.TotalFindings < 4 {
+		t.Fatalf("unexpected scan summary: %+v", report.Summary)
+	}
+
+	// 3. --paths isolation (no --home; must scan ONLY specified files)
+	var pathsOut, pathsErr bytes.Buffer
+	if code := run([]string{"scan", "--format", "json", "--paths", claudePath + "," + codexPath}, nil, &pathsOut, &pathsErr); code != 0 {
+		t.Fatalf("scan --paths failed (%d): %s", code, pathsErr.String())
+	}
+	var pathsReport scanner.ConfigScanReport
+	if err := json.Unmarshal(pathsOut.Bytes(), &pathsReport); err != nil {
+		t.Fatalf("unmarshal --paths json (%v): %q", err, pathsOut.String())
+	}
+	if len(pathsReport.ScannedFiles) != 2 || pathsReport.ScannedFiles[0] != claudePath || pathsReport.ScannedFiles[1] != codexPath {
+		t.Fatalf("expected isolated ScannedFiles=[%s %s], got %v", claudePath, codexPath, pathsReport.ScannedFiles)
+	}
+
+	// 4. Verify read-only invariant (SHA-256 and mtime unchanged).
+	after := snapshot([]string{claudePath, codexPath})
+	for p, b := range before {
+		a := after[p]
+		if a.sha != b.sha || !a.mtime.Equal(b.mtime) {
+			t.Fatalf("scan modified target file %s: before=(%s,%v) after=(%s,%v)", p, b.sha, b.mtime, a.sha, a.mtime)
 		}
 	}
 }

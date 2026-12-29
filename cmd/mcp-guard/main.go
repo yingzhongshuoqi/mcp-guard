@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -23,6 +24,8 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
@@ -97,6 +100,12 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	case "kill":
 		return runKill(ctx, rest, stdout, stderr)
 
+	case "trust":
+		return runTrust(ctx, rest, stdout, stderr)
+
+	case "scan":
+		return runScan(rest, stdout, stderr)
+
 	default:
 		fmt.Fprintf(stderr, "mcp-guard: unknown subcommand %q\n\n", cmd)
 		printTopLevelUsage(stderr)
@@ -119,6 +128,10 @@ func runSubcommandHelp(sub string, stdout, stderr io.Writer) int {
 		return runUI(context.Background(), []string{"--help"}, stdout, stderr)
 	case "kill":
 		return runKill(context.Background(), []string{"--help"}, stdout, stderr)
+	case "trust":
+		return runTrust(context.Background(), []string{"--help"}, stdout, stderr)
+	case "scan":
+		return runScan([]string{"--help"}, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "mcp-guard help: unknown subcommand %q\n\n", sub)
 		printTopLevelUsage(stderr)
@@ -137,6 +150,8 @@ Commands:
   daemon     Run the control-plane daemon and anti-CSRF HTTP server
   wrap       Wrap a local STDIO MCP server over zero-trust stdio proxy
   proxy      Run the Streamable HTTP POST proxy (/mcp/{server_id})
+  trust      Promote PENDING_TRUST (or --force DRIFT_BLOCKED) tool pins to TRUSTED
+  scan       Run a read-only security audit on local MCP client configurations
   ui         Print (or open) the localhost control-plane UI launch URL
   kill       Trigger the global kill switch across all managed servers
   help       Show help for a subcommand
@@ -192,6 +207,7 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		StateDir:     stateDir,
 		Standalone:   false,
 		StrictDaemon: cfg.Daemon.StrictDaemon,
+		PinStore:     &daemonPinStoreAdapter{dPtr: &dPtr},
 		IsDaemonKilled: func() bool {
 			if cur := dPtr.Load(); cur != nil {
 				return cur.IsKilled()
@@ -285,6 +301,11 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		strictPtr = &strictDaemon
 	}
 
+	var pinStore scanner.PinStore
+	if standalone {
+		pinStore = scanner.NewMemoryPinStore()
+	}
+
 	opts := proxy.StdioOptions{
 		ServerID:      serverID,
 		Config:        cfg,
@@ -294,6 +315,7 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		WorkspaceRoot: workspaceRoot,
 		StrictDaemon:  strictPtr,
 		Standalone:    standalone,
+		PinStore:      pinStore,
 		Command:       cmdArgs[0],
 		Args:          cmdArgs[1:],
 		Stdin:         stdin,
@@ -390,12 +412,25 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 
+	var pinStore scanner.PinStore
+	switch {
+	case standalone:
+		pinStore = scanner.NewMemoryPinStore()
+	case ipcClient != nil:
+		pinStore = scanner.NewIPCPinStore(ipcClient)
+	case effectiveStrict:
+		pinStore = scanner.NewIPCPinStore(nil)
+	default:
+		pinStore = scanner.NewMemoryPinStore()
+	}
+
 	handler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
 		Config:       cfg,
 		StateDir:     stateDir,
 		Standalone:   standalone,
 		StrictDaemon: effectiveStrict,
 		IPCClient:    ipcClient,
+		PinStore:     pinStore,
 	})
 
 	srv := &http.Server{
@@ -553,6 +588,254 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, string(out))
 	return 0
+}
+
+func runTrust(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
+	var (
+		toolName     string
+		force        bool
+		stateDirFlag string
+		configPath   string
+	)
+	fs.StringVar(&toolName, "tool", "", "Specific tool name to trust (omit to trust all tools of server_id)")
+	fs.BoolVar(&force, "force", false, "Force promotion of DRIFT_BLOCKED pins after inspection")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+
+	flagArgs, positional := reorderTrustArgs(args)
+	_, code, ok := parseSubcommandFlags(fs, flagArgs, "Usage: mcp-guard trust <server_id> [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+
+	allPositional := append(positional, fs.Args()...)
+	if len(allPositional) != 1 || strings.TrimSpace(allPositional[0]) == "" {
+		if len(allPositional) == 0 {
+			fmt.Fprintln(stderr, "mcp-guard trust: missing required <server_id>")
+		} else {
+			fmt.Fprintf(stderr, "mcp-guard trust: expected exactly 1 <server_id>, got %d (%s)\n", len(allPositional), strings.Join(allPositional, " "))
+		}
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard trust <server_id> [flags]", fs))
+		return 2
+	}
+
+	serverID := strings.TrimSpace(allPositional[0])
+	toolName = strings.TrimSpace(toolName)
+
+	cfg, err := loadConfigOrDefault(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+		return 1
+	}
+
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+		return 1
+	}
+
+	updated, err := trustViaIPC(ctx, stateDir, serverID, toolName, force)
+	if err != nil {
+		if !errors.Is(err, ipc.ErrUnavailable) {
+			fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+			return 1
+		}
+		updated, err = trustWithLockAndOfflineFallback(ctx, cfg, stateDir, serverID, toolName, force)
+		if err != nil {
+			fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+			return 1
+		}
+	}
+
+	out, err := json.Marshal(struct {
+		Status   string `json:"status"`
+		ServerID string `json:"server_id"`
+		ToolName string `json:"tool_name"`
+		Updated  int    `json:"updated"`
+	}{
+		Status:   "trusted",
+		ServerID: serverID,
+		ToolName: toolName,
+		Updated:  updated,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard trust: marshal output: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, string(out))
+	return 0
+}
+
+func reorderTrustArgs(args []string) (flagArgs []string, positional []string) {
+	valueFlags := map[string]bool{
+		"--tool":      true,
+		"-tool":       true,
+		"--state-dir": true,
+		"-state-dir":  true,
+		"--config":    true,
+		"-config":     true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if valueFlags[a] {
+			flagArgs = append(flagArgs, a)
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flagArgs = append(flagArgs, a)
+			continue
+		}
+		positional = append(positional, a)
+	}
+	return flagArgs, positional
+}
+
+func trustViaIPC(ctx context.Context, stateDir, serverID, toolName string, force bool) (int, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+
+	client, err := ipc.Dial(dialCtx, stateDir)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = client.Close() }()
+
+	return client.TrustToolPin(dialCtx, serverID, toolName, force)
+}
+
+func trustWithLockAndOfflineFallback(ctx context.Context, cfg *config.Config, stateDir, serverID, toolName string, force bool) (int, error) {
+	lockPath := filepath.Join(stateDir, "control.lock")
+	fl, err := ipc.AcquireLock(lockPath)
+	if err != nil {
+		return 0, fmt.Errorf("acquire control.lock: %w", err)
+	}
+	defer func() { _ = fl.Unlock() }()
+
+	// Re-check daemon availability after acquiring control.lock.
+	if updated, err := trustViaIPC(ctx, stateDir, serverID, toolName, force); err == nil {
+		return updated, nil
+	} else if !errors.Is(err, ipc.ErrUnavailable) {
+		return 0, err
+	}
+
+	dbPath, err := config.ResolveSQLitePath(cfg, stateDir)
+	if err != nil {
+		return 0, fmt.Errorf("resolve sqlite path: %w", err)
+	}
+	syncMode := ""
+	if cfg != nil {
+		syncMode = cfg.Observability.SQLiteSynchronous
+	}
+	st, err := store.Open(dbPath, syncMode)
+	if err != nil {
+		return 0, fmt.Errorf("open sqlite store: %w", err)
+	}
+
+	updated, trustErr := st.TrustToolPins(ctx, serverID, toolName, force)
+	closeErr := st.Close()
+	if trustErr != nil {
+		return 0, trustErr
+	}
+	if closeErr != nil {
+		return 0, fmt.Errorf("close sqlite store: %w", closeErr)
+	}
+	return updated, nil
+}
+
+func runScan(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	var (
+		formatFlag string
+		homeDir    string
+		pathsFlag  string
+	)
+	fs.StringVar(&formatFlag, "format", "terminal", "Output format: terminal or json")
+	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
+	fs.StringVar(&pathsFlag, "paths", "", "Comma-separated list of explicit config file paths to scan")
+
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard scan [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp-guard scan: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	format := strings.TrimSpace(formatFlag)
+	if format != "terminal" && format != "json" {
+		fmt.Fprintf(stderr, "mcp-guard scan: invalid --format %q (expected \"terminal\" or \"json\")\n", formatFlag)
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard scan [flags]", fs))
+		return 2
+	}
+
+	var paths []string
+	if strings.TrimSpace(pathsFlag) != "" {
+		for _, part := range strings.Split(pathsFlag, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				paths = append(paths, p)
+			}
+		}
+	}
+
+	report, err := scanner.ScanConfig(scanner.ConfigScanOptions{
+		HomeDir: homeDir,
+		Paths:   paths,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard scan: %v\n", err)
+		return 1
+	}
+
+	if format == "json" {
+		data, err := scanner.FormatReportJSON(report)
+		if err != nil {
+			fmt.Fprintf(stderr, "mcp-guard scan: format json: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, string(data))
+		return 0
+	}
+
+	fmt.Fprint(stdout, scanner.FormatReportTerminal(report))
+	return 0
+}
+
+type daemonPinStoreAdapter struct {
+	dPtr *atomic.Pointer[daemon.Daemon]
+}
+
+func (a *daemonPinStoreAdapter) VerifyBatch(ctx context.Context, serverID string, trustOnFirstUse bool, items []scanner.PinVerifyInput) ([]scanner.PinVerifyResult, error) {
+	d := a.dPtr.Load()
+	if d == nil {
+		return nil, ipc.ErrUnavailable
+	}
+	return d.PinStore().VerifyBatch(ctx, serverID, trustOnFirstUse, items)
+}
+
+func (a *daemonPinStoreAdapter) Trust(ctx context.Context, serverID, toolName string, force bool) (int, error) {
+	d := a.dPtr.Load()
+	if d == nil {
+		return 0, ipc.ErrUnavailable
+	}
+	return d.PinStore().Trust(ctx, serverID, toolName, force)
+}
+
+func (a *daemonPinStoreAdapter) List(ctx context.Context, serverID string) ([]scanner.PinVerifyResult, error) {
+	d := a.dPtr.Load()
+	if d == nil {
+		return nil, ipc.ErrUnavailable
+	}
+	return d.PinStore().List(ctx, serverID)
 }
 
 func parseSubcommandFlags(fs *flag.FlagSet, args []string, header string, stdout, stderr io.Writer) (map[string]bool, int, bool) {
