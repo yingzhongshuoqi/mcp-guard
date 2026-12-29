@@ -1,0 +1,21 @@
+# Compiled binaries & build outputs
+/mcp-guard
+/mcp-guard.exe
+/bin/
+/dist/
+
+# Go test & coverage artifacts
+*.test
+*.out
+coverage.*
+
+# Local runtime state
+.mcp-guard/
+
+# IDE & OS temp files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
