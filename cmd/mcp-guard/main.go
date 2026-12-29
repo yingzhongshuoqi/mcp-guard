@@ -1,0 +1,631 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
+)
+
+// version can be overridden at build time via -ldflags "-X main.version=...".
+var version = "0.1.0-m0"
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return runWithContext(ctx, args, stdin, stdout, stderr)
+}
+
+func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+
+	if len(args) == 0 {
+		printTopLevelUsage(stderr)
+		return 2
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+
+	switch cmd {
+	case "help", "--help", "-h":
+		if cmd == "help" && len(rest) > 0 {
+			return runSubcommandHelp(rest[0], stdout, stderr)
+		}
+		printTopLevelUsage(stdout)
+		return 0
+
+	case "version", "--version", "-v":
+		if len(rest) > 0 {
+			for _, a := range rest {
+				if a == "-h" || a == "--help" {
+					fmt.Fprintln(stdout, "Usage: mcp-guard version")
+					return 0
+				}
+			}
+			fmt.Fprintf(stderr, "mcp-guard version: unexpected arguments: %s\n", strings.Join(rest, " "))
+			return 2
+		}
+		fmt.Fprintf(stdout, "mcp-guard %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return 0
+
+	case "daemon":
+		return runDaemon(ctx, rest, stdout, stderr)
+
+	case "wrap":
+		return runWrap(ctx, rest, stdin, stdout, stderr)
+
+	case "proxy":
+		return runProxy(ctx, rest, stdout, stderr)
+
+	case "ui":
+		return runUI(ctx, rest, stdout, stderr)
+
+	case "kill":
+		return runKill(ctx, rest, stdout, stderr)
+
+	default:
+		fmt.Fprintf(stderr, "mcp-guard: unknown subcommand %q\n\n", cmd)
+		printTopLevelUsage(stderr)
+		return 2
+	}
+}
+
+func runSubcommandHelp(sub string, stdout, stderr io.Writer) int {
+	switch sub {
+	case "version":
+		fmt.Fprintln(stdout, "Usage: mcp-guard version")
+		return 0
+	case "daemon":
+		return runDaemon(context.Background(), []string{"--help"}, stdout, stderr)
+	case "wrap":
+		return runWrap(context.Background(), []string{"--help"}, strings.NewReader(""), stdout, stderr)
+	case "proxy":
+		return runProxy(context.Background(), []string{"--help"}, stdout, stderr)
+	case "ui":
+		return runUI(context.Background(), []string{"--help"}, stdout, stderr)
+	case "kill":
+		return runKill(context.Background(), []string{"--help"}, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "mcp-guard help: unknown subcommand %q\n\n", sub)
+		printTopLevelUsage(stderr)
+		return 2
+	}
+}
+
+func printTopLevelUsage(w io.Writer) {
+	fmt.Fprint(w, `mcp-guard - Zero-trust MCP security gateway and proxy
+
+Usage:
+  mcp-guard <command> [flags]
+
+Commands:
+  version    Print version and runtime information
+  daemon     Run the control-plane daemon and anti-CSRF HTTP server
+  wrap       Wrap a local STDIO MCP server over zero-trust stdio proxy
+  proxy      Run the Streamable HTTP POST proxy (/mcp/{server_id})
+  ui         Print (or open) the localhost control-plane UI launch URL
+  kill       Trigger the global kill switch across all managed servers
+  help       Show help for a subcommand
+
+Run "mcp-guard <command> --help" for subcommand flags.
+`)
+}
+
+func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	var (
+		configPath     string
+		stateDirFlag   string
+		listenFlag     string
+		writeTokenFile bool
+	)
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+	fs.StringVar(&listenFlag, "listen", "", "HTTP listen address (default from config or 127.0.0.1:8787)")
+	fs.BoolVar(&writeTokenFile, "write-token-file", false, "Write control token to <state-dir>/control.token (0600)")
+
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard daemon [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp-guard daemon: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	cfg, err := loadConfigOrDefault(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		return 1
+	}
+
+	if visited["listen"] {
+		cfg.Daemon.Listen = listenFlag
+	}
+	if visited["write-token-file"] {
+		cfg.Daemon.WriteTokenFile = writeTokenFile
+	}
+
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		return 1
+	}
+
+	var dPtr atomic.Pointer[daemon.Daemon]
+	mcpHandler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
+		Config:       cfg,
+		StateDir:     stateDir,
+		Standalone:   false,
+		StrictDaemon: cfg.Daemon.StrictDaemon,
+		IsDaemonKilled: func() bool {
+			if cur := dPtr.Load(); cur != nil {
+				return cur.IsKilled()
+			}
+			return false
+		},
+	})
+
+	d, err := daemon.New(daemon.Options{
+		Config:         cfg,
+		StateDir:       stateDir,
+		ListenAddr:     listenFlag,
+		WriteTokenFile: writeTokenFile,
+		MCPHandler:     mcpHandler,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		return 1
+	}
+	dPtr.Store(d)
+
+	if err := d.Start(ctx); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stderr, "mcp-guard daemon listening ipc=%s http=%s\n", d.Addr(), d.HTTPAddr())
+
+	<-ctx.Done()
+	if err := d.Close(); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard daemon: close error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
+	var (
+		serverID      string
+		configPath    string
+		stateDirFlag  string
+		sessionKey    string
+		workspaceRoot string
+		strictDaemon  bool
+		standalone    bool
+	)
+	fs.StringVar(&serverID, "server-id", "", "Configured server identifier")
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+	fs.StringVar(&sessionKey, "session-key", "", "Explicit session key (defaults to MCP_GUARD_SESSION_KEY)")
+	fs.StringVar(&workspaceRoot, "workspace-root", "", "Workspace root used for deterministic session ID derivation")
+	fs.BoolVar(&strictDaemon, "strict-daemon", false, "Fail closed (-32020) when daemon control plane is unavailable")
+	fs.BoolVar(&standalone, "standalone", false, "Run isolated without connecting to daemon control plane")
+
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard wrap [flags] -- <command> [args...]", stdout, stderr)
+	if !ok {
+		return code
+	}
+
+	if visited["strict-daemon"] && strictDaemon && standalone {
+		fmt.Fprintln(stderr, "mcp-guard wrap: --strict-daemon and --standalone cannot both be enabled")
+		return 2
+	}
+
+	cmdArgs := fs.Args()
+	if len(cmdArgs) == 0 {
+		fmt.Fprintln(stderr, "mcp-guard wrap: missing target command after --")
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard wrap [flags] -- <command> [args...]", fs))
+		return 2
+	}
+
+	cfg, err := loadConfigOrDefault(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
+		return 1
+	}
+
+	if sessionKey == "" {
+		sessionKey = os.Getenv("MCP_GUARD_SESSION_KEY")
+	}
+
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
+		return 1
+	}
+
+	var strictPtr *bool
+	if visited["strict-daemon"] {
+		strictPtr = &strictDaemon
+	}
+
+	opts := proxy.StdioOptions{
+		ServerID:      serverID,
+		Config:        cfg,
+		ConfigPath:    configPath,
+		StateDir:      stateDir,
+		SessionKey:    sessionKey,
+		WorkspaceRoot: workspaceRoot,
+		StrictDaemon:  strictPtr,
+		Standalone:    standalone,
+		Command:       cmdArgs[0],
+		Args:          cmdArgs[1:],
+		Stdin:         stdin,
+		Stdout:        stdout,
+		Stderr:        stderr,
+	}
+
+	if err := proxy.RunStdio(ctx, opts); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
+	var (
+		configPath   string
+		stateDirFlag string
+		listenFlag   string
+		strictDaemon bool
+		standalone   bool
+	)
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+	fs.StringVar(&listenFlag, "listen", "", "HTTP listen address (default from config or 127.0.0.1:8787)")
+	fs.BoolVar(&strictDaemon, "strict-daemon", false, "Fail closed (-32020) when daemon control plane is unavailable")
+	fs.BoolVar(&standalone, "standalone", false, "Run standalone without connecting to daemon control plane")
+
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard proxy [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp-guard proxy: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if visited["strict-daemon"] && strictDaemon && standalone {
+		fmt.Fprintln(stderr, "mcp-guard proxy: --strict-daemon and --standalone cannot both be enabled")
+		return 2
+	}
+
+	cfg, err := loadConfigOrDefault(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+		return 1
+	}
+
+	effectiveStrict := cfg.Daemon.StrictDaemon
+	if visited["strict-daemon"] {
+		effectiveStrict = strictDaemon
+	}
+	if standalone {
+		effectiveStrict = false
+	}
+
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+		return 1
+	}
+
+	listenAddr := strings.TrimSpace(listenFlag)
+	if listenAddr == "" {
+		listenAddr = strings.TrimSpace(cfg.Daemon.Listen)
+	}
+	if listenAddr == "" {
+		listenAddr = config.DefaultListen
+	}
+
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard proxy: listen %q: %v\n", listenAddr, err)
+		return 1
+	}
+	defer func() { _ = ln.Close() }()
+
+	cfg.Daemon.Listen = ln.Addr().String()
+
+	var ipcClient *ipc.Client
+	if !standalone {
+		dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		c, derr := ipc.Dial(dialCtx, stateDir)
+		cancel()
+		if derr == nil {
+			pingCtx, pcancel := context.WithTimeout(ctx, 1*time.Second)
+			if _, perr := c.Ping(pingCtx); perr == nil {
+				ipcClient = c
+				defer func() { _ = ipcClient.Close() }()
+			} else {
+				_ = c.Close()
+			}
+			pcancel()
+		}
+	}
+
+	handler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
+		Config:       cfg,
+		StateDir:     stateDir,
+		Standalone:   standalone,
+		StrictDaemon: effectiveStrict,
+		IPCClient:    ipcClient,
+	})
+
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		serveErrCh <- err
+	}()
+
+	fmt.Fprintf(stderr, "mcp-guard proxy listening on %s\n", ln.Addr().String())
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(shutCtx)
+		cancel()
+		if err := <-serveErrCh; err != nil {
+			fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case err := <-serveErrCh:
+		if err != nil {
+			fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+}
+
+func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
+	var (
+		configPath   string
+		stateDirFlag string
+		openBrowser  bool
+	)
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+	fs.BoolVar(&openBrowser, "open", false, "Open the launch URL in the default browser")
+
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard ui [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp-guard ui: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	cfg, err := loadConfigOrDefault(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard ui: %v\n", err)
+		return 1
+	}
+
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard ui: %v\n", err)
+		return 1
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	client, err := ipc.Dial(dialCtx, stateDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard ui: connect daemon: %v\n", err)
+		return 1
+	}
+	defer func() { _ = client.Close() }()
+
+	launchURL, err := client.GetUILaunchURL(dialCtx)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard ui: get launch url: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintln(stdout, launchURL)
+
+	if openBrowser {
+		if err := openURLInBrowser(launchURL); err != nil {
+			fmt.Fprintf(stderr, "mcp-guard ui: warning: failed to launch browser: %v\n", err)
+		}
+	}
+	return 0
+}
+
+func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
+	var (
+		configPath   string
+		stateDirFlag string
+	)
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard kill [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp-guard kill: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	cfg, err := loadConfigOrDefault(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard kill: %v\n", err)
+		return 1
+	}
+
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard kill: %v\n", err)
+		return 1
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	client, err := ipc.Dial(dialCtx, stateDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard kill: connect daemon: %v\n", err)
+		return 1
+	}
+	defer func() { _ = client.Close() }()
+
+	resp, err := client.KillAll(dialCtx)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard kill: %v\n", err)
+		return 1
+	}
+
+	out, err := json.Marshal(struct {
+		Status          string `json:"status"`
+		Killed          bool   `json:"killed"`
+		TerminatedTrees int    `json:"terminated_trees"`
+	}{
+		Status:          "killed",
+		Killed:          resp.Killed,
+		TerminatedTrees: resp.TerminatedTrees,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard kill: marshal output: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, string(out))
+	return 0
+}
+
+func parseSubcommandFlags(fs *flag.FlagSet, args []string, header string, stdout, stderr io.Writer) (map[string]bool, int, bool) {
+	var discard bytes.Buffer
+	fs.SetOutput(&discard)
+	fs.Usage = func() {}
+
+	if err := fs.Parse(args); err != nil {
+		usage := formatUsage(header, fs)
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return nil, 0, false
+		}
+		fmt.Fprintf(stderr, "mcp-guard %s: %v\n\n%s", fs.Name(), err, usage)
+		return nil, 2, false
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	return visited, 0, true
+}
+
+func formatUsage(header string, fs *flag.FlagSet) string {
+	var buf bytes.Buffer
+	buf.WriteString(header)
+	buf.WriteByte('\n')
+
+	hasFlags := false
+	fs.VisitAll(func(*flag.Flag) {
+		hasFlags = true
+	})
+	if hasFlags {
+		buf.WriteString("\nFlags:\n")
+		fs.SetOutput(&buf)
+		fs.PrintDefaults()
+	}
+	return buf.String()
+}
+
+func loadConfigOrDefault(configPath string) (*config.Config, error) {
+	if strings.TrimSpace(configPath) != "" {
+		return config.Load(configPath)
+	}
+	return config.DefaultConfig(), nil
+}
+
+func resolveEffectiveStateDir(flagVal string, cfg *config.Config) (string, error) {
+	if strings.TrimSpace(flagVal) != "" {
+		return config.ResolveStateDir(flagVal)
+	}
+	if cfg != nil && strings.TrimSpace(cfg.Daemon.StateDir) != "" {
+		return config.ResolveStateDir(cfg.Daemon.StateDir)
+	}
+	return config.ResolveStateDir("")
+}
+
+func openURLInBrowser(rawURL string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+	case "darwin":
+		cmd = exec.Command("open", rawURL)
+	default:
+		cmd = exec.Command("xdg-open", rawURL)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
