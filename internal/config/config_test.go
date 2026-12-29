@@ -425,3 +425,108 @@ func TestResolveStateDirPrecedence(t *testing.T) {
 		t.Fatalf("expected home fallback %q, got %q", wantHome, got)
 	}
 }
+
+func TestConfigM1SchemaOverridesValidationAndSQLitePath(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "m1.yaml")
+	yamlContent := `version: 1
+observability:
+  sqlite_synchronous: "full"
+servers:
+  fs:
+    allow_tools:
+      - name: "read_file"
+        risk_level: "medium"
+        schema_overrides:
+          type: "object"
+          additionalProperties: false
+          properties:
+            path:
+              type: "string"
+              minLength: 1
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load m1.yaml failed: %v", err)
+	}
+	if cfg.Observability.SQLiteSynchronous != "FULL" {
+		t.Fatalf("expected normalized SQLiteSynchronous=FULL, got %q", cfg.Observability.SQLiteSynchronous)
+	}
+	fsTools := cfg.Servers["fs"].AllowTools
+	if len(fsTools) != 1 || fsTools[0].SchemaOverrides == nil {
+		t.Fatalf("expected SchemaOverrides parsed, got %+v", fsTools)
+	}
+	if fsTools[0].SchemaOverrides["additionalProperties"] != false {
+		t.Fatalf("unexpected SchemaOverrides: %+v", fsTools[0].SchemaOverrides)
+	}
+
+	// Validation rejections for M1 fields.
+	badCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "empty allow_tool name",
+			yaml: "version: 1\nservers:\n  fs:\n    allow_tools:\n      - name: \"  \"\n        risk_level: low\n",
+		},
+		{
+			name: "invalid risk_level",
+			yaml: "version: 1\nservers:\n  fs:\n    allow_tools:\n      - name: read_file\n        risk_level: extreme\n",
+		},
+		{
+			name: "invalid sqlite_synchronous",
+			yaml: "version: 1\nobservability:\n  sqlite_synchronous: OFF\n",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(p); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	// ResolveSQLitePath behavior.
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	stateDir := filepath.Join(dir, "state")
+	defCfg := DefaultConfig()
+	got, err := ResolveSQLitePath(defCfg, stateDir)
+	if err != nil {
+		t.Fatalf("ResolveSQLitePath default+stateDir: %v", err)
+	}
+	want := filepath.Join(stateDir, "ledger.db")
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// Custom tilde path expands against home even when stateDir is set.
+	defCfg.Observability.SQLitePath = "~/custom/pins.db"
+	got, err = ResolveSQLitePath(defCfg, stateDir)
+	if err != nil {
+		t.Fatalf("ResolveSQLitePath tilde: %v", err)
+	}
+	wantCustom := filepath.Join(fakeHome, "custom", "pins.db")
+	if got != wantCustom {
+		t.Fatalf("got %q, want %q", got, wantCustom)
+	}
+
+	// Default config with empty stateDir expands ~/.mcp-guard/ledger.db.
+	got, err = ResolveSQLitePath(nil, "")
+	if err != nil {
+		t.Fatalf("ResolveSQLitePath nil+empty: %v", err)
+	}
+	wantFallback := filepath.Join(fakeHome, ".mcp-guard", "ledger.db")
+	if got != wantFallback {
+		t.Fatalf("got %q, want %q", got, wantFallback)
+	}
+}

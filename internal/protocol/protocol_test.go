@@ -462,6 +462,23 @@ func TestDualOrthogonalStateMachine(t *testing.T) {
 	if pe, ok := AsProtocolError(sm2.CheckRequestAllowed("ping")); !ok || pe.Code != ErrPolicyDenied {
 		t.Fatalf("ping in CLOSED should fail with -32012")
 	}
+
+	// Explicit SetToolCatalogState transitions.
+	sm3 := NewSessionStateMachine()
+	_ = sm3.OnInitializeRequest()
+	_ = sm3.OnInitializedNotification()
+	sm3.SetToolCatalogState(ToolCatalogPinVerified)
+	if err := sm3.CheckRequestAllowed("tools/call"); err != nil {
+		t.Fatalf("tools/call should pass after SetToolCatalogState(PIN_VERIFIED): %v", err)
+	}
+	sm3.SetToolCatalogState(ToolCatalogUnverified)
+	if pe, ok := AsProtocolError(sm3.CheckRequestAllowed("tools/call")); !ok || pe.Code != ErrPolicyDenied {
+		t.Fatalf("tools/call should fail with -32012 after SetToolCatalogState(UNVERIFIED)")
+	}
+	sm3.SetToolCatalogState(ToolCatalogDriftBlocked)
+	if pe, ok := AsProtocolError(sm3.CheckRequestAllowed("tools/call")); !ok || pe.Code != ErrRugPullDetected {
+		t.Fatalf("tools/call should fail with -32010 after SetToolCatalogState(DRIFT_BLOCKED)")
+	}
 }
 
 func TestSessionStateMachineConcurrentRace(t *testing.T) {
@@ -481,6 +498,7 @@ func TestSessionStateMachineConcurrentRace(t *testing.T) {
 				_ = sm.CheckRequestAllowed("ping")
 				_ = sm.SessionState().String()
 				_ = sm.ToolCatalogState().String()
+				_ = sm.CatalogEpoch()
 				sm.SetNegotiatedVersion(Version20251125)
 				_ = sm.NegotiatedVersion()
 				if idx%3 == 0 {
@@ -492,4 +510,80 @@ func TestSessionStateMachineConcurrentRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestCatalogEpochAndSetToolCatalogStateIfEpoch(t *testing.T) {
+	sm := NewSessionStateMachine()
+	_ = sm.OnInitializeRequest()
+	_ = sm.OnInitializedNotification()
+
+	if got := sm.CatalogEpoch(); got != 0 {
+		t.Fatalf("initial CatalogEpoch = %d, want 0", got)
+	}
+
+	// Notification while UNVERIFIED increments epoch and preserves UNVERIFIED.
+	sm.OnToolsListChanged()
+	if got := sm.CatalogEpoch(); got != 1 {
+		t.Fatalf("CatalogEpoch after OnToolsListChanged in UNVERIFIED = %d, want 1", got)
+	}
+	if sm.ToolCatalogState() != ToolCatalogUnverified {
+		t.Fatalf("ToolCatalogState = %s, want UNVERIFIED", sm.ToolCatalogState())
+	}
+
+	// Matching epoch succeeds in promoting to PIN_VERIFIED.
+	epoch := sm.CatalogEpoch()
+	if !sm.SetToolCatalogStateIfEpoch(ToolCatalogPinVerified, epoch) {
+		t.Fatal("SetToolCatalogStateIfEpoch with matching epoch returned false")
+	}
+	if sm.ToolCatalogState() != ToolCatalogPinVerified {
+		t.Fatalf("ToolCatalogState = %s, want PIN_VERIFIED", sm.ToolCatalogState())
+	}
+
+	// First list_changed -> STALE_REVALIDATING and epoch=2.
+	sm.OnToolsListChanged()
+	if sm.ToolCatalogState() != ToolCatalogStaleRevalidating || sm.CatalogEpoch() != 2 {
+		t.Fatalf("got state=%s epoch=%d, want STALE_REVALIDATING epoch=2", sm.ToolCatalogState(), sm.CatalogEpoch())
+	}
+
+	// Second list_changed while already STALE_REVALIDATING still bumps epoch=3.
+	inFlightEpoch := sm.CatalogEpoch()
+	sm.OnToolsListChanged()
+	if sm.CatalogEpoch() != 3 || sm.ToolCatalogState() != ToolCatalogStaleRevalidating {
+		t.Fatalf("got state=%s epoch=%d, want STALE_REVALIDATING epoch=3", sm.ToolCatalogState(), sm.CatalogEpoch())
+	}
+
+	// Stale-epoch promotion to PIN_VERIFIED is rejected and keeps STALE_REVALIDATING.
+	if sm.SetToolCatalogStateIfEpoch(ToolCatalogPinVerified, inFlightEpoch) {
+		t.Fatal("stale-epoch SetToolCatalogStateIfEpoch(PIN_VERIFIED) must return false")
+	}
+	if sm.ToolCatalogState() != ToolCatalogStaleRevalidating {
+		t.Fatalf("state after stale-epoch rejection = %s, want STALE_REVALIDATING", sm.ToolCatalogState())
+	}
+
+	// Stale-epoch UNVERIFIED update is also rejected without overwriting STALE_REVALIDATING.
+	if sm.SetToolCatalogStateIfEpoch(ToolCatalogUnverified, inFlightEpoch) {
+		t.Fatal("stale-epoch SetToolCatalogStateIfEpoch(UNVERIFIED) must return false")
+	}
+	if sm.ToolCatalogState() != ToolCatalogStaleRevalidating {
+		t.Fatalf("state after stale UNVERIFIED rejection = %s, want STALE_REVALIDATING", sm.ToolCatalogState())
+	}
+
+	// Matching epoch=3 succeeds.
+	if !sm.SetToolCatalogStateIfEpoch(ToolCatalogPinVerified, 3) {
+		t.Fatal("matching epoch=3 promotion must succeed")
+	}
+
+	// Once DRIFT_BLOCKED, OnToolsListChanged must not bump epoch and SetToolCatalogStateIfEpoch must return false.
+	sm.OnToolsListValidated(errors.New("drift"))
+	driftEpoch := sm.CatalogEpoch()
+	sm.OnToolsListChanged()
+	if sm.CatalogEpoch() != driftEpoch {
+		t.Fatalf("epoch changed while DRIFT_BLOCKED: got %d, want %d", sm.CatalogEpoch(), driftEpoch)
+	}
+	if sm.SetToolCatalogStateIfEpoch(ToolCatalogPinVerified, driftEpoch) {
+		t.Fatal("SetToolCatalogStateIfEpoch must return false when DRIFT_BLOCKED")
+	}
+	if sm.ToolCatalogState() != ToolCatalogDriftBlocked {
+		t.Fatalf("ToolCatalogState = %s, want DRIFT_BLOCKED", sm.ToolCatalogState())
+	}
 }

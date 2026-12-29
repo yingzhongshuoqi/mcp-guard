@@ -100,6 +100,7 @@ type SessionStateMachine struct {
 	mu                sync.RWMutex
 	sessionState      SessionState
 	toolCatalogState  ToolCatalogState
+	catalogEpoch      uint64
 	negotiatedVersion string
 }
 
@@ -123,6 +124,13 @@ func (m *SessionStateMachine) ToolCatalogState() ToolCatalogState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.toolCatalogState
+}
+
+// CatalogEpoch returns the current monotonic tool catalog change epoch.
+func (m *SessionStateMachine) CatalogEpoch() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.catalogEpoch
 }
 
 // NegotiatedVersion returns the negotiated MCP protocol version, if set.
@@ -188,11 +196,46 @@ func (m *SessionStateMachine) OnToolsListValidated(err error) {
 	}
 }
 
-// OnToolsListChanged marks a previously PIN_VERIFIED catalog as STALE_REVALIDATING.
+// SetToolCatalogState sets ToolCatalogState explicitly (e.g., keeping UNVERIFIED
+// when tools are PENDING_TRUST, or promoting to PIN_VERIFIED after trust).
+func (m *SessionStateMachine) SetToolCatalogState(state ToolCatalogState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.toolCatalogState = state
+}
+
+// SetToolCatalogStateIfEpoch conditionally updates ToolCatalogState only when
+// the catalog is not DRIFT_BLOCKED and m.catalogEpoch matches expectedEpoch.
+// If a concurrent notifications/tools/list_changed bumped the epoch while
+// revalidation was in flight, attempts to promote to PIN_VERIFIED revert to
+// STALE_REVALIDATING and return false.
+func (m *SessionStateMachine) SetToolCatalogStateIfEpoch(state ToolCatalogState, expectedEpoch uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.toolCatalogState == ToolCatalogDriftBlocked {
+		return false
+	}
+	if m.catalogEpoch != expectedEpoch {
+		if state == ToolCatalogPinVerified {
+			m.toolCatalogState = ToolCatalogStaleRevalidating
+		}
+		return false
+	}
+	m.toolCatalogState = state
+	return true
+}
+
+// OnToolsListChanged advances the catalog epoch (unless DRIFT_BLOCKED) and marks
+// a previously PIN_VERIFIED catalog as STALE_REVALIDATING.
 func (m *SessionStateMachine) OnToolsListChanged() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.toolCatalogState == ToolCatalogDriftBlocked {
+		return
+	}
+	m.catalogEpoch++
 	if m.toolCatalogState == ToolCatalogPinVerified {
 		m.toolCatalogState = ToolCatalogStaleRevalidating
 	}

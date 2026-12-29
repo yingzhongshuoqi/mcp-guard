@@ -112,13 +112,14 @@ type DockerOptionsConfig struct {
 }
 
 type AllowToolConfig struct {
-	Name          string   `yaml:"name"`
-	RiskLevel     string   `yaml:"risk_level"`
-	Tags          []string `yaml:"tags"`
-	RequireHitl   bool     `yaml:"require_hitl"`
-	PathArgFields []string `yaml:"path_arg_fields"`
-	PathPrefixes  []string `yaml:"path_prefixes"`
-	CelCondition  string   `yaml:"cel_condition"`
+	Name            string         `yaml:"name"`
+	RiskLevel       string         `yaml:"risk_level"`
+	Tags            []string       `yaml:"tags"`
+	RequireHitl     bool           `yaml:"require_hitl"`
+	PathArgFields   []string       `yaml:"path_arg_fields"`
+	PathPrefixes    []string       `yaml:"path_prefixes"`
+	CelCondition    string         `yaml:"cel_condition"`
+	SchemaOverrides map[string]any `yaml:"schema_overrides,omitempty"`
 }
 
 type AllowResourceConfig struct {
@@ -225,6 +226,16 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if trimmedSync := strings.TrimSpace(c.Observability.SQLiteSynchronous); trimmedSync != "" {
+		normSync := strings.ToUpper(trimmedSync)
+		switch normSync {
+		case "NORMAL", "FULL":
+			c.Observability.SQLiteSynchronous = normSync
+		default:
+			return fmt.Errorf("invalid observability.sqlite_synchronous %q: must be \"NORMAL\" or \"FULL\"", c.Observability.SQLiteSynchronous)
+		}
+	}
+
 	for id, srv := range c.Servers {
 		if strings.TrimSpace(id) == "" {
 			return errors.New("server id cannot be empty")
@@ -266,6 +277,19 @@ func (c *Config) Validate() error {
 			case "os", "docker", "none":
 			default:
 				return fmt.Errorf("server %q: invalid sandbox.mode %q (expected \"os\", \"docker\", or \"none\")", id, srv.Sandbox.Mode)
+			}
+		}
+
+		for idx, tool := range srv.AllowTools {
+			if strings.TrimSpace(tool.Name) == "" {
+				return fmt.Errorf("server %q: allow_tools[%d].name cannot be empty", id, idx)
+			}
+			if tool.RiskLevel != "" {
+				switch tool.RiskLevel {
+				case "low", "medium", "high", "critical":
+				default:
+					return fmt.Errorf("server %q: allow_tools[%d].risk_level %q is invalid (expected \"low\", \"medium\", \"high\", or \"critical\")", id, idx, tool.RiskLevel)
+				}
 			}
 		}
 	}
@@ -406,4 +430,32 @@ func ResolveStateDir(override string) (string, error) {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
 	return filepath.Join(home, ".mcp-guard"), nil
+}
+
+// ResolveSQLitePath resolves the SQLite ledger database path.
+// When cfg uses the default SQLite path (or is nil / empty) and stateDir is non-empty,
+// it places ledger.db inside stateDir so isolated --state-dir runs never touch ~/.mcp-guard/ledger.db.
+func ResolveSQLitePath(cfg *Config, stateDir string) (string, error) {
+	rawPath := ""
+	if cfg != nil {
+		rawPath = strings.TrimSpace(cfg.Observability.SQLitePath)
+	}
+	trimmedStateDir := strings.TrimSpace(stateDir)
+	if (rawPath == "" || rawPath == DefaultSQLitePath) && trimmedStateDir != "" {
+		return filepath.Join(filepath.Clean(trimmedStateDir), "ledger.db"), nil
+	}
+	if rawPath == "" {
+		rawPath = DefaultSQLitePath
+	}
+	if rawPath == "~" || strings.HasPrefix(rawPath, "~/") || strings.HasPrefix(rawPath, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory for sqlite_path: %w", err)
+		}
+		if rawPath == "~" {
+			return filepath.Clean(home), nil
+		}
+		return filepath.Clean(filepath.Join(home, rawPath[2:])), nil
+	}
+	return filepath.Clean(rawPath), nil
 }
