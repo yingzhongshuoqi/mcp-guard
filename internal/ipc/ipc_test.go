@@ -834,3 +834,117 @@ func TestClientCallCancelAfterReturnDoesNotPoisonNextRPC(t *testing.T) {
 	}
 }
 
+func TestPinIPCOpsSerializationAndClientMethods(t *testing.T) {
+	stateDir := t.TempDir()
+	ln, err := Listen(stateDir)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		r := bufio.NewReader(conn)
+		for {
+			line, rerr := r.ReadBytes('\n')
+			if rerr != nil {
+				return
+			}
+			var req Request
+			if jerr := json.Unmarshal(line, &req); jerr != nil {
+				return
+			}
+			switch req.Op {
+			case OpVerifyToolPin:
+				if req.ServerID == "" || len(req.Pins) != 1 || req.Pins[0].ToolName != "read_file" {
+					_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "bad verify payload"})
+					continue
+				}
+				status := "PENDING_TRUST"
+				if req.TrustOnFirstUse {
+					status = "TRUSTED"
+				}
+				_ = writeJSONLine(conn, Response{
+					ID: req.ID,
+					OK: true,
+					PinResults: []PinRecord{{
+						ServerID:       req.ServerID,
+						ToolName:       req.Pins[0].ToolName,
+						PinHash:        req.Pins[0].PinHash,
+						SchemaSnapshot: req.Pins[0].SchemaSnapshot,
+						Status:         status,
+						FirstSeenAt:    1000,
+						UpdatedAt:      1000,
+					}},
+				})
+			case OpTrustToolPin:
+				if !req.Force {
+					_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeConflict, Error: "force required"})
+					continue
+				}
+				_ = writeJSONLine(conn, Response{ID: req.ID, OK: true, UpdatedCount: 1})
+			case OpListToolPins:
+				_ = writeJSONLine(conn, Response{
+					ID: req.ID,
+					OK: true,
+					PinResults: []PinRecord{{
+						ServerID:       req.ServerID,
+						ToolName:       "read_file",
+						PinHash:        "abc123",
+						SchemaSnapshot: "{}",
+						Status:         "TRUSTED",
+						FirstSeenAt:    1000,
+						UpdatedAt:      2000,
+					}},
+				})
+			default:
+				_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "unexpected op"})
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() {
+		_ = client.Close()
+		<-done
+	}()
+
+	pins, err := client.VerifyToolPins(ctx, "fs", false, []PinVerifyInput{{
+		ToolName:       "read_file",
+		PinHash:        "abc123",
+		SchemaSnapshot: `{"name":"read_file"}`,
+	}})
+	if err != nil || len(pins) != 1 || pins[0].Status != "PENDING_TRUST" {
+		t.Fatalf("VerifyToolPins failed: pins=%+v err=%v", pins, err)
+	}
+
+	_, err = client.TrustToolPin(ctx, "fs", "read_file", false)
+	var remErr *RemoteError
+	if !errors.As(err, &remErr) || remErr.Code != CodeConflict {
+		t.Fatalf("expected RemoteError CodeConflict, got %v", err)
+	}
+
+	updated, err := client.TrustToolPin(ctx, "fs", "read_file", true)
+	if err != nil || updated != 1 {
+		t.Fatalf("TrustToolPin(force=true): updated=%d err=%v", updated, err)
+	}
+
+	listed, err := client.ListToolPins(ctx, "fs")
+	if err != nil || len(listed) != 1 || listed[0].Status != "TRUSTED" {
+		t.Fatalf("ListToolPins failed: listed=%+v err=%v", listed, err)
+	}
+}
+

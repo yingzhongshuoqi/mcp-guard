@@ -1,16 +1,23 @@
 package daemon
 
 import (
+	"bytes"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
 	"strings"
 
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
+
+const maxAPIRequestBodyBytes = 1024 * 1024
 
 //go:embed static/index.html
 var staticIndexHTML []byte
@@ -107,8 +114,8 @@ func (d *Daemon) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	switch r.URL.Path {
-	case "/api/v1/health":
+	switch {
+	case r.URL.Path == "/api/v1/health":
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -120,7 +127,7 @@ func (d *Daemon) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 			"active_pid_trees": d.activeTreeCount(),
 		})
 
-	case "/api/v1/kill":
+	case r.URL.Path == "/api/v1/kill":
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", "POST")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -132,9 +139,141 @@ func (d *Daemon) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 			"terminated_trees": terminated,
 		})
 
+	case r.URL.Path == "/api/v1/pins":
+		d.handleListPins(w, r)
+
+	case strings.HasPrefix(r.URL.Path, "/api/v1/pins/"):
+		d.handlePinAction(w, r)
+
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (d *Daemon) handleListPins(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st := d.getStore()
+	if st == nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": "pin store unavailable",
+		})
+		return
+	}
+	serverID := strings.TrimSpace(r.URL.Query().Get("server_id"))
+	pins, err := st.ListToolPins(r.Context(), serverID)
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": fmt.Sprintf("list tool pins: %v", err),
+		})
+		return
+	}
+	if pins == nil {
+		pins = []store.ToolPin{}
+	}
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"pins": pins,
+	})
+}
+
+func (d *Daemon) handlePinAction(w http.ResponseWriter, r *http.Request) {
+	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/pins/")
+	if !ok || !strings.HasSuffix(rest, "/trust") {
+		http.NotFound(w, r)
+		return
+	}
+	trimmed := strings.TrimSuffix(rest, "/trust")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	serverID := strings.TrimSpace(parts[0])
+	toolName := strings.TrimSpace(parts[1])
+	if serverID == "" || toolName == "" {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "server_id and tool_name are required",
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxAPIRequestBodyBytes+1))
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "failed to read request body",
+		})
+		return
+	}
+	if len(rawBody) > maxAPIRequestBodyBytes {
+		writeJSONResponse(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": "request body too large",
+		})
+		return
+	}
+	trimmedBody := bytes.TrimSpace(rawBody)
+	if len(trimmedBody) == 0 || trimmedBody[0] != '{' {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid json object body",
+		})
+		return
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmedBody))
+	if err := dec.Decode(&req); err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": fmt.Sprintf("invalid json body: %v", err),
+		})
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid trailing data in json body",
+		})
+		return
+	}
+
+	st := d.getStore()
+	if st == nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": "pin store unavailable",
+		})
+		return
+	}
+	updated, err := st.TrustToolPins(r.Context(), serverID, toolName, req.Force)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrPinNotFound):
+			writeJSONResponse(w, http.StatusNotFound, map[string]any{
+				"error": err.Error(),
+			})
+		case errors.Is(err, store.ErrDriftBlockedRequiresForce):
+			writeJSONResponse(w, http.StatusConflict, map[string]any{
+				"error": err.Error(),
+			})
+		default:
+			writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+				"error": fmt.Sprintf("trust tool pin: %v", err),
+			})
+		}
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"status":    "trusted",
+		"server_id": serverID,
+		"tool_name": toolName,
+		"updated":   updated,
+	})
 }
 
 func (d *Daemon) handleMCP(w http.ResponseWriter, r *http.Request) {

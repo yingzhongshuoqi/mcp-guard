@@ -21,6 +21,8 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
 
 const (
@@ -889,5 +891,519 @@ func TestDaemonConcurrentSubscribeAndTriggerKill(t *testing.T) {
 		for e := range errCh {
 			t.Fatalf("round %d failed: %v", round, e)
 		}
+	}
+}
+
+func TestDaemonPinStoreAdapterAndLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Auto-opened store via Config + StateDir
+	stateDir := t.TempDir()
+	d, err := New(Options{
+		StateDir:   stateDir,
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ps := d.PinStore()
+	if _, err := ps.List(ctx, ""); err == nil {
+		t.Fatal("expected PinStore.List before Start to fail when Store is nil")
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Verify ledger.db was created inside stateDir.
+	if _, err := os.Stat(filepath.Join(stateDir, "ledger.db")); err != nil {
+		_ = d.Close()
+		t.Fatalf("expected ledger.db in stateDir: %v", err)
+	}
+
+	// VerifyBatch -> PENDING_TRUST
+	res, err := ps.VerifyBatch(ctx, "srv-a", false, []scanner.PinVerifyInput{
+		{ToolName: "read_file", PinHash: "hash-1", SchemaSnapshot: `{"name":"read_file"}`},
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("VerifyBatch initial: %v", err)
+	}
+	if len(res) != 1 || res[0].Status != scanner.PinStatusPendingTrust || res[0].Drifted {
+		_ = d.Close()
+		t.Fatalf("unexpected initial VerifyBatch result: %+v", res)
+	}
+
+	// Trust non-existent -> scanner.ErrPinNotFound
+	if _, err := ps.Trust(ctx, "srv-a", "missing", false); !errors.Is(err, scanner.ErrPinNotFound) {
+		_ = d.Close()
+		t.Fatalf("expected scanner.ErrPinNotFound, got %v", err)
+	}
+
+	// Trust pending -> TRUSTED
+	updated, err := ps.Trust(ctx, "srv-a", "read_file", false)
+	if err != nil || updated != 1 {
+		_ = d.Close()
+		t.Fatalf("Trust pending: updated=%d err=%v", updated, err)
+	}
+
+	// Drift -> DRIFT_BLOCKED
+	res, err = ps.VerifyBatch(ctx, "srv-a", false, []scanner.PinVerifyInput{
+		{ToolName: "read_file", PinHash: "hash-2", SchemaSnapshot: `{"name":"read_file","v":2}`},
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("VerifyBatch drift: %v", err)
+	}
+	if len(res) != 1 || res[0].Status != scanner.PinStatusDriftBlocked || !res[0].Drifted {
+		_ = d.Close()
+		t.Fatalf("expected DRIFT_BLOCKED with Drifted=true, got %+v", res)
+	}
+
+	// Trust drifted without force -> scanner.ErrDriftBlockedRequiresForce
+	if _, err := ps.Trust(ctx, "srv-a", "read_file", false); !errors.Is(err, scanner.ErrDriftBlockedRequiresForce) {
+		_ = d.Close()
+		t.Fatalf("expected scanner.ErrDriftBlockedRequiresForce, got %v", err)
+	}
+
+	// Trust drifted with force -> TRUSTED
+	updated, err = ps.Trust(ctx, "srv-a", "read_file", true)
+	if err != nil || updated != 1 {
+		_ = d.Close()
+		t.Fatalf("Trust force: updated=%d err=%v", updated, err)
+	}
+
+	listed, err := ps.List(ctx, "srv-a")
+	if err != nil || len(listed) != 1 || listed[0].Status != scanner.PinStatusTrusted || listed[0].Drifted {
+		_ = d.Close()
+		t.Fatalf("unexpected List result: %+v, err=%v", listed, err)
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 2. Caller-provided Options.Store must NOT be closed by Daemon.Close().
+	customDBPath := filepath.Join(t.TempDir(), "custom.db")
+	customStore, err := store.Open(customDBPath, "FULL")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = customStore.Close() }()
+
+	dCustom := startTestDaemon(t, Options{
+		StateDir:   t.TempDir(),
+		ListenAddr: "127.0.0.1:0",
+		Store:      customStore,
+	})
+	if _, err := dCustom.PinStore().VerifyBatch(ctx, "srv-custom", true, []scanner.PinVerifyInput{
+		{ToolName: "ping", PinHash: "h1", SchemaSnapshot: `{}`},
+	}); err != nil {
+		t.Fatalf("custom PinStore VerifyBatch: %v", err)
+	}
+	if err := dCustom.Close(); err != nil {
+		t.Fatalf("dCustom.Close: %v", err)
+	}
+	// customStore must still be open and usable after dCustom.Close().
+	pins, err := customStore.ListToolPins(ctx, "srv-custom")
+	if err != nil || len(pins) != 1 {
+		t.Fatalf("expected customStore to remain open after daemon close, pins=%+v err=%v", pins, err)
+	}
+}
+
+func TestDaemonIPCPinOperations(t *testing.T) {
+	stateDir := t.TempDir()
+	_ = startTestDaemon(t, Options{StateDir: stateDir})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Empty server_id rejected on VerifyToolPins and TrustToolPin.
+	if _, err := client.VerifyToolPins(ctx, "", false, []ipc.PinVerifyInput{{ToolName: "t", PinHash: "h"}}); err == nil {
+		t.Fatal("expected error for empty server_id on VerifyToolPins")
+	} else {
+		var rem *ipc.RemoteError
+		if !errors.As(err, &rem) || rem.Code != ipc.CodeInvalidRequest {
+			t.Fatalf("expected CodeInvalidRequest, got %v", err)
+		}
+	}
+	if _, err := client.TrustToolPin(ctx, "", "t", false); err == nil {
+		t.Fatal("expected error for empty server_id on TrustToolPin")
+	} else {
+		var rem *ipc.RemoteError
+		if !errors.As(err, &rem) || rem.Code != ipc.CodeInvalidRequest {
+			t.Fatalf("expected CodeInvalidRequest, got %v", err)
+		}
+	}
+
+	// Empty tool_name in VerifyToolPins item rejected as invalid_request.
+	if _, err := client.VerifyToolPins(ctx, "srv-ipc", false, []ipc.PinVerifyInput{{ToolName: "", PinHash: "h"}}); err == nil {
+		t.Fatal("expected error for empty tool_name on VerifyToolPins")
+	} else {
+		var rem *ipc.RemoteError
+		if !errors.As(err, &rem) || rem.Code != ipc.CodeInvalidRequest {
+			t.Fatalf("expected CodeInvalidRequest for empty tool_name, got %v", err)
+		}
+	}
+
+	// Trust non-existent -> CodeNotFound.
+	if _, err := client.TrustToolPin(ctx, "srv-ipc", "missing", false); err == nil {
+		t.Fatal("expected CodeNotFound")
+	} else {
+		var rem *ipc.RemoteError
+		if !errors.As(err, &rem) || rem.Code != ipc.CodeNotFound {
+			t.Fatalf("expected CodeNotFound, got %v", err)
+		}
+	}
+
+	// VerifyBatch TOFU=false -> PENDING_TRUST, TOFU=true on another server -> TRUSTED.
+	recs, err := client.VerifyToolPins(ctx, "srv-ipc", false, []ipc.PinVerifyInput{
+		{ToolName: "echo", PinHash: "h-echo-1", SchemaSnapshot: `{"name":"echo"}`},
+		{ToolName: "stat", PinHash: "h-stat-1", SchemaSnapshot: `{"name":"stat"}`},
+	})
+	if err != nil {
+		t.Fatalf("VerifyToolPins srv-ipc: %v", err)
+	}
+	if len(recs) != 2 || recs[0].Status != store.PinStatusPendingTrust || recs[1].Status != store.PinStatusPendingTrust {
+		t.Fatalf("unexpected recs: %+v", recs)
+	}
+
+	if _, err := client.VerifyToolPins(ctx, "srv-tofu", true, []ipc.PinVerifyInput{
+		{ToolName: "ping", PinHash: "h-ping-1", SchemaSnapshot: `{"name":"ping"}`},
+	}); err != nil {
+		t.Fatalf("VerifyToolPins srv-tofu: %v", err)
+	}
+
+	// List filtered & unfiltered.
+	filtered, err := client.ListToolPins(ctx, "srv-ipc")
+	if err != nil || len(filtered) != 2 {
+		t.Fatalf("ListToolPins(srv-ipc): len=%d err=%v", len(filtered), err)
+	}
+	all, err := client.ListToolPins(ctx, "")
+	if err != nil || len(all) != 3 {
+		t.Fatalf("ListToolPins(all): len=%d err=%v", len(all), err)
+	}
+
+	// Trust specific tool without force.
+	n, err := client.TrustToolPin(ctx, "srv-ipc", "echo", false)
+	if err != nil || n != 1 {
+		t.Fatalf("TrustToolPin echo: n=%d err=%v", n, err)
+	}
+
+	// Drift echo -> DRIFT_BLOCKED.
+	driftedRecs, err := client.VerifyToolPins(ctx, "srv-ipc", false, []ipc.PinVerifyInput{
+		{ToolName: "echo", PinHash: "h-echo-2", SchemaSnapshot: `{"name":"echo","changed":true}`},
+	})
+	if err != nil {
+		t.Fatalf("VerifyToolPins drift: %v", err)
+	}
+	if len(driftedRecs) != 1 || driftedRecs[0].Status != store.PinStatusDriftBlocked || !driftedRecs[0].Drifted {
+		t.Fatalf("expected DRIFT_BLOCKED, got %+v", driftedRecs)
+	}
+
+	// Trust drifted without force -> CodeConflict.
+	if _, err := client.TrustToolPin(ctx, "srv-ipc", "echo", false); err == nil {
+		t.Fatal("expected CodeConflict for drifted tool without force")
+	} else {
+		var rem *ipc.RemoteError
+		if !errors.As(err, &rem) || rem.Code != ipc.CodeConflict {
+			t.Fatalf("expected CodeConflict, got %v", err)
+		}
+	}
+
+	// Trust all tools of srv-ipc with force=true promotes both stat (PENDING_TRUST) and echo (DRIFT_BLOCKED).
+	n, err = client.TrustToolPin(ctx, "srv-ipc", "", true)
+	if err != nil || n != 2 {
+		t.Fatalf("TrustToolPin all force: n=%d err=%v", n, err)
+	}
+
+	finalList, err := client.ListToolPins(ctx, "srv-ipc")
+	if err != nil {
+		t.Fatalf("ListToolPins final: %v", err)
+	}
+	for _, p := range finalList {
+		if p.Status != store.PinStatusTrusted || p.Drifted {
+			t.Fatalf("expected TRUSTED with Drifted=false, got %+v", p)
+		}
+	}
+}
+
+func TestDaemonHTTPPinsAPIAndSecurity(t *testing.T) {
+	stateDir := t.TempDir()
+	d := startTestDaemon(t, Options{StateDir: stateDir})
+	token := extractTokenFromLaunchURL(t, d.LaunchURL())
+	baseURL := d.BaseURL()
+	_, port, err := net.SplitHostPort(d.HTTPAddr())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	doReq := func(method, targetURL, hostOverride string, headers map[string]string, body string) (*http.Response, []byte) {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, targetURL, bodyReader)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if hostOverride != "" {
+			req.Host = hostOverride
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, targetURL, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, b
+	}
+
+	// 1. CSRF & Auth enforcement on /api/v1/pins and /api/v1/pins/{server_id}/{tool_name}/trust
+	r, _ := doReq(http.MethodGet, baseURL+"/api/v1/pins", "evil.example:"+port, map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad host GET /api/v1/pins status = %d, want 403", r.StatusCode)
+	}
+
+	r, _ = doReq(http.MethodPost, baseURL+"/api/v1/pins/srv/tool/trust", "", map[string]string{
+		"Origin":        "https://evil.example",
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}, "{}")
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad origin POST trust status = %d, want 403", r.StatusCode)
+	}
+
+	r, _ = doReq(http.MethodGet, baseURL+"/api/v1/pins?token="+token, "", map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query token GET /api/v1/pins status = %d, want 401", r.StatusCode)
+	}
+
+	r, _ = doReq(http.MethodGet, baseURL+"/api/v1/pins", "", nil, "")
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing bearer GET /api/v1/pins status = %d, want 401", r.StatusCode)
+	}
+
+	r, _ = doReq(http.MethodPost, baseURL+"/api/v1/pins/srv/tool/trust", "", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "text/plain",
+	}, "{}")
+	if r.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain POST trust status = %d, want 415", r.StatusCode)
+	}
+
+	// Method checks -> 405
+	r, _ = doReq(http.MethodPost, baseURL+"/api/v1/pins", "", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}, "{}")
+	if r.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/v1/pins status = %d, want 405", r.StatusCode)
+	}
+	r, _ = doReq(http.MethodGet, baseURL+"/api/v1/pins/srv/tool/trust", "", map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/v1/pins/srv/tool/trust status = %d, want 405", r.StatusCode)
+	}
+
+	// 2. Empty list initially -> {"pins": []}
+	r, body := doReq(http.MethodGet, baseURL+"/api/v1/pins", "", map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/pins status = %d, want 200 (%s)", r.StatusCode, string(body))
+	}
+	if !strings.Contains(string(body), `"pins":[]`) {
+		t.Fatalf("expected empty JSON array pins:[], got %s", string(body))
+	}
+
+	// 3. Invalid paths / invalid JSON bodies -> 404 / 400
+	for _, notFoundPath := range []string{
+		"/api/v1/pins/srv/trust",
+		"/api/v1/pins/srv/tool/other",
+		"/api/v1/pins/srv/tool/extra/trust",
+	} {
+		r, _ = doReq(http.MethodPost, baseURL+notFoundPath, "", map[string]string{
+			"Authorization": "Bearer " + token,
+			"Content-Type":  "application/json",
+		}, "{}")
+		if r.StatusCode != http.StatusNotFound {
+			t.Fatalf("POST %s status = %d, want 404", notFoundPath, r.StatusCode)
+		}
+	}
+
+	for _, emptySegPath := range []string{
+		"/api/v1/pins//tool/trust",
+		"/api/v1/pins/srv//trust",
+	} {
+		r, _ = doReq(http.MethodPost, baseURL+emptySegPath, "", map[string]string{
+			"Authorization": "Bearer " + token,
+			"Content-Type":  "application/json",
+		}, "{}")
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST %s status = %d, want 400", emptySegPath, r.StatusCode)
+		}
+	}
+
+	for _, badBody := range []string{
+		"",
+		"{bad",
+		"null",
+		"[]",
+		`{} extra`,
+		`{"force":"true"}`,
+	} {
+		r, _ = doReq(http.MethodPost, baseURL+"/api/v1/pins/srv/tool/trust", "", map[string]string{
+			"Authorization": "Bearer " + token,
+			"Content-Type":  "application/json",
+		}, badBody)
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST trust bad body %q status = %d, want 400", badBody, r.StatusCode)
+		}
+	}
+
+	// 4. Not found pin -> 404
+	r, _ = doReq(http.MethodPost, baseURL+"/api/v1/pins/srv-http/missing/trust", "", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}, "{}")
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST trust missing pin status = %d, want 404", r.StatusCode)
+	}
+
+	// Seed pins via PinStore
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ps := d.PinStore()
+	if _, err := ps.VerifyBatch(ctx, "srv-http", false, []scanner.PinVerifyInput{
+		{ToolName: "read_file", PinHash: "h1", SchemaSnapshot: `{"name":"read_file"}`},
+		{ToolName: "write_file", PinHash: "h2", SchemaSnapshot: `{"name":"write_file"}`},
+	}); err != nil {
+		t.Fatalf("VerifyBatch srv-http: %v", err)
+	}
+	if _, err := ps.VerifyBatch(ctx, "srv-other", true, []scanner.PinVerifyInput{
+		{ToolName: "ping", PinHash: "h3", SchemaSnapshot: `{"name":"ping"}`},
+	}); err != nil {
+		t.Fatalf("VerifyBatch srv-other: %v", err)
+	}
+
+	// 5. GET /api/v1/pins and GET /api/v1/pins?server_id=srv-http
+	r, body = doReq(http.MethodGet, baseURL+"/api/v1/pins", "", map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/pins status = %d", r.StatusCode)
+	}
+	var listResp struct {
+		Pins []store.ToolPin `json:"pins"`
+	}
+	if err := json.Unmarshal(body, &listResp); err != nil || len(listResp.Pins) != 3 {
+		t.Fatalf("unexpected GET /api/v1/pins body=%s err=%v", string(body), err)
+	}
+
+	r, body = doReq(http.MethodGet, baseURL+"/api/v1/pins?server_id=srv-http", "", map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/pins?server_id=srv-http status = %d", r.StatusCode)
+	}
+	listResp.Pins = nil
+	if err := json.Unmarshal(body, &listResp); err != nil || len(listResp.Pins) != 2 {
+		t.Fatalf("unexpected filtered GET /api/v1/pins body=%s err=%v", string(body), err)
+	}
+
+	// 6. Trust PENDING_TRUST via POST {} -> 200 OK
+	r, body = doReq(http.MethodPost, baseURL+"/api/v1/pins/srv-http/read_file/trust", "", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}, "{}")
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("POST trust pending status = %d, body=%s", r.StatusCode, string(body))
+	}
+	var trustResp struct {
+		Status   string `json:"status"`
+		ServerID string `json:"server_id"`
+		ToolName string `json:"tool_name"`
+		Updated  int    `json:"updated"`
+	}
+	if err := json.Unmarshal(body, &trustResp); err != nil {
+		t.Fatalf("unmarshal trustResp: %v", err)
+	}
+	if trustResp.Status != "trusted" || trustResp.ServerID != "srv-http" || trustResp.ToolName != "read_file" || trustResp.Updated != 1 {
+		t.Fatalf("unexpected trustResp: %+v", trustResp)
+	}
+
+	// Trigger drift on read_file
+	if _, err := ps.VerifyBatch(ctx, "srv-http", false, []scanner.PinVerifyInput{
+		{ToolName: "read_file", PinHash: "h1-drifted", SchemaSnapshot: `{"name":"read_file","v":2}`},
+	}); err != nil {
+		t.Fatalf("VerifyBatch drift: %v", err)
+	}
+
+	// 7. Trust DRIFT_BLOCKED without force -> 409 Conflict
+	r, body = doReq(http.MethodPost, baseURL+"/api/v1/pins/srv-http/read_file/trust", "", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}, `{"force":false}`)
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("POST trust drifted without force status = %d, want 409 (%s)", r.StatusCode, string(body))
+	}
+
+	// 8. Trust DRIFT_BLOCKED with force=true -> 200 OK
+	r, body = doReq(http.MethodPost, baseURL+"/api/v1/pins/srv-http/read_file/trust", "", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}, `{"force":true}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("POST trust drifted with force=true status = %d, want 200 (%s)", r.StatusCode, string(body))
+	}
+	trustResp = struct {
+		Status   string `json:"status"`
+		ServerID string `json:"server_id"`
+		ToolName string `json:"tool_name"`
+		Updated  int    `json:"updated"`
+	}{}
+	if err := json.Unmarshal(body, &trustResp); err != nil || trustResp.Updated != 1 || trustResp.Status != "trusted" {
+		t.Fatalf("unexpected forced trustResp: %+v err=%v", trustResp, err)
+	}
+
+	// Confirm read_file is now TRUSTED and not drifted.
+	r, body = doReq(http.MethodGet, baseURL+"/api/v1/pins?server_id=srv-http", "", map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET pins after force trust status = %d", r.StatusCode)
+	}
+	listResp.Pins = nil
+	if err := json.Unmarshal(body, &listResp); err != nil {
+		t.Fatalf("unmarshal pins: %v", err)
+	}
+	var foundRead bool
+	for _, p := range listResp.Pins {
+		if p.ToolName == "read_file" {
+			foundRead = true
+			if p.Status != store.PinStatusTrusted || p.Drifted || p.PinHash != "h1-drifted" {
+				t.Fatalf("expected read_file TRUSTED with new hash, got %+v", p)
+			}
+		}
+	}
+	if !foundRead {
+		t.Fatal("read_file not found in GET /api/v1/pins")
 	}
 }

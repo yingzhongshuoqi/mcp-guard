@@ -18,6 +18,9 @@ const (
 	OpSubscribe         = "subscribe"
 	OpGetUILaunchURL    = "get_ui_launch_url"
 	OpKillAll           = "kill_all"
+	OpVerifyToolPin     = "verify_tool_pin"
+	OpTrustToolPin      = "trust_tool_pin"
+	OpListToolPins      = "list_tool_pins"
 
 	EventTypeEvent = "event"
 	EventKill      = "kill"
@@ -25,6 +28,8 @@ const (
 	CodePermissionDenied = "permission_denied"
 	CodeInvalidRequest   = "invalid_request"
 	CodeInternalError    = "internal_error"
+	CodeNotFound         = "not_found"
+	CodeConflict         = "conflict"
 )
 
 var (
@@ -38,26 +43,51 @@ var (
 	ErrProtocol = errors.New("ipc: protocol error")
 )
 
+// PinVerifyInput describes a single tool pin verification payload over IPC.
+type PinVerifyInput struct {
+	ToolName       string `json:"tool_name"`
+	PinHash        string `json:"pin_hash"`
+	SchemaSnapshot string `json:"schema_snapshot"`
+}
+
+// PinRecord represents a stored tool pin record returned over IPC.
+type PinRecord struct {
+	ServerID       string `json:"server_id"`
+	ToolName       string `json:"tool_name"`
+	PinHash        string `json:"pin_hash"`
+	SchemaSnapshot string `json:"schema_snapshot"`
+	Status         string `json:"status"`
+	FirstSeenAt    int64  `json:"first_seen_at"`
+	UpdatedAt      int64  `json:"updated_at"`
+	Drifted        bool   `json:"drifted,omitempty"`
+}
+
 // Request represents a line-JSON control-plane request sent over IPC.
 type Request struct {
-	ID        string `json:"id"`
-	Op        string `json:"op"`
-	PID       int    `json:"pid,omitempty"`
-	PGID      int    `json:"pgid,omitempty"`
-	ServerID  string `json:"server_id,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
+	ID              string           `json:"id"`
+	Op              string           `json:"op"`
+	PID             int              `json:"pid,omitempty"`
+	PGID            int              `json:"pgid,omitempty"`
+	ServerID        string           `json:"server_id,omitempty"`
+	SessionID       string           `json:"session_id,omitempty"`
+	ToolName        string           `json:"tool_name,omitempty"`
+	TrustOnFirstUse bool             `json:"trust_on_first_use,omitempty"`
+	Force           bool             `json:"force,omitempty"`
+	Pins            []PinVerifyInput `json:"pins,omitempty"`
 }
 
 // Response represents a line-JSON control-plane response returned by the daemon.
 type Response struct {
-	ID              string `json:"id"`
-	OK              bool   `json:"ok"`
-	Error           string `json:"error,omitempty"`
-	Code            string `json:"code,omitempty"`
-	LaunchURL       string `json:"launch_url,omitempty"`
-	Killed          bool   `json:"killed,omitempty"`
-	TerminatedTrees int    `json:"terminated_trees,omitempty"`
-	DaemonPID       int    `json:"daemon_pid,omitempty"`
+	ID              string      `json:"id"`
+	OK              bool        `json:"ok"`
+	Error           string      `json:"error,omitempty"`
+	Code            string      `json:"code,omitempty"`
+	LaunchURL       string      `json:"launch_url,omitempty"`
+	Killed          bool        `json:"killed,omitempty"`
+	TerminatedTrees int         `json:"terminated_trees,omitempty"`
+	DaemonPID       int         `json:"daemon_pid,omitempty"`
+	PinResults      []PinRecord `json:"pin_results,omitempty"`
+	UpdatedCount    int         `json:"updated_count,omitempty"`
 }
 
 // Event represents an asynchronous push notification delivered on a subscribe connection.

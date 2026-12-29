@@ -229,6 +229,46 @@ func (c *Client) KillAll(ctx context.Context) (*Response, error) {
 	return c.call(ctx, Request{Op: OpKillAll})
 }
 
+// VerifyToolPins atomically verifies and persists tool pin hashes via the daemon.
+func (c *Client) VerifyToolPins(ctx context.Context, serverID string, trustOnFirstUse bool, items []PinVerifyInput) ([]PinRecord, error) {
+	resp, err := c.call(ctx, Request{
+		Op:              OpVerifyToolPin,
+		ServerID:        serverID,
+		TrustOnFirstUse: trustOnFirstUse,
+		Pins:            items,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.PinResults, nil
+}
+
+// TrustToolPin promotes matching tool pins to TRUSTED via the daemon.
+func (c *Client) TrustToolPin(ctx context.Context, serverID, toolName string, force bool) (int, error) {
+	resp, err := c.call(ctx, Request{
+		Op:       OpTrustToolPin,
+		ServerID: serverID,
+		ToolName: toolName,
+		Force:    force,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return resp.UpdatedCount, nil
+}
+
+// ListToolPins retrieves stored tool pin records from the daemon.
+func (c *Client) ListToolPins(ctx context.Context, serverID string) ([]PinRecord, error) {
+	resp, err := c.call(ctx, Request{
+		Op:       OpListToolPins,
+		ServerID: serverID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.PinResults, nil
+}
+
 // Subscribe opens a dedicated event subscription channel to receive kill broadcasts
 // and detect unexpected control-plane disconnection.
 //

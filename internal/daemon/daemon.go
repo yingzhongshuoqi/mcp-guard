@@ -20,6 +20,8 @@ import (
 
 	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
 
 const (
@@ -37,6 +39,7 @@ type Options struct {
 	ListenAddr      string
 	WriteTokenFile  bool
 	MCPHandler      http.Handler
+	Store           *store.Store
 	ShutdownTimeout time.Duration
 }
 
@@ -61,6 +64,8 @@ type Daemon struct {
 	httpPort       string
 	allowedOrigins map[string]struct{}
 	tokenFilePath  string
+	store          *store.Store
+	ownsStore      bool
 
 	conns map[ipc.Conn]struct{}
 	subs  map[ipc.Conn]struct{}
@@ -121,6 +126,7 @@ func New(opts Options) (*Daemon, error) {
 		shutdownTimeout: shutdownTimeout,
 		token:           token,
 		tokenBytes:      []byte(token),
+		store:           opts.Store,
 		conns:           make(map[ipc.Conn]struct{}),
 		subs:            make(map[ipc.Conn]struct{}),
 		trees:           make(map[int]ManagedTree),
@@ -146,8 +152,32 @@ func (d *Daemon) Start(ctx context.Context) error {
 		return errors.New("daemon already started")
 	}
 
+	var openedStore *store.Store
+	if d.store == nil {
+		dbPath, err := config.ResolveSQLitePath(d.cfg, d.stateDir)
+		if err != nil {
+			d.mu.Unlock()
+			return fmt.Errorf("resolve sqlite path: %w", err)
+		}
+		openedStore, err = store.Open(dbPath, d.cfg.Observability.SQLiteSynchronous)
+		if err != nil {
+			d.mu.Unlock()
+			return fmt.Errorf("open store: %w", err)
+		}
+		d.store = openedStore
+		d.ownsStore = true
+	}
+	cleanupStore := func() {
+		if openedStore != nil {
+			_ = openedStore.Close()
+			d.store = nil
+			d.ownsStore = false
+		}
+	}
+
 	ipcLn, err := ipc.Listen(d.stateDir)
 	if err != nil {
+		cleanupStore()
 		d.mu.Unlock()
 		return fmt.Errorf("listen ipc: %w", err)
 	}
@@ -155,6 +185,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	httpLn, err := net.Listen("tcp", d.listenAddr)
 	if err != nil {
 		_ = ipcLn.Close()
+		cleanupStore()
 		d.mu.Unlock()
 		return fmt.Errorf("listen http %q: %w", d.listenAddr, err)
 	}
@@ -163,6 +194,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err != nil {
 		_ = httpLn.Close()
 		_ = ipcLn.Close()
+		cleanupStore()
 		d.mu.Unlock()
 		return fmt.Errorf("parse http listener address %q: %w", httpLn.Addr().String(), err)
 	}
@@ -183,6 +215,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		if err := os.WriteFile(tokenFilePath, []byte(d.token), 0o600); err != nil {
 			_ = httpLn.Close()
 			_ = ipcLn.Close()
+			cleanupStore()
 			d.mu.Unlock()
 			return fmt.Errorf("write control token file: %w", err)
 		}
@@ -190,6 +223,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			_ = os.Remove(tokenFilePath)
 			_ = httpLn.Close()
 			_ = ipcLn.Close()
+			cleanupStore()
 			d.mu.Unlock()
 			return fmt.Errorf("chmod control token file: %w", err)
 		}
@@ -257,6 +291,21 @@ func (d *Daemon) Close() error {
 
 		d.wg.Wait()
 
+		d.mu.Lock()
+		var storeToClose *store.Store
+		if d.ownsStore && d.store != nil {
+			storeToClose = d.store
+			d.store = nil
+			d.ownsStore = false
+		}
+		d.mu.Unlock()
+
+		if storeToClose != nil {
+			if err := storeToClose.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+
 		if tokenPath != "" {
 			if err := os.Remove(tokenPath); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 				firstErr = err
@@ -264,6 +313,21 @@ func (d *Daemon) Close() error {
 		}
 	})
 	return firstErr
+}
+
+// PinStore returns a scanner.PinStore adapter backed by the daemon's SQLite store.
+func (d *Daemon) PinStore() scanner.PinStore {
+	return &storePinAdapter{daemon: d}
+}
+
+func (d *Daemon) getStore() *store.Store {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	st := d.store
+	d.mu.Unlock()
+	return st
 }
 
 // IsKilled reports whether the global kill switch has been activated.
@@ -597,6 +661,124 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				DaemonPID:       os.Getpid(),
 			})
 
+		case ipc.OpVerifyToolPin:
+			if strings.TrimSpace(req.ServerID) == "" {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "server_id is required",
+				})
+				continue
+			}
+			st := d.getStore()
+			if st == nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: "pin store unavailable",
+				})
+				continue
+			}
+			items := make([]store.PinVerifyInput, len(req.Pins))
+			for i, p := range req.Pins {
+				items[i] = store.PinVerifyInput{
+					ToolName:       p.ToolName,
+					PinHash:        p.PinHash,
+					SchemaSnapshot: p.SchemaSnapshot,
+				}
+			}
+			pins, err := st.VerifyBatch(context.Background(), req.ServerID, req.TrustOnFirstUse, items)
+			if err != nil {
+				code := ipc.CodeInternalError
+				if strings.Contains(err.Error(), "cannot be empty") {
+					code = ipc.CodeInvalidRequest
+				}
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  code,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:         req.ID,
+				OK:         true,
+				PinResults: toIPCPinRecords(pins),
+			})
+
+		case ipc.OpTrustToolPin:
+			if strings.TrimSpace(req.ServerID) == "" {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "server_id is required",
+				})
+				continue
+			}
+			st := d.getStore()
+			if st == nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: "pin store unavailable",
+				})
+				continue
+			}
+			updated, err := st.TrustToolPins(context.Background(), req.ServerID, req.ToolName, req.Force)
+			if err != nil {
+				code := ipc.CodeInternalError
+				switch {
+				case errors.Is(err, store.ErrPinNotFound):
+					code = ipc.CodeNotFound
+				case errors.Is(err, store.ErrDriftBlockedRequiresForce):
+					code = ipc.CodeConflict
+				}
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  code,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:           req.ID,
+				OK:           true,
+				UpdatedCount: updated,
+			})
+
+		case ipc.OpListToolPins:
+			st := d.getStore()
+			if st == nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: "pin store unavailable",
+				})
+				continue
+			}
+			pins, err := st.ListToolPins(context.Background(), req.ServerID)
+			if err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:         req.ID,
+				OK:         true,
+				PinResults: toIPCPinRecords(pins),
+			})
+
 		default:
 			_ = writeIPCJSON(conn, ipc.Response{
 				ID:    req.ID,
@@ -606,6 +788,23 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 			})
 		}
 	}
+}
+
+func toIPCPinRecords(pins []store.ToolPin) []ipc.PinRecord {
+	out := make([]ipc.PinRecord, len(pins))
+	for i, p := range pins {
+		out[i] = ipc.PinRecord{
+			ServerID:       p.ServerID,
+			ToolName:       p.ToolName,
+			PinHash:        p.PinHash,
+			SchemaSnapshot: p.SchemaSnapshot,
+			Status:         p.Status,
+			FirstSeenAt:    p.FirstSeenAt,
+			UpdatedAt:      p.UpdatedAt,
+			Drifted:        p.Drifted || p.Status == store.PinStatusDriftBlocked,
+		}
+	}
+	return out
 }
 
 func readIPCLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
