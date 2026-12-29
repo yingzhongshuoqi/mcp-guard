@@ -154,6 +154,23 @@
     <div id="hitl-list"></div>
   </div>
 
+  <div class="panel">
+    <div class="header-row">
+      <h2>Session Taint Control</h2>
+    </div>
+    <div class="lease-controls">
+      <label>Session ID <input id="taint-session-id" type="text" style="width: 14rem;" placeholder="session_id"></label>
+      <button id="btn-inspect-taint" type="button">Inspect Taint</button>
+    </div>
+    <div id="taint-info"></div>
+    <div class="lease-controls">
+      <label>Reason <input id="taint-clear-reason" type="text" style="width: 16rem;" placeholder="operator reviewed"></label>
+      <label><input id="taint-clear-confirm" type="checkbox"> Confirm clear taint</label>
+      <button id="btn-clear-taint" class="danger" type="button">Clear Taint</button>
+    </div>
+    <pre id="taint-output">No session inspected.</pre>
+  </div>
+
   <script>
     (function () {
       var controlToken = "";
@@ -455,6 +472,81 @@
           });
         }).catch(function (err) {
           outEl.textContent = String(err);
+        });
+      });
+
+      var taintSessionInput = document.getElementById("taint-session-id");
+      var taintClearReasonInput = document.getElementById("taint-clear-reason");
+      var taintClearConfirmInput = document.getElementById("taint-clear-confirm");
+      var taintInfoEl = document.getElementById("taint-info");
+      var taintOutEl = document.getElementById("taint-output");
+
+      function renderTaintState(ts) {
+        while (taintInfoEl.firstChild) {
+          taintInfoEl.removeChild(taintInfoEl.firstChild);
+        }
+        if (!ts || typeof ts !== "object") {
+          return;
+        }
+        var grid = document.createElement("div");
+        grid.className = "meta-grid";
+        appendMetaRow(grid, "Session ID", String(ts.session_id || ""));
+        appendMetaRow(grid, "Taint Flags", String(ts.taint_flags != null ? ts.taint_flags : 0));
+        appendMetaRow(grid, "Taint Epoch", String(ts.taint_epoch != null ? ts.taint_epoch : 0));
+        var active = Array.isArray(ts.active_taints) ? ts.active_taints : [];
+        appendMetaRow(grid, "Active Taints", active.length > 0 ? active.join(", ") : "none");
+        if (ts.taint_reason) {
+          appendMetaRow(grid, "Taint Reason", String(ts.taint_reason));
+        }
+        taintInfoEl.appendChild(grid);
+      }
+
+      document.getElementById("btn-inspect-taint").addEventListener("click", function () {
+        var sid = String(taintSessionInput.value || "").trim();
+        if (!sid) {
+          taintOutEl.textContent = "Session ID is required.";
+          return;
+        }
+        fetch("/api/v1/sessions/" + encodeURIComponent(sid) + "/taint", {
+          method: "GET",
+          headers: authHeaders(false)
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            taintOutEl.textContent = resp.status + " " + body;
+            if (resp.ok) {
+              try {
+                renderTaintState(JSON.parse(body));
+              } catch (e) {}
+            }
+          });
+        }).catch(function (err) {
+          taintOutEl.textContent = String(err);
+        });
+      });
+
+      document.getElementById("btn-clear-taint").addEventListener("click", function () {
+        var sid = String(taintSessionInput.value || "").trim();
+        var reason = String(taintClearReasonInput.value || "").trim();
+        var confirm = Boolean(taintClearConfirmInput.checked);
+        if (!sid) {
+          taintOutEl.textContent = "Session ID is required.";
+          return;
+        }
+        fetch("/api/v1/sessions/" + encodeURIComponent(sid) + "/clear-taint", {
+          method: "POST",
+          headers: authHeaders(true),
+          body: JSON.stringify({ reason: reason, confirm: confirm })
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            taintOutEl.textContent = resp.status + " " + body;
+            if (resp.ok) {
+              try {
+                renderTaintState(JSON.parse(body));
+              } catch (e) {}
+            }
+          });
+        }).catch(function (err) {
+          taintOutEl.textContent = String(err);
         });
       });
 

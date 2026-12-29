@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/observability"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
@@ -129,6 +131,18 @@ func (d *Daemon) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 			"killed":           d.IsKilled(),
 			"active_pid_trees": d.activeTreeCount(),
 		})
+
+	case r.URL.Path == "/api/v1/metrics":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", observability.PrometheusContentType)
+		w.WriteHeader(http.StatusOK)
+		if m := d.Metrics(); m != nil {
+			_, _ = io.WriteString(w, m.RenderPrometheus())
+		}
 
 	case r.URL.Path == "/api/v1/kill":
 		if r.Method != http.MethodPost {
@@ -542,6 +556,7 @@ func (d *Daemon) handleHITLDecision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		committed = true
+		d.recordHITLAudit(card, store.DecisionHITLDeny, protocol.ErrHITLTimeoutOrRejected)
 		writeJSONResponse(w, http.StatusOK, map[string]any{
 			"approval_id":         approvalID,
 			"decision":            "deny",
@@ -569,6 +584,7 @@ func (d *Daemon) handleHITLDecision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		committed = true
+		d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
 		writeJSONResponse(w, http.StatusOK, map[string]any{
 			"approval_id":           approvalID,
 			"decision":              "approve_once",
@@ -594,6 +610,7 @@ func (d *Daemon) handleHITLDecision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		committed = true
+		d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
 		respPayload := map[string]any{
 			"approval_id":         approvalID,
 			"decision":            effectiveDecision,
@@ -678,6 +695,7 @@ func (d *Daemon) handleHITLDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	committed = true
+	d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
 
 	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"approval_id":         approvalID,
@@ -689,6 +707,39 @@ func (d *Daemon) handleHITLDecision(w http.ResponseWriter, r *http.Request) {
 		"remaining_calls":     createdLease.RemainingCalls,
 		"expires_at":          createdLease.ExpiresAt,
 	})
+}
+
+func (d *Daemon) recordHITLAudit(card ipc.HITLCard, decision string, errCode int) {
+	if d.getAuditWriter() == nil {
+		return
+	}
+	risk := strings.TrimSpace(card.RiskLevel)
+	if risk == "" {
+		risk = "high"
+	}
+	liveTaint := d.taint.Get(card.SessionID)
+	var latencyUs int64
+	if card.CreatedAtMs > 0 {
+		if delta := time.Now().UnixMilli() - card.CreatedAtMs; delta > 0 {
+			latencyUs = delta * 1000
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, _, _ = d.RecordAudit(ctx, ipc.AuditRecord{
+		TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
+		SessionID:     card.SessionID,
+		ServerID:      card.ServerID,
+		ToolName:      card.ToolName,
+		ArgsSHA256:    card.NormalizedArgs.ContentSHA256,
+		Decision:      decision,
+		ErrorCode:     errCode,
+		RiskLevel:     risk,
+		TaintFlags:    liveTaint.TaintFlags,
+		LatencyUs:     latencyUs,
+		OperationName: "hitl_decision",
+		ToolCallID:    card.ApprovalID,
+	}, true)
 }
 
 func (d *Daemon) handleSessionTaint(w http.ResponseWriter, r *http.Request) {
@@ -724,13 +775,12 @@ func (d *Daemon) handleSessionTaint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
 	if action == "clear" {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		var req struct {
 			Reason  string `json:"reason"`
 			Confirm bool   `json:"confirm"`
@@ -746,12 +796,30 @@ func (d *Daemon) handleSessionTaint(w http.ResponseWriter, r *http.Request) {
 		}
 		ts, err := d.SetSessionTaint(r.Context(), sessionID, 0, nil, req.Reason, true)
 		if err != nil {
+			writeJSONResponse(w, http.StatusServiceUnavailable, map[string]any{
+				"error": err.Error(),
+			})
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, ts)
+		return
+	}
+
+	if r.Method == http.MethodGet {
+		ts, err := d.GetSessionTaint(r.Context(), sessionID)
+		if err != nil {
 			writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
 				"error": err.Error(),
 			})
 			return
 		}
 		writeJSONResponse(w, http.StatusOK, ts)
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 

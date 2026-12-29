@@ -21,6 +21,8 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/observability"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
@@ -28,7 +30,7 @@ import (
 const (
 	tokenByteLen           = 32
 	tokenFileName          = "control.token"
-	defaultShutdownTimeout = 2 * time.Second
+	defaultShutdownTimeout = 5 * time.Second
 	maxIPCRequestBytes     = 1024 * 1024
 	subWriteTimeout        = 25 * time.Millisecond
 )
@@ -43,6 +45,7 @@ type Options struct {
 	Store           *store.Store
 	DockerRunner    *dockersandbox.Runner
 	ShutdownTimeout time.Duration
+	AuditFaultHook  func([]store.AuditEntry) error
 }
 
 // Daemon hosts the cross-platform IPC control plane and anti-CSRF HTTP server.
@@ -68,6 +71,10 @@ type Daemon struct {
 	tokenFilePath  string
 	store          *store.Store
 	ownsStore      bool
+	auditWriter    *store.AuditWriter
+	metrics        *observability.Metrics
+	otelExporter   *observability.OTLPExporter
+	auditFaultHook func([]store.AuditEntry) error
 
 	conns map[ipc.Conn]struct{}
 	subs  map[ipc.Conn]struct{}
@@ -137,6 +144,8 @@ func New(opts Options) (*Daemon, error) {
 		token:           token,
 		tokenBytes:      []byte(token),
 		store:           opts.Store,
+		metrics:         observability.NewMetrics(),
+		auditFaultHook:  opts.AuditFaultHook,
 		conns:           make(map[ipc.Conn]struct{}),
 		subs:            make(map[ipc.Conn]struct{}),
 		trees:           make(map[int]ManagedTree),
@@ -189,8 +198,38 @@ func (d *Daemon) Start(ctx context.Context) error {
 		}
 	}
 
+	auditWriter, err := store.NewAuditWriter(d.store, d.cfg.Observability.AuditLowRiskFlushMs)
+	if err != nil {
+		cleanupStore()
+		d.mu.Unlock()
+		return fmt.Errorf("init audit writer: %w", err)
+	}
+	if d.auditFaultHook != nil {
+		auditWriter.SetFaultHook(d.auditFaultHook)
+	}
+
+	otelExporter := observability.NewOTLPExporter(observability.OTLPOptions{
+		Endpoint:        d.cfg.Observability.OtelEndpoint,
+		RingBufferBytes: d.cfg.Observability.OtelRingBufferBytes,
+		Metrics:         d.metrics,
+	})
+
+	cleanupObservability := func() {
+		if otelExporter != nil {
+			cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			_ = otelExporter.Close(cctx)
+			ccancel()
+		}
+		if auditWriter != nil {
+			cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			_ = auditWriter.Close(cctx)
+			ccancel()
+		}
+	}
+
 	ipcLn, err := ipc.Listen(d.stateDir)
 	if err != nil {
+		cleanupObservability()
 		cleanupStore()
 		d.mu.Unlock()
 		return fmt.Errorf("listen ipc: %w", err)
@@ -199,6 +238,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	httpLn, err := net.Listen("tcp", d.listenAddr)
 	if err != nil {
 		_ = ipcLn.Close()
+		cleanupObservability()
 		cleanupStore()
 		d.mu.Unlock()
 		return fmt.Errorf("listen http %q: %w", d.listenAddr, err)
@@ -208,6 +248,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err != nil {
 		_ = httpLn.Close()
 		_ = ipcLn.Close()
+		cleanupObservability()
 		cleanupStore()
 		d.mu.Unlock()
 		return fmt.Errorf("parse http listener address %q: %w", httpLn.Addr().String(), err)
@@ -229,6 +270,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		if err := os.WriteFile(tokenFilePath, []byte(d.token), 0o600); err != nil {
 			_ = httpLn.Close()
 			_ = ipcLn.Close()
+			cleanupObservability()
 			cleanupStore()
 			d.mu.Unlock()
 			return fmt.Errorf("write control token file: %w", err)
@@ -237,6 +279,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			_ = os.Remove(tokenFilePath)
 			_ = httpLn.Close()
 			_ = ipcLn.Close()
+			cleanupObservability()
 			cleanupStore()
 			d.mu.Unlock()
 			return fmt.Errorf("chmod control token file: %w", err)
@@ -254,6 +297,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.httpPort = port
 	d.allowedOrigins = allowedOrigins
 	d.tokenFilePath = tokenFilePath
+	d.auditWriter = auditWriter
+	d.otelExporter = otelExporter
 	d.started = true
 	d.mu.Unlock()
 
@@ -290,9 +335,11 @@ func (d *Daemon) Close() error {
 		}
 
 		if httpSrv != nil {
+			httpSrv.SetKeepAlivesEnabled(false)
 			ctx, cancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
 			if err := httpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				firstErr = err
+				_ = httpSrv.Close()
+				firstErr = fmt.Errorf("shutdown http server: %w", err)
 			}
 			cancel()
 		}
@@ -319,6 +366,10 @@ func (d *Daemon) Close() error {
 		}
 
 		d.mu.Lock()
+		auditWriter := d.auditWriter
+		d.auditWriter = nil
+		otelExporter := d.otelExporter
+		d.otelExporter = nil
 		var storeToClose *store.Store
 		if d.ownsStore && d.store != nil {
 			storeToClose = d.store
@@ -326,6 +377,20 @@ func (d *Daemon) Close() error {
 			d.ownsStore = false
 		}
 		d.mu.Unlock()
+
+		if auditWriter != nil {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			if err := auditWriter.Close(drainCtx); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("drain audit writer: %w", err)
+			}
+			drainCancel()
+		}
+
+		if otelExporter != nil {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			_ = otelExporter.Close(drainCtx)
+			drainCancel()
+		}
 
 		if storeToClose != nil {
 			if err := storeToClose.Close(); err != nil && firstErr == nil {
@@ -355,6 +420,148 @@ func (d *Daemon) getStore() *store.Store {
 	st := d.store
 	d.mu.Unlock()
 	return st
+}
+
+func (d *Daemon) getAuditWriter() *store.AuditWriter {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	aw := d.auditWriter
+	d.mu.Unlock()
+	return aw
+}
+
+func (d *Daemon) getOtelExporter() *observability.OTLPExporter {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	exp := d.otelExporter
+	d.mu.Unlock()
+	return exp
+}
+
+// SetAuditFaultHook sets or clears a test fault-injection hook on the daemon's audit writer.
+func (d *Daemon) SetAuditFaultHook(fn func([]store.AuditEntry) error) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.auditFaultHook = fn
+	aw := d.auditWriter
+	d.mu.Unlock()
+	if aw != nil {
+		aw.SetFaultHook(fn)
+	}
+}
+
+// Metrics returns the daemon's Prometheus observability metrics registry.
+func (d *Daemon) Metrics() *observability.Metrics {
+	if d == nil {
+		return nil
+	}
+	return d.metrics
+}
+
+// RecordAudit persists an audit entry via the daemon's single-writer WAL audit ledger,
+// updates Prometheus counters, and enqueues a non-blocking OTel GenAI span.
+func (d *Daemon) RecordAudit(ctx context.Context, rec ipc.AuditRecord, forceSync bool) (int64, string, error) {
+	if d == nil {
+		return 0, "", errors.New("daemon: nil daemon")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	aw := d.getAuditWriter()
+	if aw == nil {
+		return 0, "", errors.New("daemon: audit writer unavailable")
+	}
+
+	if strings.TrimSpace(rec.TimestampUTC) == "" {
+		rec.TimestampUTC = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	rec.TraceID, rec.SpanID = observability.NormalizeTraceAndSpan(rec.TraceID, rec.SpanID)
+
+	entry := store.AuditEntry{
+		TimestampUTC: rec.TimestampUTC,
+		TraceID:      rec.TraceID,
+		SpanID:       rec.SpanID,
+		SessionID:    rec.SessionID,
+		ServerID:     rec.ServerID,
+		ToolName:     rec.ToolName,
+		ArgsSHA256:   rec.ArgsSHA256,
+		Decision:     rec.Decision,
+		ErrorCode:    rec.ErrorCode,
+		RiskLevel:    rec.RiskLevel,
+		TaintFlags:   rec.TaintFlags,
+		LatencyUs:    rec.LatencyUs,
+	}
+
+	mode := "async"
+	if store.IsAuditSyncRequired(entry, forceSync) {
+		mode = "sync"
+	}
+
+	persisted, err := aw.Record(ctx, entry, forceSync)
+	isClassifierTimeout := rec.ClassifierTimeout || rec.Decision == store.DecisionClassifierTimeout
+	if d.metrics != nil {
+		d.metrics.IncRequest(rec.Decision, rec.RiskLevel)
+		if err != nil {
+			d.metrics.IncAuditWrite(mode, "error")
+		} else {
+			d.metrics.IncAuditWrite(mode, "ok")
+		}
+		if rec.ErrorCode == protocol.ErrTaintFlowBlocked {
+			d.metrics.IncTaintBlock()
+		}
+		if isClassifierTimeout {
+			d.metrics.IncClassifierTimeout()
+		}
+	}
+	if err != nil {
+		return 0, "", err
+	}
+
+	if exp := d.getOtelExporter(); exp != nil {
+		var startNs, endNs int64
+		if ts, terr := time.Parse(time.RFC3339Nano, rec.TimestampUTC); terr == nil {
+			startNs = ts.UnixNano()
+			durNs := rec.LatencyUs * 1000
+			if durNs < 0 {
+				durNs = 0
+			}
+			endNs = startNs + durNs
+		} else {
+			endNs = time.Now().UnixNano()
+			startNs = endNs
+		}
+		opName := strings.TrimSpace(rec.OperationName)
+		if opName == "" {
+			opName = "execute_tool"
+		}
+		exp.Enqueue(observability.OtelSpan{
+			TraceID:           rec.TraceID,
+			SpanID:            rec.SpanID,
+			Name:              "mcp.guard.tool_call",
+			StartTimeUnixNano: startNs,
+			EndTimeUnixNano:   endNs,
+			OperationName:     opName,
+			ToolName:          rec.ToolName,
+			ToolCallID:        rec.ToolCallID,
+			Decision:          rec.Decision,
+			TaintFlags:        rec.TaintFlags,
+			OverheadMs:        float64(rec.LatencyUs) / 1000.0,
+			ClassifierTimeout: isClassifierTimeout,
+			ErrorCode:         rec.ErrorCode,
+			ServerID:          rec.ServerID,
+			SessionID:         rec.SessionID,
+			EntryHash:         persisted.EntryHash,
+		})
+	}
+
+	return persisted.Seq, persisted.EntryHash, nil
 }
 
 // IsKilled reports whether the global kill switch has been activated.
@@ -468,6 +675,22 @@ func (d *Daemon) TriggerKill(reason string) int {
 
 	wg.Wait()
 	d.revokeAllActiveLeases()
+
+	if d.getAuditWriter() != nil {
+		auditCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_, _, _ = d.RecordAudit(auditCtx, ipc.AuditRecord{
+			TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
+			SessionID:     "daemon",
+			ServerID:      "daemon",
+			ToolName:      "kill_switch",
+			Decision:      store.DecisionKill,
+			ErrorCode:     protocol.ErrKillSwitchActive,
+			RiskLevel:     "critical",
+			OperationName: "kill_switch",
+		}, true)
+		cancel()
+	}
+
 	return len(trees)
 }
 
@@ -938,7 +1161,16 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				})
 				continue
 			}
-			ts, err := d.SetSessionTaint(context.Background(), req.SessionID, req.TaintFlags, req.ActiveTaints, req.TaintReason, req.ClearTaint)
+			if req.ClearTaint {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodePermissionDenied,
+					Error: "clear-taint requires authenticated out-of-band HTTP POST /api/v1/sessions/{id}/clear-taint",
+				})
+				continue
+			}
+			ts, err := d.SetSessionTaint(context.Background(), req.SessionID, req.TaintFlags, req.ActiveTaints, req.TaintReason, false)
 			if err != nil {
 				_ = writeIPCJSON(conn, ipc.Response{
 					ID:    req.ID,
@@ -952,6 +1184,33 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				ID:         req.ID,
 				OK:         true,
 				TaintState: &ts,
+			})
+
+		case ipc.OpRecordAudit:
+			if req.Audit == nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "audit record is required",
+				})
+				continue
+			}
+			seq, entryHash, err := d.RecordAudit(context.Background(), *req.Audit, req.AuditSync)
+			if err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeAuditUnavailable,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:             req.ID,
+				OK:             true,
+				AuditSeq:       seq,
+				AuditEntryHash: entryHash,
 			})
 
 		default:

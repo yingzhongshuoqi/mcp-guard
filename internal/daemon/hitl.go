@@ -18,6 +18,7 @@ import (
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
 
 const (
@@ -89,6 +90,28 @@ func (t *taintTracker) Set(sessionID string, addFlags uint32, addTaints []string
 
 	t.sessions[sessionID] = st
 	return cloneTaintState(st)
+}
+
+func (t *taintTracker) ClearWithAudit(sessionID, reason string, auditFn func(next ipc.TaintState) error) (ipc.TaintState, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	st := t.sessions[sessionID]
+	st.SessionID = sessionID
+	st.TaintEpoch++
+	st.TaintFlags = 0
+	st.ActiveTaints = []string{}
+	st.TaintReason = policy.SanitizeCardString(reason)
+
+	next := cloneTaintState(st)
+	if auditFn != nil {
+		if err := auditFn(next); err != nil {
+			return ipc.TaintState{}, err
+		}
+	}
+
+	t.sessions[sessionID] = st
+	return next, nil
 }
 
 type sseEvent struct {
@@ -623,16 +646,88 @@ func (d *Daemon) GetSessionTaint(ctx context.Context, sessionID string) (ipc.Tai
 	return d.taint.Get(sessionID), nil
 }
 
-// SetSessionTaint sets or clears taint state for sessionID and monotonically increments taint_epoch.
+// SetSessionTaint sets or clears taint state for sessionID, monotonically increments taint_epoch,
+// and broadcasts taint_updated to all subscribed IPC clients.
+// Clearing taint requires synchronous TAINT_CLEARED persistence in audit_ledger (fail-closed).
 func (d *Daemon) SetSessionTaint(ctx context.Context, sessionID string, addFlags uint32, addTaints []string, reason string, clear bool) (ipc.TaintState, error) {
 	if d == nil {
 		return ipc.TaintState{}, errors.New("daemon: nil daemon")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return ipc.TaintState{}, errors.New("daemon: session_id is required")
 	}
-	return d.taint.Set(sessionID, addFlags, addTaints, reason, clear), nil
+
+	var ts ipc.TaintState
+	if clear {
+		if d.getAuditWriter() != nil {
+			var err error
+			ts, err = d.taint.ClearWithAudit(sessionID, reason, func(next ipc.TaintState) error {
+				_, _, rerr := d.RecordAudit(ctx, ipc.AuditRecord{
+					TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
+					SessionID:     next.SessionID,
+					ServerID:      "daemon",
+					ToolName:      "clear-taint",
+					Decision:      store.DecisionTaintCleared,
+					RiskLevel:     "high",
+					TaintFlags:    0,
+					OperationName: "clear_taint",
+				}, true)
+				return rerr
+			})
+			if err != nil {
+				return ipc.TaintState{}, err
+			}
+		} else {
+			ts = d.taint.Set(sessionID, 0, nil, reason, true)
+		}
+	} else {
+		ts = d.taint.Set(sessionID, addFlags, addTaints, reason, false)
+	}
+
+	d.broadcastTaintUpdated(ts)
+	return ts, nil
+}
+
+func (d *Daemon) broadcastTaintUpdated(ts ipc.TaintState) {
+	d.mu.Lock()
+	if d.closed || len(d.subs) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	subs := make([]ipc.Conn, 0, len(d.subs))
+	for sub := range d.subs {
+		subs = append(subs, sub)
+	}
+	d.mu.Unlock()
+
+	tsCopy := cloneTaintState(ts)
+	ev := ipc.Event{
+		Type:       ipc.EventTypeEvent,
+		Event:      ipc.EventTaintUpdated,
+		SessionID:  tsCopy.SessionID,
+		TaintState: &tsCopy,
+	}
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	payload = append(payload, '\n')
+
+	var wg sync.WaitGroup
+	for _, sub := range subs {
+		wg.Add(1)
+		go func(c ipc.Conn) {
+			defer wg.Done()
+			_ = c.SetWriteDeadline(time.Now().Add(subWriteTimeout))
+			_ = writeIPCBytes(c, payload)
+			_ = c.SetWriteDeadline(time.Time{})
+		}(sub)
+	}
+	wg.Wait()
 }
 
 func (d *Daemon) findAllowToolConfig(serverID, toolName string) (config.AllowToolConfig, bool) {
