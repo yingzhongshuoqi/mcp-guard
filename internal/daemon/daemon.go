@@ -1,0 +1,659 @@
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+)
+
+const (
+	tokenByteLen           = 32
+	tokenFileName          = "control.token"
+	defaultShutdownTimeout = 2 * time.Second
+	maxIPCRequestBytes     = 1024 * 1024
+	subWriteTimeout        = 25 * time.Millisecond
+)
+
+// Options configures the MCP-Guard daemon control plane and HTTP server.
+type Options struct {
+	Config          *config.Config
+	StateDir        string
+	ListenAddr      string
+	WriteTokenFile  bool
+	MCPHandler      http.Handler
+	ShutdownTimeout time.Duration
+}
+
+// Daemon hosts the cross-platform IPC control plane and anti-CSRF HTTP server.
+type Daemon struct {
+	cfg             *config.Config
+	stateDir        string
+	listenAddr      string
+	writeTokenFile  bool
+	mcpHandler      http.Handler
+	shutdownTimeout time.Duration
+
+	token      string
+	tokenBytes []byte
+
+	mu             sync.Mutex
+	started        bool
+	closed         bool
+	ipcLn          ipc.Listener
+	httpLn         net.Listener
+	httpSrv        *http.Server
+	httpPort       string
+	allowedOrigins map[string]struct{}
+	tokenFilePath  string
+
+	conns map[ipc.Conn]struct{}
+	subs  map[ipc.Conn]struct{}
+	trees map[int]ManagedTree
+
+	killed    atomic.Bool
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+// New constructs a Daemon instance with a fresh 256-bit in-memory control token.
+func New(opts Options) (*Daemon, error) {
+	cfg := opts.Config
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+
+	for _, origin := range cfg.Daemon.AllowedOrigins {
+		if err := config.ValidateOriginEntry(origin); err != nil {
+			return nil, fmt.Errorf("invalid allowed_origins entry %q: %w", origin, err)
+		}
+	}
+
+	rawStateDir := strings.TrimSpace(opts.StateDir)
+	if rawStateDir == "" {
+		rawStateDir = strings.TrimSpace(cfg.Daemon.StateDir)
+	}
+	stateDir, err := ipc.ResolveStateDir(rawStateDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve state dir: %w", err)
+	}
+
+	listenAddr := strings.TrimSpace(opts.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = strings.TrimSpace(cfg.Daemon.Listen)
+	}
+	if listenAddr == "" {
+		listenAddr = config.DefaultListen
+	}
+
+	shutdownTimeout := opts.ShutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultShutdownTimeout
+	}
+
+	rawToken := make([]byte, tokenByteLen)
+	if _, err := rand.Read(rawToken); err != nil {
+		return nil, fmt.Errorf("generate control token: %w", err)
+	}
+	token := base64.RawURLEncoding.EncodeToString(rawToken)
+
+	return &Daemon{
+		cfg:             cfg,
+		stateDir:        stateDir,
+		listenAddr:      listenAddr,
+		writeTokenFile:  opts.WriteTokenFile || cfg.Daemon.WriteTokenFile,
+		mcpHandler:      opts.MCPHandler,
+		shutdownTimeout: shutdownTimeout,
+		token:           token,
+		tokenBytes:      []byte(token),
+		conns:           make(map[ipc.Conn]struct{}),
+		subs:            make(map[ipc.Conn]struct{}),
+		trees:           make(map[int]ManagedTree),
+	}, nil
+}
+
+// Start binds the IPC and HTTP listeners, optionally writes the token file when explicitly configured,
+// and begins serving control-plane requests asynchronously.
+func (d *Daemon) Start(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return errors.New("daemon already closed")
+	}
+	if d.started {
+		d.mu.Unlock()
+		return errors.New("daemon already started")
+	}
+
+	ipcLn, err := ipc.Listen(d.stateDir)
+	if err != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("listen ipc: %w", err)
+	}
+
+	httpLn, err := net.Listen("tcp", d.listenAddr)
+	if err != nil {
+		_ = ipcLn.Close()
+		d.mu.Unlock()
+		return fmt.Errorf("listen http %q: %w", d.listenAddr, err)
+	}
+
+	_, port, err := net.SplitHostPort(httpLn.Addr().String())
+	if err != nil {
+		_ = httpLn.Close()
+		_ = ipcLn.Close()
+		d.mu.Unlock()
+		return fmt.Errorf("parse http listener address %q: %w", httpLn.Addr().String(), err)
+	}
+
+	allowedOrigins := make(map[string]struct{})
+	if len(d.cfg.Daemon.AllowedOrigins) > 0 {
+		for _, origin := range d.cfg.Daemon.AllowedOrigins {
+			allowedOrigins[origin] = struct{}{}
+		}
+	} else {
+		allowedOrigins["http://127.0.0.1:"+port] = struct{}{}
+		allowedOrigins["http://localhost:"+port] = struct{}{}
+	}
+
+	var tokenFilePath string
+	if d.writeTokenFile {
+		tokenFilePath = filepath.Join(d.stateDir, tokenFileName)
+		if err := os.WriteFile(tokenFilePath, []byte(d.token), 0o600); err != nil {
+			_ = httpLn.Close()
+			_ = ipcLn.Close()
+			d.mu.Unlock()
+			return fmt.Errorf("write control token file: %w", err)
+		}
+		if err := os.Chmod(tokenFilePath, 0o600); err != nil {
+			_ = os.Remove(tokenFilePath)
+			_ = httpLn.Close()
+			_ = ipcLn.Close()
+			d.mu.Unlock()
+			return fmt.Errorf("chmod control token file: %w", err)
+		}
+	}
+
+	srv := &http.Server{
+		Handler:           d.httpHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	d.ipcLn = ipcLn
+	d.httpLn = httpLn
+	d.httpSrv = srv
+	d.httpPort = port
+	d.allowedOrigins = allowedOrigins
+	d.tokenFilePath = tokenFilePath
+	d.started = true
+	d.mu.Unlock()
+
+	d.wg.Add(2)
+	go d.serveIPC(ipcLn)
+	go d.serveHTTP(srv, httpLn)
+
+	return nil
+}
+
+// Close gracefully shuts down the HTTP server, IPC listener, active IPC connections,
+// and deletes any control.token file written by this daemon instance.
+func (d *Daemon) Close() error {
+	var firstErr error
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		d.closed = true
+		ipcLn := d.ipcLn
+		httpLn := d.httpLn
+		httpSrv := d.httpSrv
+		tokenPath := d.tokenFilePath
+
+		conns := make([]ipc.Conn, 0, len(d.conns))
+		for c := range d.conns {
+			conns = append(conns, c)
+		}
+		clear(d.conns)
+		clear(d.subs)
+		d.mu.Unlock()
+
+		if httpSrv != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			if err := httpSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				firstErr = err
+			}
+			cancel()
+		}
+		if httpLn != nil {
+			_ = httpLn.Close()
+		}
+		if ipcLn != nil {
+			if err := ipcLn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
+				firstErr = err
+			}
+		}
+		for _, c := range conns {
+			_ = c.Close()
+		}
+
+		d.wg.Wait()
+
+		if tokenPath != "" {
+			if err := os.Remove(tokenPath); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				firstErr = err
+			}
+		}
+	})
+	return firstErr
+}
+
+// IsKilled reports whether the global kill switch has been activated.
+func (d *Daemon) IsKilled() bool {
+	return d.killed.Load()
+}
+
+// Addr returns the bound IPC listener address string, or empty if not started.
+func (d *Daemon) Addr() string {
+	d.mu.Lock()
+	ln := d.ipcLn
+	d.mu.Unlock()
+	if ln == nil {
+		return ""
+	}
+	return ln.Addr().String()
+}
+
+// HTTPAddr returns the bound HTTP listener address string, or empty if not started.
+func (d *Daemon) HTTPAddr() string {
+	d.mu.Lock()
+	ln := d.httpLn
+	d.mu.Unlock()
+	if ln == nil {
+		return ""
+	}
+	return ln.Addr().String()
+}
+
+// BaseURL returns the base HTTP URL for the daemon control plane (e.g. http://127.0.0.1:8787).
+func (d *Daemon) BaseURL() string {
+	d.mu.Lock()
+	port := d.httpPort
+	d.mu.Unlock()
+	if port == "" {
+		return ""
+	}
+	return "http://127.0.0.1:" + port
+}
+
+// LaunchURL returns the localhost UI URL carrying the in-memory control token in the URL fragment.
+func (d *Daemon) LaunchURL() string {
+	d.mu.Lock()
+	port := d.httpPort
+	d.mu.Unlock()
+	if port == "" {
+		return ""
+	}
+	return fmt.Sprintf("http://127.0.0.1:%s/#token=%s", port, d.token)
+}
+
+// TriggerKill atomically activates the global kill switch, broadcasts an IPC kill event
+// to all active subscribers, and forcibly terminates all registered child process trees.
+func (d *Daemon) TriggerKill(reason string) int {
+	if reason == "" {
+		reason = "kill_switch_triggered"
+	}
+
+	d.mu.Lock()
+	wasKilled := d.killed.Swap(true)
+
+	trees := make([]ManagedTree, 0, len(d.trees))
+	for _, t := range d.trees {
+		trees = append(trees, t)
+	}
+	clear(d.trees)
+
+	var subs []ipc.Conn
+	if !wasKilled {
+		subs = make([]ipc.Conn, 0, len(d.subs))
+		for sub := range d.subs {
+			subs = append(subs, sub)
+		}
+	}
+	d.mu.Unlock()
+
+	var wg sync.WaitGroup
+
+	if len(subs) > 0 {
+		ev := ipc.Event{
+			Type:   ipc.EventTypeEvent,
+			Event:  ipc.EventKill,
+			Reason: reason,
+		}
+		payload, err := json.Marshal(ev)
+		if err == nil {
+			payload = append(payload, '\n')
+			for _, sub := range subs {
+				wg.Add(1)
+				go func(c ipc.Conn) {
+					defer wg.Done()
+					_ = c.SetWriteDeadline(time.Now().Add(subWriteTimeout))
+					_ = writeIPCBytes(c, payload)
+					_ = c.SetWriteDeadline(time.Time{})
+				}(sub)
+			}
+		}
+	}
+
+	for _, tree := range trees {
+		wg.Add(1)
+		go func(tr ManagedTree) {
+			defer wg.Done()
+			_ = KillProcessTree(tr.PID, tr.PGID)
+		}(tree)
+	}
+
+	wg.Wait()
+	return len(trees)
+}
+
+func (d *Daemon) activeTreeCount() int {
+	d.mu.Lock()
+	n := len(d.trees)
+	d.mu.Unlock()
+	return n
+}
+
+func (d *Daemon) isPIDInManagedTrees(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	d.mu.Lock()
+	if len(d.trees) == 0 {
+		d.mu.Unlock()
+		return false
+	}
+	roots := make(map[int]ManagedTree, len(d.trees))
+	for k, v := range d.trees {
+		roots[k] = v
+	}
+	d.mu.Unlock()
+
+	return IsPIDOrDescendantOf(pid, roots)
+}
+
+func (d *Daemon) serveIPC(ln ipc.Listener) {
+	defer d.wg.Done()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		d.conns[conn] = struct{}{}
+		d.wg.Add(1)
+		d.mu.Unlock()
+
+		go d.handleIPCConn(conn)
+	}
+}
+
+func (d *Daemon) serveHTTP(srv *http.Server, ln net.Listener) {
+	defer d.wg.Done()
+	_ = srv.Serve(ln)
+}
+
+func (d *Daemon) handleIPCConn(conn ipc.Conn) {
+	defer d.wg.Done()
+	defer func() {
+		d.mu.Lock()
+		delete(d.conns, conn)
+		delete(d.subs, conn)
+		d.mu.Unlock()
+		_ = conn.Close()
+	}()
+
+	reader := bufio.NewReaderSize(conn, 8192)
+	for {
+		line, err := readIPCLine(reader, maxIPCRequestBytes)
+		if err != nil {
+			return
+		}
+		if len(line) == 0 {
+			continue
+		}
+
+		var req ipc.Request
+		if err := json.Unmarshal(line, &req); err != nil {
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:    req.ID,
+				OK:    false,
+				Code:  ipc.CodeInvalidRequest,
+				Error: fmt.Sprintf("invalid request json: %v", err),
+			})
+			continue
+		}
+
+		switch req.Op {
+		case ipc.OpPing:
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:        req.ID,
+				OK:        true,
+				Killed:    d.IsKilled(),
+				DaemonPID: os.Getpid(),
+			})
+
+		case ipc.OpRegisterPIDTree:
+			if req.PID <= 0 {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "pid must be positive",
+				})
+				continue
+			}
+
+			d.mu.Lock()
+			killed := d.killed.Load()
+			if !killed {
+				d.trees[req.PID] = ManagedTree{
+					PID:          req.PID,
+					PGID:         req.PGID,
+					ServerID:     req.ServerID,
+					SessionID:    req.SessionID,
+					RegisteredAt: time.Now(),
+				}
+			}
+			d.mu.Unlock()
+
+			if killed {
+				_ = KillProcessTree(req.PID, req.PGID)
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:     req.ID,
+				OK:     true,
+				Killed: killed,
+			})
+
+		case ipc.OpUnregisterPIDTree:
+			if req.PID <= 0 {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "pid must be positive",
+				})
+				continue
+			}
+
+			d.mu.Lock()
+			delete(d.trees, req.PID)
+			d.mu.Unlock()
+
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:     req.ID,
+				OK:     true,
+				Killed: d.IsKilled(),
+			})
+
+		case ipc.OpSubscribe:
+			preKilled := d.killed.Load()
+			if err := writeIPCJSON(conn, ipc.Response{
+				ID:     req.ID,
+				OK:     true,
+				Killed: preKilled,
+			}); err != nil {
+				return
+			}
+			if preKilled {
+				if err := writeIPCJSON(conn, ipc.Event{
+					Type:   ipc.EventTypeEvent,
+					Event:  ipc.EventKill,
+					Reason: "kill_switch_active",
+				}); err != nil {
+					return
+				}
+			}
+
+			d.mu.Lock()
+			if d.closed {
+				d.mu.Unlock()
+				return
+			}
+			if !preKilled && d.killed.Load() {
+				d.mu.Unlock()
+				if err := writeIPCJSON(conn, ipc.Event{
+					Type:   ipc.EventTypeEvent,
+					Event:  ipc.EventKill,
+					Reason: "kill_switch_active",
+				}); err != nil {
+					return
+				}
+				d.mu.Lock()
+				if d.closed {
+					d.mu.Unlock()
+					return
+				}
+			}
+			d.subs[conn] = struct{}{}
+			d.mu.Unlock()
+
+			// Keep subscription open until the peer disconnects or daemon closes.
+			for {
+				if _, err := reader.ReadByte(); err != nil {
+					return
+				}
+			}
+
+		case ipc.OpGetUILaunchURL:
+			cred := conn.PeerCred()
+			if cred.PID <= 0 || d.isPIDInManagedTrees(cred.PID) {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodePermissionDenied,
+					Error: "peer pid belongs to managed MCP process tree",
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:        req.ID,
+				OK:        true,
+				LaunchURL: d.LaunchURL(),
+			})
+
+		case ipc.OpKillAll:
+			count := d.TriggerKill("ipc_kill_all")
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:              req.ID,
+				OK:              true,
+				Killed:          true,
+				TerminatedTrees: count,
+				DaemonPID:       os.Getpid(),
+			})
+
+		default:
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:    req.ID,
+				OK:    false,
+				Code:  ipc.CodeInvalidRequest,
+				Error: fmt.Sprintf("unknown op %q", req.Op),
+			})
+		}
+	}
+}
+
+func readIPCLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, fmt.Errorf("ipc frame exceeds %d bytes", maxBytes)
+			}
+			buf = append(buf, frag...)
+		}
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(buf) > 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	trimmed := strings.TrimRight(string(buf), "\r\n")
+	return []byte(trimmed), nil
+}
+
+func writeIPCJSON(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return writeIPCBytes(w, b)
+}
+
+func writeIPCBytes(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if n > 0 {
+			data = data[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}

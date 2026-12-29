@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP-Guard Control Plane</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 680px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      color: #111827;
+      background: #f9fafb;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 1.25rem;
+    }
+    .actions {
+      display: flex;
+      gap: 0.75rem;
+      margin: 1rem 0;
+    }
+    button {
+      padding: 0.5rem 0.9rem;
+      border-radius: 6px;
+      border: 1px solid #d1d5db;
+      background: #ffffff;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button.danger {
+      background: #dc2626;
+      color: #ffffff;
+      border-color: #b91c1c;
+    }
+    pre {
+      background: #f3f4f6;
+      padding: 0.75rem;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-size: 0.875rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>MCP-Guard Control Plane</h1>
+    <p id="token-status">Initializing control token...</p>
+    <div class="actions">
+      <button id="btn-health" type="button">Check Health</button>
+      <button id="btn-kill" class="danger" type="button">Trigger Kill Switch</button>
+    </div>
+    <pre id="output">Ready.</pre>
+  </div>
+  <script>
+    (function () {
+      var controlToken = "";
+      var hash = window.location.hash || "";
+      if (hash.indexOf("#token=") === 0) {
+        controlToken = decodeURIComponent(hash.slice("#token=".length));
+      } else if (hash.length > 1) {
+        var params = new URLSearchParams(hash.slice(1));
+        controlToken = params.get("token") || "";
+      }
+      if (window.location.hash) {
+        window.history.replaceState(null, "", "/");
+      }
+
+      var statusEl = document.getElementById("token-status");
+      var outEl = document.getElementById("output");
+      statusEl.textContent = controlToken
+        ? "Control token loaded in memory (fragment scrubbed from URL)."
+        : "No control token provided in URL fragment.";
+
+      function authHeaders() {
+        var headers = { "Content-Type": "application/json" };
+        if (controlToken) {
+          headers["Authorization"] = "Bearer " + controlToken;
+        }
+        return headers;
+      }
+
+      document.getElementById("btn-health").addEventListener("click", function () {
+        fetch("/api/v1/health", {
+          method: "GET",
+          headers: authHeaders()
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            outEl.textContent = resp.status + " " + body;
+          });
+        }).catch(function (err) {
+          outEl.textContent = String(err);
+        });
+      });
+
+      document.getElementById("btn-kill").addEventListener("click", function () {
+        fetch("/api/v1/kill", {
+          method: "POST",
+          headers: authHeaders(),
+          body: "{}"
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            outEl.textContent = resp.status + " " + body;
+          });
+        }).catch(function (err) {
+          outEl.textContent = String(err);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
