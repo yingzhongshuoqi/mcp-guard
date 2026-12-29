@@ -429,6 +429,10 @@ func tryAttachCgroupV2(pid int, cfg Layer2Config) string {
 }
 
 func applySelfLayer2OS(cfg Layer2Config, warnOut io.Writer) error {
+	return applySelfLayer2WithTarget(cfg, "", warnOut)
+}
+
+func applySelfLayer2WithTarget(cfg Layer2Config, targetBinary string, warnOut io.Writer) error {
 	if warnOut == nil {
 		warnOut = os.Stderr
 	}
@@ -460,7 +464,7 @@ func applySelfLayer2OS(cfg Layer2Config, warnOut io.Writer) error {
 
 	// 3. Apply Landlock LSM when WriteTokenFile or RequireDirIsolation is enabled.
 	if cfg.WriteTokenFile || cfg.RequireDirIsolation {
-		if err := applyLandlockLSM(cfg, warnOut); err != nil {
+		if err := applyLandlockLSM(cfg, targetBinary, warnOut); err != nil {
 			fmt.Fprintf(warnOut, "mcp-guard sandbox: warning: Landlock LSM unavailable (%v); continuing with non-Landlock isolation\n", err)
 		}
 	}
@@ -479,7 +483,7 @@ func isPathWithin(parent, child string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }
 
-func applyLandlockLSM(cfg Layer2Config, warnOut io.Writer) error {
+func applyLandlockLSM(cfg Layer2Config, targetBinary string, warnOut io.Writer) error {
 	attr := landlockRulesetAttr{
 		HandledAccessFS: landlockABIV1AllFS,
 	}
@@ -551,6 +555,14 @@ func applyLandlockLSM(cfg Layer2Config, warnOut io.Writer) error {
 	if exe, err := os.Executable(); err == nil {
 		addRule(filepath.Dir(exe), landlockReadExec)
 	}
+	// Grant read+exec strictly on the single target binary (never its parent dir such as /tmp)
+	// so unix.Exec succeeds after landlock_restrict_self even when StateDir also lives under /tmp.
+	if strings.TrimSpace(targetBinary) != "" {
+		addRule(targetBinary, landlockAccessFSExecute|landlockAccessFSReadFile)
+		if evalBin, err := filepath.EvalSymlinks(targetBinary); err == nil && evalBin != targetBinary {
+			addRule(evalBin, landlockAccessFSExecute|landlockAccessFSReadFile)
+		}
+	}
 	if wd, err := os.Getwd(); err == nil && (stateDirClean == "" || !isPathWithin(wd, stateDirClean)) {
 		addRule(wd, landlockReadExec)
 	}
@@ -611,15 +623,16 @@ func runSelfLayer2ShimOS(args []string) error {
 		}
 	}
 
-	if err := applySelfLayer2OS(cfg, os.Stderr); err != nil {
-		return err
-	}
-
 	targetCmd := args[sepIdx+1]
 	resolvedCmd, err := exec.LookPath(targetCmd)
 	if err != nil {
 		return fmt.Errorf("resolve command %q: %w", targetCmd, err)
 	}
+
+	if err := applySelfLayer2WithTarget(cfg, resolvedCmd, os.Stderr); err != nil {
+		return err
+	}
+
 	targetArgs := append([]string{targetCmd}, args[sepIdx+2:]...)
 	return unix.Exec(resolvedCmd, targetArgs, os.Environ())
 }
