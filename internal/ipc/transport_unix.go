@@ -4,19 +4,55 @@ package ipc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
-const socketFileName = "control.sock"
+const (
+	socketFileName = "control.sock"
+	// maxUnixSocketPathLen stays safely below Linux (108) and macOS (104) sockaddr_un.sun_path limits.
+	maxUnixSocketPathLen = 100
+)
 
-// SocketPath returns the Unix domain socket path inside stateDir.
+// SocketPath returns the Unix domain socket path for stateDir.
+// When <stateDir>/control.sock exceeds sockaddr_un.sun_path limits, it falls back to
+// a deterministic, user-private short path under os.TempDir().
 func SocketPath(stateDir string) string {
-	return filepath.Join(filepath.Clean(stateDir), socketFileName)
+	clean := filepath.Clean(stateDir)
+	direct := filepath.Join(clean, socketFileName)
+	if len(direct) <= maxUnixSocketPathLen {
+		return direct
+	}
+	sum := sha256.Sum256([]byte(clean))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("mcp-guard-%d", os.Getuid()), "c-"+hex.EncodeToString(sum[:8])+".sock")
+}
+
+func ensurePrivateSocketDir(dir string) error {
+	clean := filepath.Clean(dir)
+	if err := os.MkdirAll(clean, 0o700); err != nil {
+		return fmt.Errorf("create socket dir %q: %w", clean, err)
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return fmt.Errorf("lstat socket dir %q: %w", clean, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: socket dir %q is not a real directory", ErrPermissionDenied, clean)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Getuid()) {
+		return fmt.Errorf("%w: socket dir %q owned by uid %d, want %d", ErrPermissionDenied, clean, st.Uid, os.Getuid())
+	}
+	if err := os.Chmod(clean, 0o700); err != nil {
+		return fmt.Errorf("chmod socket dir %q: %w", clean, err)
+	}
+	return nil
 }
 
 type unixConn struct {
@@ -44,6 +80,11 @@ func Listen(stateDir string) (Listener, error) {
 	}
 
 	sockPath := SocketPath(resolved)
+	if filepath.Dir(sockPath) != filepath.Clean(resolved) {
+		if err := ensurePrivateSocketDir(filepath.Dir(sockPath)); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := os.Lstat(sockPath); err == nil {
 		probe, derr := net.DialTimeout("unix", sockPath, 200*time.Millisecond)
 		if derr == nil {
@@ -106,6 +147,18 @@ func (l *unixListener) Addr() net.Addr {
 
 func dialTransport(ctx context.Context, stateDir string) (Conn, error) {
 	sockPath := SocketPath(stateDir)
+	if filepath.Dir(sockPath) != filepath.Clean(stateDir) {
+		info, err := os.Lstat(filepath.Dir(sockPath))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, fmt.Errorf("%w: socket dir %q is not a real directory", ErrPermissionDenied, filepath.Dir(sockPath))
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Getuid()) {
+			return nil, fmt.Errorf("%w: socket dir %q owned by uid %d, want %d", ErrPermissionDenied, filepath.Dir(sockPath), st.Uid, os.Getuid())
+		}
+	}
 	if _, err := os.Stat(sockPath); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}

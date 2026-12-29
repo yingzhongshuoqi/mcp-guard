@@ -765,3 +765,34 @@ func TestClientConcurrentCallsAndCancel(t *testing.T) {
 	}
 }
 
+func TestLongStateDirTransportRoundTrip(t *testing.T) {
+	// Exceeds Linux (108) and macOS (104) sockaddr_un.sun_path limits to verify safe Unix fallback.
+	deepDir := filepath.Join(t.TempDir(), strings.Repeat("deep_state_segment_", 6), "node")
+	ln, err := Listen(deepDir)
+	if err != nil {
+		t.Fatalf("Listen on long stateDir: %v", err)
+	}
+	srv := newMockIPCServer(ln)
+	go srv.serve()
+	defer srv.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Dial(ctx, deepDir)
+	if err != nil {
+		t.Fatalf("Dial on long stateDir: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	resp, err := client.Ping(ctx)
+	if err != nil || !resp.OK {
+		t.Fatalf("Ping on long stateDir failed: resp=%+v err=%v", resp, err)
+	}
+	if runtime.GOOS != "windows" {
+		if len(ln.Addr().String()) > 100 {
+			t.Fatalf("expected short fallback unix socket path <= 100 bytes, got %d (%q)", len(ln.Addr().String()), ln.Addr().String())
+		}
+	}
+}
+
