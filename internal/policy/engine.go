@@ -25,12 +25,14 @@ const (
 
 // EvalResult describes the policy outcome for an allowed tool invocation.
 type EvalResult struct {
-	Allowed     bool
-	ServerID    string
-	ToolName    string
-	RiskLevel   string
-	Tags        []string
-	RequireHITL bool
+	Allowed       bool
+	ServerID      string
+	ToolName      string
+	RiskLevel     string
+	Tags          []string
+	RequireHITL   bool
+	PathArgFields []string
+	PathPrefixes  []string
 }
 
 type toolPolicyKey struct {
@@ -272,6 +274,12 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 			res.Tags = append([]string(nil), cp.allowTool.Tags...)
 		}
 		res.RequireHITL = cp.allowTool.RequireHitl
+		if len(cp.allowTool.PathArgFields) > 0 {
+			res.PathArgFields = append([]string(nil), cp.allowTool.PathArgFields...)
+		}
+		if len(cp.allowTool.PathPrefixes) > 0 {
+			res.PathPrefixes = append([]string(nil), cp.allowTool.PathPrefixes...)
+		}
 	}
 	return res, nil
 }
