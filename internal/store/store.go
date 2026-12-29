@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,6 +92,31 @@ CREATE TABLE IF NOT EXISTS scoped_leases (
 );
 CREATE INDEX IF NOT EXISTS idx_leases_lookup ON scoped_leases(session_id, server_id, tool_name, arg_scope_hash);`
 
+const auditLedgerDDL = `
+CREATE TABLE IF NOT EXISTS audit_ledger (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_utc TEXT NOT NULL,
+    trace_id      TEXT NOT NULL,
+    span_id       TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    server_id     TEXT NOT NULL,
+    tool_name     TEXT NOT NULL,
+    args_sha256   TEXT NOT NULL,
+    decision      TEXT NOT NULL CHECK (decision IN (
+                      'ALLOW', 'DENY', 'HITL_APPROVE', 'HITL_DENY',
+                      'KILL', 'TAINT_CLEARED', 'REDACTED',
+                      'CLASSIFIER_TIMEOUT', 'SECRET_LEAK_ATTEMPT'
+                  )),
+    error_code    INTEGER NOT NULL DEFAULT 0,
+    risk_level    TEXT NOT NULL,
+    taint_flags   INTEGER NOT NULL DEFAULT 0,
+    latency_us    INTEGER NOT NULL,
+    prev_hash     TEXT NOT NULL,
+    entry_hash    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_session_seq ON audit_ledger(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_ledger(timestamp_utc);`
+
 // Open initializes the SQLite WAL database at dbPath with single-writer serialization.
 func Open(dbPath string, synchronous string) (*Store, error) {
 	trimmedPath := strings.TrimSpace(dbPath)
@@ -149,6 +175,59 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 	if _, err := db.Exec(scopedLeasesDDL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create scoped_leases table: %w", err)
+	}
+	if _, err := db.Exec(auditLedgerDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: create audit_ledger table: %w", err)
+	}
+
+	return &Store{db: db}, nil
+}
+
+// OpenReadOnly opens an existing SQLite database in read-only mode (mode=ro, without immutable=1
+// so live WAL frames remain visible) and skips WAL/DDL mutations so 0444 files succeed cleanly.
+func OpenReadOnly(dbPath string) (*Store, error) {
+	trimmedPath := strings.TrimSpace(dbPath)
+	if trimmedPath == "" {
+		return nil, errors.New("store: dbPath cannot be empty")
+	}
+
+	info, err := os.Stat(trimmedPath)
+	if err != nil {
+		return nil, fmt.Errorf("store: stat database %q: %w", trimmedPath, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("store: database path %q is a directory", trimmedPath)
+	}
+
+	absPath, err := filepath.Abs(trimmedPath)
+	if err != nil {
+		return nil, fmt.Errorf("store: resolve absolute path %q: %w", trimmedPath, err)
+	}
+	slashed := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	dsnURL := url.URL{
+		Scheme:   "file",
+		Path:     slashed,
+		RawQuery: "mode=ro",
+	}
+
+	db, err := sql.Open("sqlite", dsnURL.String())
+	if err != nil {
+		return nil, fmt.Errorf("store: open read-only sqlite %q: %w", dsnURL.String(), err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if _, err := db.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: set read-only busy_timeout=5000: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: ping read-only database %q: %w", trimmedPath, err)
 	}
 
 	return &Store{db: db}, nil

@@ -1,0 +1,777 @@
+package store
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// AuditGenesisHash is the 64-character zero prev_hash for seq=1.
+	AuditGenesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+	DecisionAllow             = "ALLOW"
+	DecisionDeny              = "DENY"
+	DecisionHITLApprove       = "HITL_APPROVE"
+	DecisionHITLDeny          = "HITL_DENY"
+	DecisionKill              = "KILL"
+	DecisionTaintCleared      = "TAINT_CLEARED"
+	DecisionRedacted          = "REDACTED"
+	DecisionClassifierTimeout = "CLASSIFIER_TIMEOUT"
+	DecisionSecretLeakAttempt = "SECRET_LEAK_ATTEMPT"
+)
+
+const (
+	defaultLowRiskFlushMs = 10
+	syncCoalesceWindow    = 1500 * time.Microsecond
+	syncCoalesceMaxBatch  = 128
+	asyncMaxBatch         = 64
+	maxJSONLLineBytes     = 4 * 1024 * 1024
+)
+
+var ErrAuditWriterClosed = errors.New("store: audit writer is closed")
+
+// AuditEntry is the caller-provided payload written to audit_ledger.
+type AuditEntry struct {
+	TimestampUTC string
+	TraceID      string
+	SpanID       string
+	SessionID    string
+	ServerID     string
+	ToolName     string
+	ArgsSHA256   string
+	Decision     string
+	ErrorCode    int
+	RiskLevel    string
+	TaintFlags   uint32
+	LatencyUs    int64
+}
+
+// AuditRecord is a persisted row in audit_ledger with its hash chain fields.
+type AuditRecord struct {
+	Seq          int64  `json:"seq"`
+	TimestampUTC string `json:"timestamp_utc"`
+	TraceID      string `json:"trace_id"`
+	SpanID       string `json:"span_id"`
+	SessionID    string `json:"session_id"`
+	ServerID     string `json:"server_id"`
+	ToolName     string `json:"tool_name"`
+	ArgsSHA256   string `json:"args_sha256"`
+	Decision     string `json:"decision"`
+	ErrorCode    int    `json:"error_code"`
+	RiskLevel    string `json:"risk_level"`
+	TaintFlags   uint32 `json:"taint_flags"`
+	LatencyUs    int64  `json:"latency_us"`
+	PrevHash     string `json:"prev_hash"`
+	EntryHash    string `json:"entry_hash"`
+}
+
+// AuditVerifyResult summarizes an audit ledger export or integrity verification.
+type AuditVerifyResult struct {
+	Valid    bool   `json:"valid"`
+	Count    int64  `json:"count"`
+	TailSeq  int64  `json:"tail_seq"`
+	TailHash string `json:"tail_hash"`
+}
+
+// AuditVerifyError identifies the first corrupted sequence number and failure reason.
+type AuditVerifyError struct {
+	Seq    int64
+	Reason string
+}
+
+func (e *AuditVerifyError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("seq=%d: %s", e.Seq, e.Reason)
+}
+
+func isValidAuditDecision(decision string) bool {
+	switch decision {
+	case DecisionAllow,
+		DecisionDeny,
+		DecisionHITLApprove,
+		DecisionHITLDeny,
+		DecisionKill,
+		DecisionTaintCleared,
+		DecisionRedacted,
+		DecisionClassifierTimeout,
+		DecisionSecretLeakAttempt:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsAuditSyncRequired reports whether an audit entry must block for synchronous WAL commit.
+func IsAuditSyncRequired(entry AuditEntry, forceSync bool) bool {
+	if forceSync {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(entry.RiskLevel)) {
+	case "medium", "high", "critical":
+		return true
+	}
+	switch strings.TrimSpace(entry.Decision) {
+	case DecisionDeny,
+		DecisionHITLApprove,
+		DecisionHITLDeny,
+		DecisionKill,
+		DecisionTaintCleared,
+		DecisionSecretLeakAttempt:
+		return true
+	}
+	return false
+}
+
+// ComputeAuditEntryHash computes the SHA-256 hash chain entry using integer latency_us.
+func ComputeAuditEntryHash(prevHash string, rec AuditRecord) string {
+	canonical := fmt.Sprintf(
+		"%d|%s|%s|%s|%s|%s|%s|%s|%s|%d|%s|%d|%d",
+		rec.Seq, rec.TimestampUTC, rec.TraceID, rec.SpanID,
+		rec.SessionID, rec.ServerID, rec.ToolName, rec.ArgsSHA256,
+		rec.Decision, rec.ErrorCode, rec.RiskLevel, rec.TaintFlags, rec.LatencyUs,
+	)
+	sum := sha256.Sum256([]byte(prevHash + "|" + canonical))
+	return hex.EncodeToString(sum[:])
+}
+
+type syncAuditResult struct {
+	rec AuditRecord
+	err error
+}
+
+type syncAuditRequest struct {
+	entry AuditEntry
+	done  chan syncAuditResult
+}
+
+// AuditWriter serializes all writes to audit_ledger in a single goroutine with shared WAL group-commit.
+type AuditWriter struct {
+	store                *Store
+	lowRiskFlushInterval time.Duration
+
+	mu           sync.Mutex
+	closing      bool
+	closed       bool
+	asyncPending []AuditEntry
+	syncPending  []syncAuditRequest
+
+	notifyCh chan struct{}
+	doneCh   chan struct{}
+
+	// Owned exclusively by writerLoop after initialization.
+	lastSeq  int64
+	lastHash string
+
+	faultMu   sync.RWMutex
+	faultHook func(batch []AuditEntry) error
+}
+
+// NewAuditWriter initializes an AuditWriter from the current audit_ledger tail and starts its writer goroutine.
+func NewAuditWriter(st *Store, lowRiskFlushMs int) (*AuditWriter, error) {
+	if st == nil || st.db == nil {
+		return nil, errors.New("store: nil store")
+	}
+	if lowRiskFlushMs <= 0 {
+		lowRiskFlushMs = defaultLowRiskFlushMs
+	}
+
+	var tailSeq int64
+	var tailHash string
+	err := st.db.QueryRow(`SELECT seq, entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1`).Scan(&tailSeq, &tailHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		tailSeq = 0
+		tailHash = AuditGenesisHash
+	} else if err != nil {
+		return nil, fmt.Errorf("store: load audit_ledger tail: %w", err)
+	}
+
+	w := &AuditWriter{
+		store:                st,
+		lowRiskFlushInterval: time.Duration(lowRiskFlushMs) * time.Millisecond,
+		notifyCh:             make(chan struct{}, 1),
+		doneCh:               make(chan struct{}),
+		lastSeq:              tailSeq,
+		lastHash:             tailHash,
+	}
+	go w.writerLoop()
+	return w, nil
+}
+
+// SetFaultHook installs a test fault-injection hook invoked before committing each batch.
+func (w *AuditWriter) SetFaultHook(fn func(batch []AuditEntry) error) {
+	if w == nil {
+		return
+	}
+	w.faultMu.Lock()
+	w.faultHook = fn
+	w.faultMu.Unlock()
+}
+
+func (w *AuditWriter) getFaultHook() func(batch []AuditEntry) error {
+	w.faultMu.RLock()
+	fn := w.faultHook
+	w.faultMu.RUnlock()
+	return fn
+}
+
+func (w *AuditWriter) signalWriter() {
+	select {
+	case w.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+// Record enqueues an audit entry, blocking for shared WAL group-commit when sync is required.
+func (w *AuditWriter) Record(ctx context.Context, entry AuditEntry, forceSync bool) (AuditRecord, error) {
+	if w == nil {
+		return AuditRecord{}, errors.New("store: nil audit writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return AuditRecord{}, err
+	}
+
+	entry.Decision = strings.TrimSpace(entry.Decision)
+	if !isValidAuditDecision(entry.Decision) {
+		return AuditRecord{}, fmt.Errorf("store: invalid audit decision %q", entry.Decision)
+	}
+	if strings.TrimSpace(entry.TimestampUTC) == "" {
+		entry.TimestampUTC = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+
+	isSync := IsAuditSyncRequired(entry, forceSync)
+
+	w.mu.Lock()
+	if w.closing || w.closed {
+		w.mu.Unlock()
+		return AuditRecord{}, ErrAuditWriterClosed
+	}
+	if !isSync {
+		w.asyncPending = append(w.asyncPending, entry)
+		w.mu.Unlock()
+		w.signalWriter()
+		return AuditRecord{}, nil
+	}
+
+	req := syncAuditRequest{
+		entry: entry,
+		done:  make(chan syncAuditResult, 1),
+	}
+	w.syncPending = append(w.syncPending, req)
+	w.mu.Unlock()
+	w.signalWriter()
+
+	select {
+	case res := <-req.done:
+		return res.rec, res.err
+	case <-ctx.Done():
+		return AuditRecord{}, ctx.Err()
+	}
+}
+
+// Close stops accepting new entries, drains and flushes all pending entries, and stops the writer goroutine.
+func (w *AuditWriter) Close(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
+	w.closing = true
+	w.mu.Unlock()
+	w.signalWriter()
+
+	select {
+	case <-w.doneCh:
+		w.mu.Lock()
+		w.closed = true
+		w.mu.Unlock()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *AuditWriter) writerLoop() {
+	defer close(w.doneCh)
+
+	var asyncTimer *time.Timer
+	var asyncTimerC <-chan time.Time
+	stopAsyncTimer := func() {
+		if asyncTimer != nil {
+			if !asyncTimer.Stop() {
+				select {
+				case <-asyncTimer.C:
+				default:
+				}
+			}
+			asyncTimer = nil
+			asyncTimerC = nil
+		}
+	}
+	defer stopAsyncTimer()
+
+	for {
+		w.mu.Lock()
+		hasSync := len(w.syncPending) > 0
+		asyncCount := len(w.asyncPending)
+		closing := w.closing
+		w.mu.Unlock()
+
+		if hasSync {
+			stopAsyncTimer()
+			if !closing {
+				w.waitCoalesceWindow()
+			}
+			w.flushAllPending()
+			continue
+		}
+
+		if asyncCount > 0 {
+			if closing || asyncCount >= asyncMaxBatch {
+				stopAsyncTimer()
+				w.flushAllPending()
+				continue
+			}
+			if asyncTimer == nil {
+				asyncTimer = time.NewTimer(w.lowRiskFlushInterval)
+				asyncTimerC = asyncTimer.C
+			}
+			select {
+			case <-w.notifyCh:
+			case <-asyncTimerC:
+				asyncTimer = nil
+				asyncTimerC = nil
+				w.flushAllPending()
+			}
+			continue
+		}
+
+		stopAsyncTimer()
+		if closing {
+			return
+		}
+		<-w.notifyCh
+	}
+}
+
+func (w *AuditWriter) waitCoalesceWindow() {
+	timer := time.NewTimer(syncCoalesceWindow)
+	defer timer.Stop()
+
+	for {
+		w.mu.Lock()
+		total := len(w.syncPending) + len(w.asyncPending)
+		closing := w.closing
+		w.mu.Unlock()
+
+		if closing || total >= syncCoalesceMaxBatch {
+			return
+		}
+
+		select {
+		case <-timer.C:
+			return
+		case <-w.notifyCh:
+		}
+	}
+}
+
+func (w *AuditWriter) flushAllPending() {
+	w.mu.Lock()
+	asyncBatch := w.asyncPending
+	syncBatch := w.syncPending
+	w.asyncPending = nil
+	w.syncPending = nil
+	w.mu.Unlock()
+
+	total := len(asyncBatch) + len(syncBatch)
+	if total == 0 {
+		return
+	}
+
+	entries := make([]AuditEntry, 0, total)
+	entries = append(entries, asyncBatch...)
+	for i := range syncBatch {
+		entries = append(entries, syncBatch[i].entry)
+	}
+
+	records := make([]AuditRecord, total)
+	curSeq := w.lastSeq
+	curHash := w.lastHash
+	for i, e := range entries {
+		curSeq++
+		rec := AuditRecord{
+			Seq:          curSeq,
+			TimestampUTC: e.TimestampUTC,
+			TraceID:      e.TraceID,
+			SpanID:       e.SpanID,
+			SessionID:    e.SessionID,
+			ServerID:     e.ServerID,
+			ToolName:     e.ToolName,
+			ArgsSHA256:   e.ArgsSHA256,
+			Decision:     e.Decision,
+			ErrorCode:    e.ErrorCode,
+			RiskLevel:    e.RiskLevel,
+			TaintFlags:   e.TaintFlags,
+			LatencyUs:    e.LatencyUs,
+			PrevHash:     curHash,
+		}
+		rec.EntryHash = ComputeAuditEntryHash(curHash, rec)
+		records[i] = rec
+		curHash = rec.EntryHash
+	}
+
+	if hook := w.getFaultHook(); hook != nil {
+		if err := hook(entries); err != nil {
+			failSyncWaiters(syncBatch, err)
+			return
+		}
+	}
+
+	txErr := w.store.withImmediateTx(context.Background(), func(conn *sql.Conn) error {
+		stmt, err := conn.PrepareContext(
+			context.Background(),
+			`INSERT INTO audit_ledger (
+				seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
+				args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
+				prev_hash, entry_hash
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		)
+		if err != nil {
+			return fmt.Errorf("store: prepare audit insert: %w", err)
+		}
+		defer func() { _ = stmt.Close() }()
+
+		for i := range records {
+			r := &records[i]
+			if _, err := stmt.ExecContext(
+				context.Background(),
+				r.Seq, r.TimestampUTC, r.TraceID, r.SpanID, r.SessionID, r.ServerID, r.ToolName,
+				r.ArgsSHA256, r.Decision, r.ErrorCode, r.RiskLevel, r.TaintFlags, r.LatencyUs,
+				r.PrevHash, r.EntryHash,
+			); err != nil {
+				return fmt.Errorf("store: insert audit seq=%d: %w", r.Seq, err)
+			}
+		}
+		return nil
+	})
+	if txErr != nil {
+		failSyncWaiters(syncBatch, txErr)
+		return
+	}
+
+	w.lastSeq = curSeq
+	w.lastHash = curHash
+
+	syncOffset := len(asyncBatch)
+	for i := range syncBatch {
+		syncBatch[i].done <- syncAuditResult{rec: records[syncOffset+i], err: nil}
+	}
+}
+
+func failSyncWaiters(syncBatch []syncAuditRequest, err error) {
+	for i := range syncBatch {
+		syncBatch[i].done <- syncAuditResult{err: err}
+	}
+}
+
+// ExportAuditJSONL streams audit_ledger ordered by seq ASC as compact JSONL with integer latency_us.
+func ExportAuditJSONL(ctx context.Context, st *Store, w io.Writer) (AuditVerifyResult, error) {
+	if st == nil || st.db == nil {
+		return AuditVerifyResult{}, errors.New("store: nil store")
+	}
+	if w == nil {
+		return AuditVerifyResult{}, errors.New("store: nil writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	rows, err := st.db.QueryContext(
+		ctx,
+		`SELECT seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
+		        args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
+		        prev_hash, entry_hash
+		 FROM audit_ledger
+		 ORDER BY seq ASC`,
+	)
+	if err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: query audit_ledger for export: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+
+	res := AuditVerifyResult{
+		Valid:    true,
+		TailHash: AuditGenesisHash,
+	}
+	expectedSeq := int64(1)
+	expectedPrevHash := AuditGenesisHash
+
+	for rows.Next() {
+		var rec AuditRecord
+		if err := rows.Scan(
+			&rec.Seq, &rec.TimestampUTC, &rec.TraceID, &rec.SpanID, &rec.SessionID,
+			&rec.ServerID, &rec.ToolName, &rec.ArgsSHA256, &rec.Decision,
+			&rec.ErrorCode, &rec.RiskLevel, &rec.TaintFlags, &rec.LatencyUs,
+			&rec.PrevHash, &rec.EntryHash,
+		); err != nil {
+			return AuditVerifyResult{}, fmt.Errorf("store: scan audit_ledger row: %w", err)
+		}
+
+		if err := enc.Encode(&rec); err != nil {
+			return AuditVerifyResult{}, fmt.Errorf("store: encode audit JSONL seq=%d: %w", rec.Seq, err)
+		}
+
+		if res.Valid {
+			if rec.Seq != expectedSeq || rec.PrevHash != expectedPrevHash || rec.EntryHash != ComputeAuditEntryHash(expectedPrevHash, rec) {
+				res.Valid = false
+			} else {
+				expectedSeq++
+				expectedPrevHash = rec.EntryHash
+			}
+		}
+
+		res.Count++
+		res.TailSeq = rec.Seq
+		res.TailHash = rec.EntryHash
+	}
+	if err := rows.Err(); err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: iterate audit_ledger export: %w", err)
+	}
+
+	return res, nil
+}
+
+// VerifyAuditDB verifies sequence contiguity, genesis/linked prev_hash, and entry_hash across audit_ledger.
+func VerifyAuditDB(ctx context.Context, st *Store) (AuditVerifyResult, error) {
+	if st == nil || st.db == nil {
+		return AuditVerifyResult{}, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	rows, err := st.db.QueryContext(
+		ctx,
+		`SELECT seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
+		        args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
+		        prev_hash, entry_hash
+		 FROM audit_ledger
+		 ORDER BY seq ASC`,
+	)
+	if err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: query audit_ledger for verify: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	res := AuditVerifyResult{
+		Valid:    true,
+		TailHash: AuditGenesisHash,
+	}
+	expectedSeq := int64(1)
+	expectedPrevHash := AuditGenesisHash
+
+	for rows.Next() {
+		var rec AuditRecord
+		if err := rows.Scan(
+			&rec.Seq, &rec.TimestampUTC, &rec.TraceID, &rec.SpanID, &rec.SessionID,
+			&rec.ServerID, &rec.ToolName, &rec.ArgsSHA256, &rec.Decision,
+			&rec.ErrorCode, &rec.RiskLevel, &rec.TaintFlags, &rec.LatencyUs,
+			&rec.PrevHash, &rec.EntryHash,
+		); err != nil {
+			return AuditVerifyResult{}, fmt.Errorf("store: scan audit_ledger row: %w", err)
+		}
+
+		if err := verifyAuditChainStep(rec, expectedSeq, expectedPrevHash); err != nil {
+			return AuditVerifyResult{}, err
+		}
+
+		expectedSeq++
+		expectedPrevHash = rec.EntryHash
+		res.Count++
+		res.TailSeq = rec.Seq
+		res.TailHash = rec.EntryHash
+	}
+	if err := rows.Err(); err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: iterate audit_ledger verify: %w", err)
+	}
+
+	return res, nil
+}
+
+// VerifyAuditJSONL verifies an exported JSONL audit stream including strict integer latency_us tokens.
+func VerifyAuditJSONL(r io.Reader) (AuditVerifyResult, error) {
+	if r == nil {
+		return AuditVerifyResult{}, errors.New("store: nil reader")
+	}
+
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), maxJSONLLineBytes)
+
+	res := AuditVerifyResult{
+		Valid:    true,
+		TailHash: AuditGenesisHash,
+	}
+	expectedSeq := int64(1)
+	expectedPrevHash := AuditGenesisHash
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+
+		rec, err := parseStrictAuditJSONLLine(line, expectedSeq)
+		if err != nil {
+			return AuditVerifyResult{}, err
+		}
+
+		if err := verifyAuditChainStep(rec, expectedSeq, expectedPrevHash); err != nil {
+			return AuditVerifyResult{}, err
+		}
+
+		expectedSeq++
+		expectedPrevHash = rec.EntryHash
+		res.Count++
+		res.TailSeq = rec.Seq
+		res.TailHash = rec.EntryHash
+	}
+	if err := scanner.Err(); err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: scan audit JSONL: %w", err)
+	}
+
+	return res, nil
+}
+
+func verifyAuditChainStep(rec AuditRecord, expectedSeq int64, expectedPrevHash string) error {
+	if rec.Seq != expectedSeq {
+		return &AuditVerifyError{
+			Seq:    expectedSeq,
+			Reason: fmt.Sprintf("missing or out-of-order seq=%d (got seq=%d)", expectedSeq, rec.Seq),
+		}
+	}
+	if rec.PrevHash != expectedPrevHash {
+		return &AuditVerifyError{
+			Seq:    rec.Seq,
+			Reason: fmt.Sprintf("prev_hash mismatch: got %q, want %q", rec.PrevHash, expectedPrevHash),
+		}
+	}
+	wantHash := ComputeAuditEntryHash(expectedPrevHash, rec)
+	if rec.EntryHash != wantHash {
+		return &AuditVerifyError{
+			Seq:    rec.Seq,
+			Reason: fmt.Sprintf("entry_hash mismatch: got %q, want %q", rec.EntryHash, wantHash),
+		}
+	}
+	return nil
+}
+
+func parseStrictAuditJSONLLine(line []byte, expectedSeq int64) (AuditRecord, error) {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	var rawFields map[string]json.RawMessage
+	if err := dec.Decode(&rawFields); err != nil {
+		return AuditRecord{}, &AuditVerifyError{
+			Seq:    expectedSeq,
+			Reason: fmt.Sprintf("malformed JSON line: %v", err),
+		}
+	}
+	if rawFields == nil {
+		return AuditRecord{}, &AuditVerifyError{
+			Seq:    expectedSeq,
+			Reason: "malformed JSON line: expected object",
+		}
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return AuditRecord{}, &AuditVerifyError{
+			Seq:    expectedSeq,
+			Reason: "unexpected trailing JSON token on line",
+		}
+	}
+
+	errSeq := expectedSeq
+	if rawSeq, ok := rawFields["seq"]; ok {
+		if parsedSeq, ok := parseStrictInt64Token(rawSeq); ok && parsedSeq > 0 {
+			errSeq = parsedSeq
+		}
+	}
+
+	rawLatency, ok := rawFields["latency_us"]
+	if !ok {
+		return AuditRecord{}, &AuditVerifyError{
+			Seq:    errSeq,
+			Reason: "missing integer latency_us",
+		}
+	}
+	if _, ok := parseStrictInt64Token(rawLatency); !ok {
+		return AuditRecord{}, &AuditVerifyError{
+			Seq:    errSeq,
+			Reason: fmt.Sprintf("latency_us must be an integer JSON token, got %s", strings.TrimSpace(string(rawLatency))),
+		}
+	}
+
+	if rawSeq, ok := rawFields["seq"]; !ok {
+		return AuditRecord{}, &AuditVerifyError{Seq: expectedSeq, Reason: "missing integer seq"}
+	} else if _, ok := parseStrictInt64Token(rawSeq); !ok {
+		return AuditRecord{}, &AuditVerifyError{Seq: expectedSeq, Reason: fmt.Sprintf("seq must be an integer JSON token, got %s", strings.TrimSpace(string(rawSeq)))}
+	}
+
+	var rec AuditRecord
+	if err := json.Unmarshal(line, &rec); err != nil {
+		return AuditRecord{}, &AuditVerifyError{
+			Seq:    errSeq,
+			Reason: fmt.Sprintf("unmarshal audit record: %v", err),
+		}
+	}
+	return rec, nil
+}
+
+func parseStrictInt64Token(raw json.RawMessage) (int64, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if i == 0 && c == '-' {
+			if len(s) == 1 {
+				return 0, false
+			}
+			continue
+		}
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
