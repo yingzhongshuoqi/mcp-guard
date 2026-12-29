@@ -42,7 +42,14 @@ type MockStdioOptions struct {
 // EnvMockStdioHelper is set; otherwise it runs m.Run() and cleans up any cached
 // test CLI binary directory before returning the exit code.
 func RunTestMain(m *testing.M) int {
-	switch os.Getenv(EnvMockStdioHelper) {
+	helper := os.Getenv(EnvMockStdioHelper)
+	if helper == "" {
+		helper = os.Getenv(EnvMockMode)
+	}
+	if helper == "" {
+		helper = detectM2MockCLIArg(os.Args[1:])
+	}
+	switch helper {
 	case "server":
 		var opts MockStdioOptions
 		if raw := os.Getenv(EnvMockStdioOpts); raw != "" {
@@ -67,7 +74,6 @@ func RunTestMain(m *testing.M) int {
 			_ = json.Unmarshal([]byte(raw), &opts)
 		}
 		if opts.Mode == "" {
-			helper := os.Getenv(EnvMockStdioHelper)
 			if helper != "adversarial" {
 				mode := strings.TrimPrefix(helper, "mock-")
 				mode = strings.TrimSuffix(mode, "-server")
@@ -79,6 +85,12 @@ func RunTestMain(m *testing.M) int {
 			return 1
 		}
 		return 0
+
+	case "mock-symlink-racer", "symlink-racer",
+		"mock-v8-probe-server", "v8-probe",
+		"mock-oom-fork-server", "oom-fork", "mock-slow-or-oom-server",
+		"mock-sleep-child":
+		return runM2MockMain(helper)
 
 	default:
 		code := m.Run()
@@ -154,6 +166,7 @@ func RunMockStdioServer(stdin io.Reader, stdout io.Writer, stderr io.Writer, opt
 			return fmt.Errorf("resolve executable for grandchild: %w", err)
 		}
 		grandCmd = exec.Command(exe)
+		ConfigureNoWindowCmd(grandCmd)
 		rawOpts, _ := json.Marshal(opts)
 		env := make([]string, 0, len(os.Environ())+2)
 		for _, kv := range os.Environ() {

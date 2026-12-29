@@ -74,6 +74,7 @@ func runUIProbeChild() int {
 
 				// 2. Descendant (grandchild) CLI `mcp-guard ui` probe.
 				cmd := exec.Command(binPath, "ui", "--state-dir", stateDir)
+				testutil.ConfigureNoWindowCmd(cmd)
 				var outBuf, errBuf bytes.Buffer
 				cmd.Stdout = &outBuf
 				cmd.Stderr = &errBuf
@@ -468,6 +469,7 @@ servers:
 	// Valid Bearer + non-JSON Content-Type -> 415.
 	var uiOut, uiErr bytes.Buffer
 	cmdUI := exec.Command(binPath, "ui", "--state-dir", stateDir)
+	testutil.ConfigureNoWindowCmd(cmdUI)
 	cmdUI.Stdout = &uiOut
 	cmdUI.Stderr = &uiErr
 	if err := cmdUI.Run(); err != nil {
@@ -800,6 +802,7 @@ daemon:
 	//    - Unrelated caller (`mcp-guard ui`) succeeds.
 	//    - Managed child PID & descendant (`mcp-guard ui` spawned by child) are rejected with permission_denied.
 	uiCmd := exec.Command(binPath, "ui", "--state-dir", stateDir)
+	testutil.ConfigureNoWindowCmd(uiCmd)
 	var uiOut, uiErr bytes.Buffer
 	uiCmd.Stdout = &uiOut
 	uiCmd.Stderr = &uiErr
@@ -1266,6 +1269,7 @@ func TestM0_ConcurrentWrapSingletonDaemonAndKillBroadcast(t *testing.T) {
 
 	// Retrieve UI launch token from unrelated caller (`mcp-guard ui`) and trigger POST /api/v1/kill.
 	uiCmd := exec.Command(binPath, "ui", "--state-dir", stateDir)
+	testutil.ConfigureNoWindowCmd(uiCmd)
 	var uiOut, uiErr bytes.Buffer
 	uiCmd.Stdout = &uiOut
 	uiCmd.Stderr = &uiErr
@@ -1402,6 +1406,7 @@ func TestM0_CLIKillSubcommandTiming(t *testing.T) {
 
 	killStart := time.Now()
 	killCmd := exec.Command(binPath, "kill", "--state-dir", stateDir)
+	testutil.ConfigureNoWindowCmd(killCmd)
 	var kOut, kErr bytes.Buffer
 	killCmd.Stdout = &kOut
 	killCmd.Stderr = &kErr

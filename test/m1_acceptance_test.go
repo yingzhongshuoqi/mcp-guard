@@ -182,6 +182,7 @@ OPENAI_API_KEY = %q
 
 	// 1. Terminal output via --home
 	termCmd := exec.Command(binPath, "scan", "--format", "terminal", "--home", tmpHome)
+	testutil.ConfigureNoWindowCmd(termCmd)
 	var termOut, termErr bytes.Buffer
 	termCmd.Stdout = &termOut
 	termCmd.Stderr = &termErr
@@ -208,6 +209,7 @@ OPENAI_API_KEY = %q
 
 	// 2. JSON output via --home
 	jsonCmd := exec.Command(binPath, "scan", "--format", "json", "--home", tmpHome)
+	testutil.ConfigureNoWindowCmd(jsonCmd)
 	var jsonOut, jsonErr bytes.Buffer
 	jsonCmd.Stdout = &jsonOut
 	jsonCmd.Stderr = &jsonErr
@@ -233,6 +235,7 @@ OPENAI_API_KEY = %q
 
 	// 3. --paths isolation (without --home): must scan ONLY the explicit path
 	pathsCmd := exec.Command(binPath, "scan", "--format", "json", "--paths", codexPath)
+	testutil.ConfigureNoWindowCmd(pathsCmd)
 	var pathsOut, pathsErr bytes.Buffer
 	pathsCmd.Stdout = &pathsOut
 	pathsCmd.Stderr = &pathsErr
@@ -321,6 +324,7 @@ servers:
 
 		// Promote via real CLI: mcp-guard trust pending_srv --tool calc_sum --state-dir <stateDir>
 		trustCmd := exec.Command(binPath, "trust", "pending_srv", "--tool", "calc_sum", "--state-dir", stateDir)
+		testutil.ConfigureNoWindowCmd(trustCmd)
 		var tOut, tErr bytes.Buffer
 		trustCmd.Stdout = &tOut
 		trustCmd.Stderr = &tErr
@@ -437,12 +441,14 @@ servers:
 
 		// trust without --force fails (exit 1)
 		noForce := exec.Command(binPath, "trust", "rug_stdio", "--state-dir", stateDir)
+		testutil.ConfigureNoWindowCmd(noForce)
 		if err := noForce.Run(); err == nil {
 			t.Fatalf("expected trust without --force on DRIFT_BLOCKED to fail")
 		}
 
 		// trust --force succeeds
 		withForce := exec.Command(binPath, "trust", "--force", "rug_stdio", "--state-dir", stateDir)
+		testutil.ConfigureNoWindowCmd(withForce)
 		if out, err := withForce.CombinedOutput(); err != nil {
 			t.Fatalf("trust --force failed: %v (%s)", err, string(out))
 		}

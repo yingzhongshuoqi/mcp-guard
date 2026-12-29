@@ -541,6 +541,7 @@ func main() {
 			t.Fatalf("write helper: %v", err)
 		}
 		buildCmd := exec.Command("go", "build", "-o", helperBin, helperSrc)
+		testutil.ConfigureNoWindowCmd(buildCmd)
 		if out, err := buildCmd.CombinedOutput(); err != nil {
 			t.Fatalf("build helper: %v\n%s", err, out)
 		}
@@ -670,7 +671,9 @@ func main() {
 		if err := os.WriteFile(helperSrc, []byte(src), 0o600); err != nil {
 			t.Fatalf("write helper: %v", err)
 		}
-		if out, err := exec.Command("go", "build", "-o", helperBin, helperSrc).CombinedOutput(); err != nil {
+		buildCmd := exec.Command("go", "build", "-o", helperBin, helperSrc)
+		testutil.ConfigureNoWindowCmd(buildCmd)
+		if out, err := buildCmd.CombinedOutput(); err != nil {
 			t.Fatalf("build helper: %v\n%s", err, out)
 		}
 
@@ -1007,6 +1010,7 @@ env = { GITHUB_TOKEN = "ghp_InlineTableToken12345" }
 		sumBefore := sha256.Sum256(sumBeforeBytes)
 
 		cmd := exec.Command(binPath, "scan", "--format", "json", "--paths", tomlPath)
+		testutil.ConfigureNoWindowCmd(cmd)
 		var out, errBuf bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = &errBuf
@@ -1079,18 +1083,21 @@ env = { GITHUB_TOKEN = "ghp_InlineTableToken12345" }
 
 		// 1. Flags AFTER <server_id>: trust t1
 		cmd1 := exec.Command(binPath, "trust", "srv_off", "--tool", "t1", "--state-dir", stateDir)
+		testutil.ConfigureNoWindowCmd(cmd1)
 		if out, err := cmd1.CombinedOutput(); err != nil {
 			t.Fatalf("trust flags-after failed: %v\n%s", err, out)
 		}
 
 		// 2. Flags BEFORE <server_id> with = syntax: attempt t2 without --force -> must fail
 		cmd2 := exec.Command(binPath, "trust", "--tool=t2", "--state-dir="+stateDir, "srv_off")
+		testutil.ConfigureNoWindowCmd(cmd2)
 		if out, err := cmd2.CombinedOutput(); err == nil {
 			t.Fatalf("expected failure trusting DRIFT_BLOCKED without --force, got: %s", out)
 		}
 
 		// 3. Flags mixed before & after with --force -> must succeed
 		cmd3 := exec.Command(binPath, "trust", "--force", "srv_off", "--tool", "t2", "--state-dir", stateDir)
+		testutil.ConfigureNoWindowCmd(cmd3)
 		if out, err := cmd3.CombinedOutput(); err != nil {
 			t.Fatalf("trust --force mixed flags failed: %v\n%s", err, out)
 		}

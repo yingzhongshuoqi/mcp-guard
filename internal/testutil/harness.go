@@ -89,6 +89,7 @@ func BuildCLI(t testing.TB) string {
 		outPath := filepath.Join(dir, binName)
 
 		cmd := exec.Command("go", "build", "-o", outPath, "./cmd/mcp-guard")
+		ConfigureNoWindowCmd(cmd)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		var out bytes.Buffer
@@ -183,6 +184,7 @@ func StartDaemonCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs .
 	args = append(args, extraArgs...)
 
 	cmd := exec.Command(binPath, args...)
+	ConfigureNoWindowCmd(cmd)
 	var outBuf, errBuf SyncBuffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -244,6 +246,7 @@ func StartProxyCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs ..
 	args = append(args, extraArgs...)
 
 	cmd := exec.Command(binPath, args...)
+	ConfigureNoWindowCmd(cmd)
 	var outBuf, errBuf SyncBuffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -300,6 +303,7 @@ func StartWrapCLI(t testing.TB, binPath string, wrapArgs []string, extraEnv []st
 	t.Helper()
 	args := append([]string{"wrap"}, wrapArgs...)
 	cmd := exec.Command(binPath, args...)
+	ConfigureNoWindowCmd(cmd)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}

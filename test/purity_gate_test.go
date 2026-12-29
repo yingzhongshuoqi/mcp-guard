@@ -33,6 +33,7 @@ var lightForbiddenExternalPrefixes = []string{
 func runGoList(t *testing.T, root string, format string, pkg string) []string {
 	t.Helper()
 	cmd := exec.Command("go", "list", "-f", format, pkg)
+	testutil.ConfigureNoWindowCmd(cmd)
 	cmd.Dir = root
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
@@ -67,6 +68,7 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 	// 1. ./cmd/mcp-guard/... may depend on modernc.org/sqlite, cel-go, and jsonschema/v6,
 	// but must NEVER depend on CGO SQLite (mattn/go-sqlite3), Docker SDK, or OTel SDKs.
 	cmdDepsCmd := exec.Command("go", "list", "-deps", "./cmd/mcp-guard/...")
+	testutil.ConfigureNoWindowCmd(cmdDepsCmd)
 	cmdDepsCmd.Dir = root
 	var cmdOut, cmdErr bytes.Buffer
 	cmdDepsCmd.Stdout = &cmdOut
@@ -81,16 +83,19 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 	}
 
 	// 2. Strict light packages must NEVER depend on internal/daemon, internal/store,
-	// or forbidden heavy packages (including cel-go and jsonschema), and must NEVER directly import "embed".
+	// internal/dockersandbox, or forbidden heavy packages (including cel-go and jsonschema),
+	// and must NEVER directly import "embed".
 	strictLightPkgs := []string{
 		"./internal/protocol",
 		"./internal/ipc",
 		"./internal/config",
 		"./internal/scanner",
+		"./internal/sandbox",
 	}
 	strictLightForbiddenDeps := append([]string{
 		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
 		"github.com/yingzhongshuoqi/mcp-guard/internal/store",
+		"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox",
 	}, lightForbiddenExternalPrefixes...)
 
 	for _, pkg := range strictLightPkgs {
@@ -109,8 +114,9 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		}
 	}
 
-	// 3. Policy and proxy packages may use cel-go and jsonschema/v6, but must NEVER depend on
-	// internal/daemon, internal/store, SQLite (modernc/mattn), database/sql, docker, otel, or direct "embed".
+	// 3. Policy and proxy packages may use cel-go and jsonschema/v6 (and proxy may use internal/sandbox),
+	// but must NEVER depend on internal/daemon, internal/store, internal/dockersandbox,
+	// SQLite (modernc/mattn), database/sql, docker, otel, or direct "embed".
 	policyProxyPkgs := []string{
 		"./internal/proxy",
 		"./internal/policy",
@@ -118,6 +124,7 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 	policyProxyForbiddenDeps := []string{
 		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
 		"github.com/yingzhongshuoqi/mcp-guard/internal/store",
+		"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox",
 		"modernc.org/sqlite",
 		"mattn/go-sqlite3",
 		"github.com/mattn/go-sqlite3",
@@ -148,6 +155,33 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		firstSeg, _, _ := strings.Cut(dep, "/")
 		if strings.Contains(firstSeg, ".") {
 			t.Fatalf("./internal/protocol must depend on stdlib only, found external dep %q", dep)
+		}
+	}
+
+	// 5. Exclusive importer boundaries for M2:
+	//    - internal/dockersandbox ONLY imported by internal/daemon (among internal/... and cmd/...).
+	//    - internal/store ONLY imported by internal/daemon among internal/... packages
+	//      (preserving cmd/mcp-guard offline `trust` fallback).
+	const (
+		daemonPkg        = "github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
+		storePkg         = "github.com/yingzhongshuoqi/mcp-guard/internal/store"
+		dockerSandboxPkg = "github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox"
+	)
+	allInternalPkgs := runGoList(t, root, "{{.ImportPath}}", "./internal/...")
+	allCmdPkgs := runGoList(t, root, "{{.ImportPath}}", "./cmd/...")
+	allCheckedPkgs := append(append([]string(nil), allInternalPkgs...), allCmdPkgs...)
+	for _, pkg := range allCheckedPkgs {
+		if pkg == "" {
+			continue
+		}
+		directImports := runGoList(t, root, "{{.Imports}}", pkg)
+		for _, imp := range directImports {
+			if imp == dockerSandboxPkg && pkg != daemonPkg {
+				t.Fatalf("package %s imports %s, which is exclusively allowed for %s", pkg, dockerSandboxPkg, daemonPkg)
+			}
+			if imp == storePkg && strings.HasPrefix(pkg, "github.com/yingzhongshuoqi/mcp-guard/internal/") && pkg != daemonPkg {
+				t.Fatalf("internal package %s imports %s, which is exclusively allowed for %s", pkg, storePkg, daemonPkg)
+			}
 		}
 	}
 }

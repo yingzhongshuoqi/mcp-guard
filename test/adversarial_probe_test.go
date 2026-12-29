@@ -616,6 +616,7 @@ func TestAdversarial_StateMachineAndInflightKillRace(t *testing.T) {
 
 	// Trigger `mcp-guard kill`
 	killCmd := exec.Command(binPath, "kill", "--state-dir", stateDir)
+	testutil.ConfigureNoWindowCmd(killCmd)
 	if out, kerr := killCmd.CombinedOutput(); kerr != nil {
 		t.Fatalf("kill failed: %v (%s)", kerr, out)
 	}
