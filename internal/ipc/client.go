@@ -22,6 +22,9 @@ const (
 	defaultDockerTimeoutMs = 60000
 )
 
+// ErrAuditUnavailable indicates the daemon audit ledger cannot persist records.
+var ErrAuditUnavailable = errors.New("ipc: audit ledger unavailable")
+
 // Client is a thread-safe line-JSON IPC client for communicating with the daemon.
 type Client struct {
 	conn     Conn
@@ -380,6 +383,15 @@ func (c *Client) SetSessionTaint(ctx context.Context, sessionID string, addFlags
 		return TaintState{}, fmt.Errorf("%w: missing taint_state in response", ErrProtocol)
 	}
 	return *resp.TaintState, nil
+}
+
+// RecordAudit submits an audit ledger record to the daemon over IPC.
+func (c *Client) RecordAudit(ctx context.Context, rec AuditRecord, sync bool) (*Response, error) {
+	return c.call(ctx, Request{
+		Op:        OpRecordAudit,
+		Audit:     &rec,
+		AuditSync: sync,
+	})
 }
 
 // Subscribe opens a dedicated event subscription channel to receive kill broadcasts

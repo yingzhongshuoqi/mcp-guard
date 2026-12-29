@@ -26,15 +26,18 @@ const (
 	OpExecDockerSandbox  = "exec_docker_sandbox"
 	OpGetSessionTaint    = "get_session_taint"
 	OpSetSessionTaint    = "set_session_taint"
+	OpRecordAudit        = "record_audit"
 
-	EventTypeEvent = "event"
-	EventKill      = "kill"
+	EventTypeEvent    = "event"
+	EventKill         = "kill"
+	EventTaintUpdated = "taint_updated"
 
 	CodePermissionDenied = "permission_denied"
 	CodeInvalidRequest   = "invalid_request"
 	CodeInternalError    = "internal_error"
 	CodeNotFound         = "not_found"
 	CodeConflict         = "conflict"
+	CodeAuditUnavailable = "audit_unavailable"
 )
 
 var (
@@ -126,6 +129,25 @@ type DockerExecResult struct {
 	DurationMs  int64  `json:"duration_ms"`
 }
 
+// AuditRecord represents an audit ledger entry submitted over IPC.
+type AuditRecord struct {
+	TimestampUTC      string `json:"timestamp_utc"`
+	TraceID           string `json:"trace_id"`
+	SpanID            string `json:"span_id"`
+	SessionID         string `json:"session_id"`
+	ServerID          string `json:"server_id"`
+	ToolName          string `json:"tool_name"`
+	ArgsSHA256        string `json:"args_sha256"`
+	Decision          string `json:"decision"`
+	ErrorCode         int    `json:"error_code,omitempty"`
+	RiskLevel         string `json:"risk_level"`
+	TaintFlags        uint32 `json:"taint_flags"`
+	LatencyUs         int64  `json:"latency_us"`
+	ClassifierTimeout bool   `json:"classifier_timeout,omitempty"`
+	OperationName     string `json:"operation_name,omitempty"`
+	ToolCallID        string `json:"tool_call_id,omitempty"`
+}
+
 // Request represents a line-JSON control-plane request sent over IPC.
 type Request struct {
 	ID              string              `json:"id"`
@@ -148,6 +170,8 @@ type Request struct {
 	HITLCard        *HITLCard           `json:"hitl_card,omitempty"`
 	TimeoutSec      int                 `json:"timeout_sec,omitempty"`
 	DockerRequest   *DockerExecRequest  `json:"docker_request,omitempty"`
+	Audit           *AuditRecord        `json:"audit,omitempty"`
+	AuditSync       bool                `json:"audit_sync,omitempty"`
 }
 
 // Response represents a line-JSON control-plane response returned by the daemon.
@@ -171,13 +195,17 @@ type Response struct {
 	EffectiveMaxCalls int               `json:"effective_max_calls,omitempty"`
 	TaintState        *TaintState       `json:"taint_state,omitempty"`
 	DockerResult      *DockerExecResult `json:"docker_result,omitempty"`
+	AuditSeq          int64             `json:"audit_seq,omitempty"`
+	AuditEntryHash    string            `json:"audit_entry_hash,omitempty"`
 }
 
 // Event represents an asynchronous push notification delivered on a subscribe connection.
 type Event struct {
-	Type   string `json:"type"`
-	Event  string `json:"event"`
-	Reason string `json:"reason,omitempty"`
+	Type       string      `json:"type"`
+	Event      string      `json:"event"`
+	Reason     string      `json:"reason,omitempty"`
+	SessionID  string      `json:"session_id,omitempty"`
+	TaintState *TaintState `json:"taint_state,omitempty"`
 }
 
 // RemoteError represents a structured error returned by the daemon in a Response.
@@ -200,10 +228,14 @@ func (e *RemoteError) Error() string {
 }
 
 func (e *RemoteError) Unwrap() error {
-	if e.Code == CodePermissionDenied {
+	switch e.Code {
+	case CodePermissionDenied:
 		return ErrPermissionDenied
+	case CodeAuditUnavailable:
+		return ErrAuditUnavailable
+	default:
+		return nil
 	}
-	return nil
 }
 
 // PeerCred captures OS-verified identity credentials for an IPC connection peer.

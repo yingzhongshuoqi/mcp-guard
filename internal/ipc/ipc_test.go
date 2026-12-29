@@ -500,6 +500,10 @@ func TestAcquireLockMutualExclusion(t *testing.T) {
 
 func TestEnsureDaemonSingletonRace(t *testing.T) {
 	t.Setenv(envTestHelper, "1")
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
 
 	stateDir := t.TempDir()
 	t.Cleanup(func() {
@@ -528,8 +532,9 @@ func TestEnsureDaemonSingletonRace(t *testing.T) {
 			defer cancel()
 
 			client, err := EnsureDaemon(ctx, EnsureOptions{
-				StateDir: stateDir,
-				Timeout:  3 * time.Second,
+				StateDir:   stateDir,
+				Executable: testExe,
+				Timeout:    3 * time.Second,
 			})
 			if err != nil {
 				errs[idx] = err
@@ -1490,5 +1495,25 @@ func TestRequestHITLAndDockerLongDeadlineBeyondDefaultTimeout(t *testing.T) {
 			t.Fatalf("RequestHITL took too long to respect caller cancellation: %s", elapsed)
 		}
 	})
+}
+
+func TestEnsureDaemonRefusesTestBinaryFallback(t *testing.T) {
+	stateDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_, err := EnsureDaemon(ctx, EnsureOptions{
+		StateDir: stateDir,
+		Timeout:  time.Second,
+	})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("expected ErrUnavailable, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "refusing to auto-launch daemon from Go test binary") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, daemonLogFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected daemon.log not to be created on refusal, statErr=%v", statErr)
+	}
 }
 

@@ -72,6 +72,9 @@ func EnsureDaemon(ctx context.Context, opts EnsureOptions) (*Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("resolve executable path: %w", err)
 		}
+		if isGoTestBinary(exe) {
+			return nil, fmt.Errorf("%w: refusing to auto-launch daemon from Go test binary %q", ErrUnavailable, exe)
+		}
 	}
 
 	args := []string{"daemon", "--state-dir", stateDir}
@@ -162,6 +165,11 @@ func EnsureDaemon(ctx context.Context, opts EnsureOptions) (*Client, error) {
 		lastErr = ErrTimeout
 	}
 	return nil, fmt.Errorf("%w: daemon did not become ready within %s: %v", ErrUnavailable, timeout, lastErr)
+}
+
+func isGoTestBinary(exe string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(exe)))
+	return strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
 }
 
 func tryDialAndPing(ctx context.Context, stateDir string) (*Client, error) {
