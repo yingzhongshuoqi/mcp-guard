@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
@@ -40,6 +41,7 @@ type Options struct {
 	WriteTokenFile  bool
 	MCPHandler      http.Handler
 	Store           *store.Store
+	DockerRunner    *dockersandbox.Runner
 	ShutdownTimeout time.Duration
 }
 
@@ -71,9 +73,17 @@ type Daemon struct {
 	subs  map[ipc.Conn]struct{}
 	trees map[int]ManagedTree
 
-	killed    atomic.Bool
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	hitl   *hitlBroker
+	taint  *taintTracker
+
+	dockerMu     sync.Mutex
+	dockerClient *dockersandbox.Client
+	dockerRunner *dockersandbox.Runner
+
+	shutdownCh chan struct{}
+	killed     atomic.Bool
+	closeOnce  sync.Once
+	wg         sync.WaitGroup
 }
 
 // New constructs a Daemon instance with a fresh 256-bit in-memory control token.
@@ -130,6 +140,10 @@ func New(opts Options) (*Daemon, error) {
 		conns:           make(map[ipc.Conn]struct{}),
 		subs:            make(map[ipc.Conn]struct{}),
 		trees:           make(map[int]ManagedTree),
+		hitl:            newHITLBroker(),
+		taint:           newTaintTracker(),
+		dockerRunner:    opts.DockerRunner,
+		shutdownCh:      make(chan struct{}),
 	}, nil
 }
 
@@ -268,7 +282,12 @@ func (d *Daemon) Close() error {
 		}
 		clear(d.conns)
 		clear(d.subs)
+		close(d.shutdownCh)
 		d.mu.Unlock()
+
+		if d.hitl != nil {
+			d.hitl.CancelAllKilled()
+		}
 
 		if httpSrv != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
@@ -290,6 +309,14 @@ func (d *Daemon) Close() error {
 		}
 
 		d.wg.Wait()
+
+		d.dockerMu.Lock()
+		dockerClient := d.dockerClient
+		d.dockerClient = nil
+		d.dockerMu.Unlock()
+		if dockerClient != nil {
+			_ = dockerClient.Close()
+		}
 
 		d.mu.Lock()
 		var storeToClose *store.Store
@@ -404,6 +431,10 @@ func (d *Daemon) TriggerKill(reason string) int {
 	}
 	d.mu.Unlock()
 
+	if d.hitl != nil {
+		d.hitl.CancelAllKilled()
+	}
+
 	var wg sync.WaitGroup
 
 	if len(subs) > 0 {
@@ -436,6 +467,7 @@ func (d *Daemon) TriggerKill(reason string) int {
 	}
 
 	wg.Wait()
+	d.revokeAllActiveLeases()
 	return len(trees)
 }
 
@@ -777,6 +809,149 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				ID:         req.ID,
 				OK:         true,
 				PinResults: toIPCPinRecords(pins),
+			})
+
+		case ipc.OpConsumeScopedLease:
+			if strings.TrimSpace(req.SessionID) == "" || strings.TrimSpace(req.ServerID) == "" || strings.TrimSpace(req.ToolName) == "" {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "session_id, server_id, and tool_name are required",
+				})
+				continue
+			}
+			consumed, leaseID, rem, err := d.ConsumeScopedLease(
+				context.Background(),
+				req.SessionID,
+				req.ServerID,
+				req.ToolName,
+				req.ArgScopeHash,
+				req.ResolvedPaths,
+				req.TaintEpoch,
+			)
+			if err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:             req.ID,
+				OK:             true,
+				Consumed:       consumed,
+				LeaseID:        leaseID,
+				RemainingCalls: rem,
+			})
+
+		case ipc.OpRequestHITL:
+			if req.HITLCard == nil || strings.TrimSpace(req.HITLCard.SessionID) == "" || strings.TrimSpace(req.HITLCard.ServerID) == "" || strings.TrimSpace(req.HITLCard.ToolName) == "" {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "hitl_card with session_id, server_id, and tool_name is required",
+				})
+				continue
+			}
+			resp, err := d.RequestHITL(context.Background(), *req.HITLCard, req.TimeoutSec)
+			if err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: err.Error(),
+				})
+				continue
+			}
+			resp.ID = req.ID
+			_ = writeIPCJSON(conn, resp)
+
+		case ipc.OpExecDockerSandbox:
+			if req.DockerRequest == nil || len(req.DockerRequest.Command) == 0 {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "docker_request with non-empty command is required",
+				})
+				continue
+			}
+			res, err := d.ExecDockerSandbox(context.Background(), req.SessionID, req.ServerID, *req.DockerRequest)
+			if err != nil {
+				code := ipc.CodeInternalError
+				killed := d.IsKilled()
+				if killed {
+					code = ipc.CodePermissionDenied
+				}
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:     req.ID,
+					OK:     false,
+					Code:   code,
+					Killed: killed,
+					Error:  err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:           req.ID,
+				OK:           true,
+				DockerResult: res,
+			})
+
+		case ipc.OpGetSessionTaint:
+			if strings.TrimSpace(req.SessionID) == "" {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "session_id is required",
+				})
+				continue
+			}
+			ts, err := d.GetSessionTaint(context.Background(), req.SessionID)
+			if err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:         req.ID,
+				OK:         true,
+				TaintState: &ts,
+			})
+
+		case ipc.OpSetSessionTaint:
+			if strings.TrimSpace(req.SessionID) == "" {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "session_id is required",
+				})
+				continue
+			}
+			ts, err := d.SetSessionTaint(context.Background(), req.SessionID, req.TaintFlags, req.ActiveTaints, req.TaintReason, req.ClearTaint)
+			if err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:         req.ID,
+				OK:         true,
+				TaintState: &ts,
 			})
 
 		default:

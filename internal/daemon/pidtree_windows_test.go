@@ -5,7 +5,10 @@ package daemon
 import (
 	"os"
 	"os/exec"
+	"syscall"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestWindowsProcessCreationTimeAndParentOrder(t *testing.T) {
@@ -17,6 +20,10 @@ func TestWindowsProcessCreationTimeAndParentOrder(t *testing.T) {
 
 	// Spawn a short-lived child process; its creation time must be >= parent's creation time.
 	cmd := exec.Command("cmd.exe", "/c", "ping", "-n", "3", "127.0.0.1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start child process: %v", err)
 	}

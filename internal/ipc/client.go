@@ -15,7 +15,11 @@ import (
 )
 
 const (
-	maxIPCFrameBytes = 1024 * 1024 // 1 MiB safety cap for control-plane line JSON
+	maxIPCFrameBytes       = 1024 * 1024 // 1 MiB safety cap for control-plane line JSON
+	defaultIPCTimeout      = 5 * time.Second
+	longOpTransportMargin  = 10 * time.Second
+	defaultHITLTimeoutSec  = 60
+	defaultDockerTimeoutMs = 60000
 )
 
 // Client is a thread-safe line-JSON IPC client for communicating with the daemon.
@@ -98,6 +102,11 @@ func (c *Client) genID() string {
 func (c *Client) call(ctx context.Context, req Request) (*Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultIPCTimeout)
+		defer cancel()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -267,6 +276,110 @@ func (c *Client) ListToolPins(ctx context.Context, serverID string) ([]PinRecord
 		return nil, err
 	}
 	return resp.PinResults, nil
+}
+
+// ConsumeScopedLease atomically consumes a single call from a matching scoped lease via the daemon.
+func (c *Client) ConsumeScopedLease(ctx context.Context, sessionID, serverID, toolName, argScopeHash string, resolvedPaths map[string][]string, taintEpoch int64) (consumed bool, leaseID string, remainingCalls int, err error) {
+	resp, err := c.call(ctx, Request{
+		Op:            OpConsumeScopedLease,
+		SessionID:     sessionID,
+		ServerID:      serverID,
+		ToolName:      toolName,
+		ArgScopeHash:  argScopeHash,
+		ResolvedPaths: resolvedPaths,
+		TaintEpoch:    taintEpoch,
+	})
+	if err != nil {
+		return false, "", 0, err
+	}
+	return resp.Consumed, resp.LeaseID, resp.RemainingCalls, nil
+}
+
+// RequestHITL submits an out-of-band human-in-the-loop approval request and waits for a decision.
+// It preserves any earlier caller deadline while ensuring the transport deadline accommodates
+// timeoutSec plus a transport margin so blocking HITL waits do not trip defaultIPCTimeout.
+func (c *Client) RequestHITL(ctx context.Context, card HITLCard, timeoutSec int) (*Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	effectiveSec := timeoutSec
+	if effectiveSec <= 0 {
+		effectiveSec = defaultHITLTimeoutSec
+	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(effectiveSec)*time.Second+longOpTransportMargin)
+	defer cancel()
+
+	return c.call(callCtx, Request{
+		Op:         OpRequestHITL,
+		SessionID:  card.SessionID,
+		ServerID:   card.ServerID,
+		ToolName:   card.ToolName,
+		HITLCard:   &card,
+		TimeoutSec: timeoutSec,
+	})
+}
+
+// ExecDockerSandbox dispatches a Layer 3 Docker sandbox execution workload to the daemon.
+// It preserves any earlier caller deadline while ensuring the transport deadline accommodates
+// req.TimeoutMs plus a container lifecycle margin.
+func (c *Client) ExecDockerSandbox(ctx context.Context, sessionID, serverID string, req DockerExecRequest) (*DockerExecResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	effectiveMs := req.TimeoutMs
+	if effectiveMs <= 0 {
+		effectiveMs = defaultDockerTimeoutMs
+	}
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(effectiveMs)*time.Millisecond+longOpTransportMargin)
+	defer cancel()
+
+	resp, err := c.call(callCtx, Request{
+		Op:            OpExecDockerSandbox,
+		SessionID:     sessionID,
+		ServerID:      serverID,
+		DockerRequest: &req,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.DockerResult == nil {
+		return nil, fmt.Errorf("%w: missing docker_result in response", ErrProtocol)
+	}
+	return resp.DockerResult, nil
+}
+
+// GetSessionTaint retrieves the current taint state for sessionID from the daemon.
+func (c *Client) GetSessionTaint(ctx context.Context, sessionID string) (TaintState, error) {
+	resp, err := c.call(ctx, Request{
+		Op:        OpGetSessionTaint,
+		SessionID: sessionID,
+	})
+	if err != nil {
+		return TaintState{}, err
+	}
+	if resp.TaintState == nil {
+		return TaintState{}, fmt.Errorf("%w: missing taint_state in response", ErrProtocol)
+	}
+	return *resp.TaintState, nil
+}
+
+// SetSessionTaint updates or clears taint flags for sessionID via the daemon.
+func (c *Client) SetSessionTaint(ctx context.Context, sessionID string, addFlags uint32, addTaints []string, reason string, clear bool) (TaintState, error) {
+	resp, err := c.call(ctx, Request{
+		Op:           OpSetSessionTaint,
+		SessionID:    sessionID,
+		TaintFlags:   addFlags,
+		ActiveTaints: addTaints,
+		TaintReason:  reason,
+		ClearTaint:   clear,
+	})
+	if err != nil {
+		return TaintState{}, err
+	}
+	if resp.TaintState == nil {
+		return TaintState{}, fmt.Errorf("%w: missing taint_state in response", ErrProtocol)
+	}
+	return *resp.TaintState, nil
 }
 
 // Subscribe opens a dedicated event subscription channel to receive kill broadcasts

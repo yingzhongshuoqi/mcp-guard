@@ -12,7 +12,10 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
 )
@@ -145,6 +148,18 @@ func (d *Daemon) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, "/api/v1/pins/"):
 		d.handlePinAction(w, r)
 
+	case r.URL.Path == "/api/v1/hitl/stream":
+		d.handleHITLStream(w, r)
+
+	case r.URL.Path == "/api/v1/hitl/pending":
+		d.handleHITLPending(w, r)
+
+	case strings.HasPrefix(r.URL.Path, "/api/v1/hitl/"):
+		d.handleHITLDecision(w, r)
+
+	case strings.HasPrefix(r.URL.Path, "/api/v1/sessions/"):
+		d.handleSessionTaint(w, r)
+
 	default:
 		http.NotFound(w, r)
 	}
@@ -274,6 +289,494 @@ func (d *Daemon) handlePinAction(w http.ResponseWriter, r *http.Request) {
 		"tool_name": toolName,
 		"updated":   updated,
 	})
+}
+
+func readStrictJSONObject(w http.ResponseWriter, r *http.Request, dst any) bool {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxAPIRequestBodyBytes+1))
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "failed to read request body",
+		})
+		return false
+	}
+	if len(rawBody) > maxAPIRequestBodyBytes {
+		writeJSONResponse(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": "request body too large",
+		})
+		return false
+	}
+	trimmedBody := bytes.TrimSpace(rawBody)
+	if len(trimmedBody) == 0 || trimmedBody[0] != '{' {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid json object body",
+		})
+		return false
+	}
+	if err := protocol.ValidateJSON(trimmedBody, protocol.DefaultMaxJSONDepth); err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+		})
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmedBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": fmt.Sprintf("invalid json body: %v", err),
+		})
+		return false
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "invalid trailing data in json body",
+		})
+		return false
+	}
+	return true
+}
+
+func parseLeaseScopeRaw(raw json.RawMessage) (map[string][]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("lease_scope must be a JSON object")
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+		return nil, fmt.Errorf("invalid lease_scope json: %w", err)
+	}
+	if len(rawMap) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string, len(rawMap))
+	for field, val := range rawMap {
+		if strings.TrimSpace(field) == "" {
+			return nil, errors.New("lease_scope field name cannot be empty")
+		}
+		switch typed := val.(type) {
+		case string:
+			if strings.TrimSpace(typed) == "" {
+				return nil, fmt.Errorf("lease_scope[%q] cannot be empty", field)
+			}
+			out[field] = []string{typed}
+		case []any:
+			if len(typed) == 0 {
+				return nil, fmt.Errorf("lease_scope[%q] array cannot be empty", field)
+			}
+			items := make([]string, 0, len(typed))
+			for idx, elem := range typed {
+				s, ok := elem.(string)
+				if !ok || strings.TrimSpace(s) == "" {
+					return nil, fmt.Errorf("lease_scope[%q][%d] must be a non-empty string", field, idx)
+				}
+				items = append(items, s)
+			}
+			out[field] = items
+		default:
+			return nil, fmt.Errorf("lease_scope[%q] must be a string or string array", field)
+		}
+	}
+	return out, nil
+}
+
+func (d *Daemon) handleHITLStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	flusher, _ := w.(http.Flusher)
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	initialCards, ch, unsub := d.hitl.Subscribe()
+	defer unsub()
+
+	_, _ = io.WriteString(w, ": connected\n\n")
+	for _, card := range initialCards {
+		data, err := json.Marshal(card)
+		if err != nil {
+			continue
+		}
+		_, _ = fmt.Fprintf(w, "event: hitl_request\ndata: %s\n\n", data)
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-d.shutdownCh:
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, ev.Data)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+func (d *Daemon) handleHITLPending(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pending := d.hitl.PendingCards()
+	if pending == nil {
+		pending = []ipc.HITLCard{}
+	}
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"pending": pending,
+	})
+}
+
+func (d *Daemon) handleHITLDecision(w http.ResponseWriter, r *http.Request) {
+	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/hitl/")
+	if !ok || !strings.HasSuffix(rest, "/decision") {
+		http.NotFound(w, r)
+		return
+	}
+	approvalID := strings.TrimSuffix(rest, "/decision")
+	if strings.Contains(approvalID, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	approvalID = strings.TrimSpace(approvalID)
+	if approvalID == "" {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "approval_id is required",
+		})
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Decision   string          `json:"decision"`
+		MaxCalls   int             `json:"max_calls"`
+		TTLSec     int             `json:"ttl_sec"`
+		LeaseScope json.RawMessage `json:"lease_scope"`
+	}
+	if !readStrictJSONObject(w, r, &req) {
+		return
+	}
+
+	switch req.Decision {
+	case "approve_once", "approve_lease", "deny":
+	default:
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": fmt.Sprintf("invalid decision %q: must be approve_once, approve_lease, or deny", req.Decision),
+		})
+		return
+	}
+
+	if req.Decision == "approve_lease" {
+		if req.MaxCalls <= 0 {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "max_calls must be > 0 for approve_lease",
+			})
+			return
+		}
+		if req.TTLSec < 0 {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "ttl_sec must be >= 0 for approve_lease",
+			})
+			return
+		}
+		if req.TTLSec == 0 {
+			req.TTLSec = defaultLeaseTTLSec
+		}
+	}
+
+	parsedScope, err := parseLeaseScopeRaw(req.LeaseScope)
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+		})
+		return
+	}
+
+	card, pendingEntry, found := d.hitl.beginResolve(approvalID)
+	if !found {
+		writeJSONResponse(w, http.StatusNotFound, map[string]any{
+			"error": fmt.Sprintf("hitl approval %q not found or already resolved", approvalID),
+		})
+		return
+	}
+
+	// Ensure pendingEntry is released if we return early with 4xx/5xx.
+	committed := false
+	defer func() {
+		if !committed {
+			d.hitl.abortResolve(pendingEntry)
+		}
+	}()
+
+	if req.Decision == "deny" {
+		res := hitlWaitResult{
+			Approved:          false,
+			Decision:          "deny",
+			EffectiveMaxCalls: 0,
+		}
+		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
+			writeJSONResponse(w, http.StatusNotFound, map[string]any{
+				"error": fmt.Sprintf("hitl approval %q already resolved", approvalID),
+			})
+			return
+		}
+		committed = true
+		writeJSONResponse(w, http.StatusOK, map[string]any{
+			"approval_id":         approvalID,
+			"decision":            "deny",
+			"effective_decision":  "deny",
+			"effective_max_calls": 0,
+			"lease_created":       false,
+		})
+		return
+	}
+
+	// Tainted clamp: any tainted session forces single-use approval and creates zero leases.
+	liveTaint := d.taint.Get(card.SessionID)
+	isTainted := !card.AllowMultiCallLease || len(card.ActiveTaints) > 0 ||
+		liveTaint.TaintFlags != 0 || len(liveTaint.ActiveTaints) > 0 || liveTaint.TaintEpoch > card.TaintEpoch
+	if isTainted && (req.Decision == "approve_lease" || req.MaxCalls > 1) {
+		res := hitlWaitResult{
+			Approved:          true,
+			Decision:          "approve_once",
+			EffectiveMaxCalls: 1,
+		}
+		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
+			writeJSONResponse(w, http.StatusNotFound, map[string]any{
+				"error": fmt.Sprintf("hitl approval %q already resolved", approvalID),
+			})
+			return
+		}
+		committed = true
+		writeJSONResponse(w, http.StatusOK, map[string]any{
+			"approval_id":           approvalID,
+			"decision":              "approve_once",
+			"effective_decision":    "approve_once",
+			"effective_max_calls":   1,
+			"lease_created":         false,
+			"clamped_to_single_use": true,
+		})
+		return
+	}
+
+	if req.Decision == "approve_once" || (req.Decision == "approve_lease" && req.MaxCalls == 1) {
+		effectiveDecision := req.Decision
+		res := hitlWaitResult{
+			Approved:          true,
+			Decision:          effectiveDecision,
+			EffectiveMaxCalls: 1,
+		}
+		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
+			writeJSONResponse(w, http.StatusNotFound, map[string]any{
+				"error": fmt.Sprintf("hitl approval %q already resolved", approvalID),
+			})
+			return
+		}
+		committed = true
+		respPayload := map[string]any{
+			"approval_id":         approvalID,
+			"decision":            effectiveDecision,
+			"effective_decision":  effectiveDecision,
+			"effective_max_calls": 1,
+			"lease_created":       false,
+		}
+		if req.Decision == "approve_lease" {
+			respPayload["remaining_calls"] = 0
+		}
+		writeJSONResponse(w, http.StatusOK, respPayload)
+		return
+	}
+
+	// Untainted approve_lease with max_calls > 1:
+	scopeMap := parsedScope
+	if len(scopeMap) == 0 {
+		if len(card.SuggestedLeaseScope) > 0 {
+			scopeMap = cloneScopeMap(card.SuggestedLeaseScope)
+		} else if len(card.NormalizedArgs.ResolvedPaths) > 0 {
+			scopeMap = cloneScopeMap(card.NormalizedArgs.ResolvedPaths)
+		} else {
+			scopeMap = map[string][]string{}
+		}
+	}
+
+	if err := d.validateLeaseScope(card, scopeMap); err != nil {
+		writeJSONResponse(w, http.StatusForbidden, map[string]any{
+			"error": err.Error(),
+		})
+		return
+	}
+
+	scopeDescJSON, argScopeHash, err := policy.CanonicalScopeDescriptor(scopeMap)
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+		})
+		return
+	}
+
+	st := d.getStore()
+	if st == nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": "lease store unavailable",
+		})
+		return
+	}
+
+	nowMs := time.Now().UnixMilli()
+	expiresAt := nowMs + int64(req.TTLSec)*1000
+	createdLease, err := st.CreateScopedLease(r.Context(), store.ScopedLease{
+		SessionID:         card.SessionID,
+		ServerID:          card.ServerID,
+		ToolName:          card.ToolName,
+		ArgScopeHash:      argScopeHash,
+		ScopeDescJSON:     scopeDescJSON,
+		TaintEpochAtIssue: card.TaintEpoch,
+		RemainingCalls:    req.MaxCalls - 1,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         nowMs,
+	})
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": fmt.Sprintf("create scoped lease: %v", err),
+		})
+		return
+	}
+
+	res := hitlWaitResult{
+		Approved:          true,
+		Decision:          "approve_lease",
+		EffectiveMaxCalls: req.MaxCalls,
+		LeaseID:           createdLease.LeaseID,
+		RemainingCalls:    createdLease.RemainingCalls,
+	}
+	if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
+		_, _ = st.RevokeSessionLeases(r.Context(), card.SessionID)
+		writeJSONResponse(w, http.StatusNotFound, map[string]any{
+			"error": fmt.Sprintf("hitl approval %q already resolved", approvalID),
+		})
+		return
+	}
+	committed = true
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"approval_id":         approvalID,
+		"decision":            "approve_lease",
+		"effective_decision":  "approve_lease",
+		"effective_max_calls": req.MaxCalls,
+		"lease_created":       true,
+		"lease_id":            createdLease.LeaseID,
+		"remaining_calls":     createdLease.RemainingCalls,
+		"expires_at":          createdLease.ExpiresAt,
+	})
+}
+
+func (d *Daemon) handleSessionTaint(w http.ResponseWriter, r *http.Request) {
+	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/sessions/")
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	var action string
+	var sessionID string
+	switch {
+	case strings.HasSuffix(rest, "/clear-taint"):
+		action = "clear"
+		sessionID = strings.TrimSuffix(rest, "/clear-taint")
+	case strings.HasSuffix(rest, "/taint"):
+		action = "set"
+		sessionID = strings.TrimSuffix(rest, "/taint")
+	default:
+		http.NotFound(w, r)
+		return
+	}
+
+	if strings.Contains(sessionID, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "session_id is required",
+		})
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if action == "clear" {
+		var req struct {
+			Reason  string `json:"reason"`
+			Confirm bool   `json:"confirm"`
+		}
+		if !readStrictJSONObject(w, r, &req) {
+			return
+		}
+		if !req.Confirm || strings.TrimSpace(req.Reason) == "" {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "clear-taint requires non-empty reason and confirm=true",
+			})
+			return
+		}
+		ts, err := d.SetSessionTaint(r.Context(), sessionID, 0, nil, req.Reason, true)
+		if err != nil {
+			writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+				"error": err.Error(),
+			})
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, ts)
+		return
+	}
+
+	var req struct {
+		TaintFlags   uint32   `json:"taint_flags"`
+		ActiveTaints []string `json:"active_taints"`
+		Reason       string   `json:"reason"`
+	}
+	if !readStrictJSONObject(w, r, &req) {
+		return
+	}
+	if req.TaintFlags == 0 && len(req.ActiveTaints) == 0 {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "taint requires taint_flags or active_taints",
+		})
+		return
+	}
+	ts, err := d.SetSessionTaint(r.Context(), sessionID, req.TaintFlags, req.ActiveTaints, req.Reason, false)
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": err.Error(),
+		})
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, ts)
 }
 
 func (d *Daemon) handleMCP(w http.ResponseWriter, r *http.Request) {

@@ -5,50 +5,138 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MCP-Guard Control Plane</title>
   <style>
+    :root {
+      color-scheme: light;
+    }
     body {
       font-family: system-ui, -apple-system, sans-serif;
-      max-width: 680px;
+      max-width: 920px;
       margin: 2rem auto;
       padding: 0 1rem;
       color: #111827;
       background: #f9fafb;
     }
-    .card {
+    .panel {
       background: #ffffff;
       border: 1px solid #e5e7eb;
       border-radius: 8px;
       padding: 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .header-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
     }
     .actions {
       display: flex;
       gap: 0.75rem;
-      margin: 1rem 0;
+      flex-wrap: wrap;
+      margin: 0.75rem 0;
     }
     button {
       padding: 0.5rem 0.9rem;
       border-radius: 6px;
       border: 1px solid #d1d5db;
       background: #ffffff;
+      color: #111827;
       cursor: pointer;
       font-weight: 600;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: #1d4ed8;
+      color: #ffffff;
+      border-color: #1e40af;
+    }
+    button.secondary {
+      background: #0f766e;
+      color: #ffffff;
+      border-color: #115e59;
     }
     button.danger {
       background: #dc2626;
       color: #ffffff;
       border-color: #b91c1c;
     }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      background: #e5e7eb;
+      color: #1f2937;
+    }
+    .badge.risk-high, .badge.risk-critical, .badge.tainted {
+      background: #fee2e2;
+      color: #991b1b;
+    }
+    .badge.stream-ok {
+      background: #dcfce7;
+      color: #166534;
+    }
+    .hitl-card {
+      border: 1px solid #d1d5db;
+      border-left: 4px solid #1d4ed8;
+      border-radius: 6px;
+      padding: 1rem;
+      margin-top: 0.75rem;
+      background: #fcfcfd;
+    }
+    .hitl-card.is-tainted {
+      border-left-color: #dc2626;
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: 160px 1fr;
+      gap: 0.35rem 0.75rem;
+      font-size: 0.9rem;
+      margin: 0.6rem 0;
+    }
+    .meta-label {
+      color: #4b5563;
+      font-weight: 600;
+    }
+    .meta-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      word-break: break-all;
+    }
+    .lease-controls {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-top: 0.5rem;
+      font-size: 0.875rem;
+    }
+    .lease-controls input {
+      width: 5.5rem;
+      padding: 0.35rem 0.45rem;
+      border: 1px solid #d1d5db;
+      border-radius: 4px;
+    }
     pre {
       background: #f3f4f6;
       padding: 0.75rem;
       border-radius: 6px;
       overflow-x: auto;
-      font-size: 0.875rem;
+      font-size: 0.85rem;
+      margin: 0.5rem 0 0 0;
     }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>MCP-Guard Control Plane</h1>
+  <div class="panel">
+    <div class="header-row">
+      <h1>MCP-Guard Control Plane</h1>
+      <span id="stream-status" class="badge">Stream: idle</span>
+    </div>
     <p id="token-status">Initializing control token...</p>
     <div class="actions">
       <button id="btn-health" type="button">Check Health</button>
@@ -56,6 +144,16 @@
     </div>
     <pre id="output">Ready.</pre>
   </div>
+
+  <div class="panel">
+    <div class="header-row">
+      <h2>Pending HITL Approvals</h2>
+      <span id="pending-count" class="badge">0 pending</span>
+    </div>
+    <p id="hitl-empty">No pending approval requests.</p>
+    <div id="hitl-list"></div>
+  </div>
+
   <script>
     (function () {
       var controlToken = "";
@@ -71,23 +169,272 @@
       }
 
       var statusEl = document.getElementById("token-status");
+      var streamEl = document.getElementById("stream-status");
       var outEl = document.getElementById("output");
+      var pendingCountEl = document.getElementById("pending-count");
+      var emptyEl = document.getElementById("hitl-empty");
+      var listEl = document.getElementById("hitl-list");
+
       statusEl.textContent = controlToken
         ? "Control token loaded in memory (fragment scrubbed from URL)."
         : "No control token provided in URL fragment.";
 
-      function authHeaders() {
-        var headers = { "Content-Type": "application/json" };
+      var pendingCards = new Map();
+
+      function authHeaders(includeContentType) {
+        var headers = {};
+        if (includeContentType) {
+          headers["Content-Type"] = "application/json";
+        }
         if (controlToken) {
           headers["Authorization"] = "Bearer " + controlToken;
         }
         return headers;
       }
 
+      function appendMetaRow(grid, labelText, valueText) {
+        var label = document.createElement("div");
+        label.className = "meta-label";
+        label.textContent = labelText;
+        var val = document.createElement("div");
+        val.className = "meta-value";
+        val.textContent = valueText;
+        grid.appendChild(label);
+        grid.appendChild(val);
+      }
+
+      function sendDecision(approvalId, payload) {
+        fetch("/api/v1/hitl/" + encodeURIComponent(approvalId) + "/decision", {
+          method: "POST",
+          headers: authHeaders(true),
+          body: JSON.stringify(payload)
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            outEl.textContent = resp.status + " " + body;
+            if (resp.ok) {
+              pendingCards.delete(approvalId);
+              renderPending();
+            }
+          });
+        }).catch(function (err) {
+          outEl.textContent = String(err);
+        });
+      }
+
+      function renderPending() {
+        while (listEl.firstChild) {
+          listEl.removeChild(listEl.firstChild);
+        }
+        var cards = Array.from(pendingCards.values());
+        pendingCountEl.textContent = cards.length + " pending";
+        emptyEl.style.display = cards.length === 0 ? "block" : "none";
+
+        cards.forEach(function (card) {
+          var box = document.createElement("div");
+          var taints = Array.isArray(card.active_taints) ? card.active_taints : [];
+          var isTainted = !card.allow_multi_call_lease || taints.length > 0;
+          box.className = isTainted ? "hitl-card is-tainted" : "hitl-card";
+
+          var header = document.createElement("div");
+          header.className = "header-row";
+
+          var title = document.createElement("strong");
+          title.textContent = (card.server_id || "") + " / " + (card.tool_name || "");
+          header.appendChild(title);
+
+          var riskBadge = document.createElement("span");
+          var riskLevel = String(card.risk_level || "unknown").toLowerCase();
+          riskBadge.className = "badge risk-" + riskLevel;
+          riskBadge.textContent = "risk: " + (card.risk_level || "unknown");
+          header.appendChild(riskBadge);
+
+          if (isTainted) {
+            var taintBadge = document.createElement("span");
+            taintBadge.className = "badge tainted";
+            taintBadge.textContent = "TAINTED: " + (taints.length > 0 ? taints.join(", ") : "single-use only");
+            header.appendChild(taintBadge);
+          }
+
+          box.appendChild(header);
+
+          var grid = document.createElement("div");
+          grid.className = "meta-grid";
+          appendMetaRow(grid, "Approval ID", String(card.approval_id || ""));
+          appendMetaRow(grid, "Session ID", String(card.session_id || ""));
+          appendMetaRow(grid, "Taint Epoch", String(card.taint_epoch != null ? card.taint_epoch : 0));
+          if (card.taint_reason) {
+            appendMetaRow(grid, "Taint Reason", String(card.taint_reason));
+          }
+          var norm = card.normalized_args || {};
+          if (norm.resolved_paths) {
+            appendMetaRow(grid, "Resolved Paths", JSON.stringify(norm.resolved_paths));
+          }
+          if (norm.content_bytes != null) {
+            appendMetaRow(grid, "Content Bytes", String(norm.content_bytes));
+          }
+          if (norm.content_sha256) {
+            appendMetaRow(grid, "Content SHA-256", String(norm.content_sha256));
+          }
+          if (norm.safe_summary) {
+            appendMetaRow(grid, "Safe Summary", JSON.stringify(norm.safe_summary));
+          }
+          if (card.suggested_lease_scope) {
+            appendMetaRow(grid, "Suggested Scope", JSON.stringify(card.suggested_lease_scope));
+          }
+          box.appendChild(grid);
+
+          var leaseRow = document.createElement("div");
+          leaseRow.className = "lease-controls";
+
+          var maxLabel = document.createElement("label");
+          maxLabel.textContent = "Max Calls ";
+          var maxInput = document.createElement("input");
+          maxInput.type = "number";
+          maxInput.min = "2";
+          maxInput.value = "3";
+          maxInput.disabled = !card.allow_multi_call_lease;
+          maxLabel.appendChild(maxInput);
+          leaseRow.appendChild(maxLabel);
+
+          var ttlLabel = document.createElement("label");
+          ttlLabel.textContent = "TTL (s) ";
+          var ttlInput = document.createElement("input");
+          ttlInput.type = "number";
+          ttlInput.min = "1";
+          ttlInput.value = "300";
+          ttlInput.disabled = !card.allow_multi_call_lease;
+          ttlLabel.appendChild(ttlInput);
+          leaseRow.appendChild(ttlLabel);
+          box.appendChild(leaseRow);
+
+          var btnRow = document.createElement("div");
+          btnRow.className = "actions";
+
+          var btnApproveOnce = document.createElement("button");
+          btnApproveOnce.type = "button";
+          btnApproveOnce.className = "primary";
+          btnApproveOnce.textContent = "Approve Once";
+          btnApproveOnce.addEventListener("click", function () {
+            sendDecision(card.approval_id, { decision: "approve_once" });
+          });
+
+          var btnApproveLease = document.createElement("button");
+          btnApproveLease.type = "button";
+          btnApproveLease.className = "secondary";
+          btnApproveLease.textContent = "Approve Lease";
+          btnApproveLease.disabled = !card.allow_multi_call_lease;
+          btnApproveLease.addEventListener("click", function () {
+            var maxCalls = parseInt(maxInput.value, 10) || 2;
+            var ttlSec = parseInt(ttlInput.value, 10) || 300;
+            var payload = {
+              decision: "approve_lease",
+              max_calls: maxCalls,
+              ttl_sec: ttlSec
+            };
+            if (card.suggested_lease_scope) {
+              payload.lease_scope = card.suggested_lease_scope;
+            }
+            sendDecision(card.approval_id, payload);
+          });
+
+          var btnDeny = document.createElement("button");
+          btnDeny.type = "button";
+          btnDeny.className = "danger";
+          btnDeny.textContent = "Deny";
+          btnDeny.addEventListener("click", function () {
+            sendDecision(card.approval_id, { decision: "deny" });
+          });
+
+          btnRow.appendChild(btnApproveOnce);
+          btnRow.appendChild(btnApproveLease);
+          btnRow.appendChild(btnDeny);
+          box.appendChild(btnRow);
+
+          listEl.appendChild(box);
+        });
+      }
+
+      function handleSSEBlock(block) {
+        var lines = block.split(/\r?\n/);
+        var eventType = "message";
+        var dataLines = [];
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i];
+          if (!line || line.charAt(0) === ":") {
+            continue;
+          }
+          if (line.indexOf("event:") === 0) {
+            eventType = line.slice("event:".length).trim();
+          } else if (line.indexOf("data:") === 0) {
+            dataLines.push(line.slice("data:".length).trim());
+          }
+        }
+        if (dataLines.length === 0) {
+          return;
+        }
+        var rawData = dataLines.join("\n");
+        try {
+          var payload = JSON.parse(rawData);
+          if (eventType === "hitl_request" && payload && payload.approval_id) {
+            pendingCards.set(payload.approval_id, payload);
+            renderPending();
+          } else if (eventType === "hitl_resolved" && payload && payload.approval_id) {
+            pendingCards.delete(payload.approval_id);
+            renderPending();
+          }
+        } catch (e) {
+          outEl.textContent = "SSE parse error: " + String(e);
+        }
+      }
+
+      function startHITLStream() {
+        if (!controlToken) {
+          streamEl.textContent = "Stream: missing token";
+          return;
+        }
+        streamEl.textContent = "Stream: connecting";
+        fetch("/api/v1/hitl/stream", {
+          method: "GET",
+          headers: authHeaders(false)
+        }).then(function (resp) {
+          if (!resp.ok || !resp.body) {
+            streamEl.textContent = "Stream: error " + resp.status;
+            return;
+          }
+          streamEl.className = "badge stream-ok";
+          streamEl.textContent = "Stream: connected";
+          var reader = resp.body.getReader();
+          var decoder = new TextDecoder("utf-8");
+          var buffer = "";
+
+          function pump() {
+            return reader.read().then(function (chunk) {
+              if (chunk.done) {
+                streamEl.className = "badge";
+                streamEl.textContent = "Stream: closed";
+                return;
+              }
+              buffer += decoder.decode(chunk.value, { stream: true });
+              var parts = buffer.split(/\r?\n\r?\n/);
+              buffer = parts.pop() || "";
+              for (var i = 0; i < parts.length; i++) {
+                handleSSEBlock(parts[i]);
+              }
+              return pump();
+            });
+          }
+          return pump();
+        }).catch(function (err) {
+          streamEl.className = "badge";
+          streamEl.textContent = "Stream: disconnected";
+          outEl.textContent = "Stream error: " + String(err);
+        });
+      }
+
       document.getElementById("btn-health").addEventListener("click", function () {
         fetch("/api/v1/health", {
           method: "GET",
-          headers: authHeaders()
+          headers: authHeaders(true)
         }).then(function (resp) {
           return resp.text().then(function (body) {
             outEl.textContent = resp.status + " " + body;
@@ -100,7 +447,7 @@
       document.getElementById("btn-kill").addEventListener("click", function () {
         fetch("/api/v1/kill", {
           method: "POST",
-          headers: authHeaders(),
+          headers: authHeaders(true),
           body: "{}"
         }).then(function (resp) {
           return resp.text().then(function (body) {
@@ -110,6 +457,9 @@
           outEl.textContent = String(err);
         });
       });
+
+      renderPending();
+      startHITLStream();
     })();
   </script>
 </body>

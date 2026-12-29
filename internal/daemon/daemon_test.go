@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +21,9 @@ import (
 	"time"
 
 	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
@@ -47,6 +51,7 @@ func runTestChildHelper() int {
 	// Spawn a grandchild helper process inheriting TCP dial & IPC state dir settings.
 	grandOut := os.Getenv(envHelperResultFile) + ".grand.pid"
 	cmd := exec.Command(os.Args[0])
+	configureNoWindowTestCmd(cmd)
 	env := make([]string, 0, len(os.Environ())+2)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, envHelperMode+"=") {
@@ -450,6 +455,7 @@ func TestDaemonGetUILaunchURLPIDTreeGate(t *testing.T) {
 	// with a running child + grandchild!
 	resPrefix := filepath.Join(t.TempDir(), "res")
 	cmd := exec.Command(os.Args[0])
+	configureNoWindowTestCmd(cmd)
 	cmd.Env = append(os.Environ(),
 		envHelperMode+"=child",
 		envHelperStateDir+"="+stateDir,
@@ -581,6 +587,7 @@ func TestDaemonKillSwitchProcessTreeAndSubscribers(t *testing.T) {
 
 	resPrefix := filepath.Join(t.TempDir(), "kill")
 	cmd := exec.Command(os.Args[0])
+	configureNoWindowTestCmd(cmd)
 	cmd.Env = append(os.Environ(),
 		envHelperMode+"=child",
 		envHelperTCPAddr+"="+obsLn.Addr().String(),
@@ -1405,5 +1412,789 @@ func TestDaemonHTTPPinsAPIAndSecurity(t *testing.T) {
 	}
 	if !foundRead {
 		t.Fatal("read_file not found in GET /api/v1/pins")
+	}
+}
+
+func readSSEEvent(t *testing.T, r *bufio.Reader, timeout time.Duration) (string, string) {
+	t.Helper()
+	type sseMsg struct {
+		ev   string
+		data string
+		err  error
+	}
+	ch := make(chan sseMsg, 1)
+	go func() {
+		var eventName string
+		var dataLines []string
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				ch <- sseMsg{err: err}
+				return
+			}
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				if len(dataLines) > 0 {
+					ch <- sseMsg{ev: eventName, data: strings.Join(dataLines, "\n")}
+					return
+				}
+				eventName = ""
+				continue
+			}
+			if strings.HasPrefix(trimmed, ":") {
+				continue
+			}
+			if after, ok := strings.CutPrefix(trimmed, "event:"); ok {
+				eventName = strings.TrimSpace(after)
+			} else if after, ok := strings.CutPrefix(trimmed, "data:"); ok {
+				dataLines = append(dataLines, strings.TrimSpace(after))
+			}
+		}
+	}()
+
+	select {
+	case m := <-ch:
+		if m.err != nil {
+			t.Fatalf("readSSEEvent: %v", m.err)
+		}
+		return m.ev, m.data
+	case <-time.After(timeout):
+		t.Fatalf("timed out waiting for SSE event after %s", timeout)
+		return "", ""
+	}
+}
+
+func TestDaemonHITLSSEStreamAndDecisionValidation(t *testing.T) {
+	wsRoot := filepath.Join(t.TempDir(), "workspace")
+	appDir := filepath.Join(wsRoot, "app")
+	subAllowed := filepath.Join(appDir, "src")
+	prefixSibling := filepath.Join(wsRoot, "app_secrets")
+
+	cfg := config.DefaultConfig()
+	cfg.Daemon.Listen = "127.0.0.1:0"
+	cfg.Security.AllowedWorkspaceRoots = []string{wsRoot}
+	cfg.Servers["fs"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{
+				Name:          "write_file",
+				RiskLevel:     "high",
+				RequireHitl:   true,
+				PathArgFields: []string{"path"},
+				PathPrefixes:  []string{appDir},
+			},
+		},
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "ledger.db")
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	d := startTestDaemon(t, Options{
+		Config:   cfg,
+		StateDir: t.TempDir(),
+		Store:    st,
+	})
+	token := extractTokenFromLaunchURL(t, d.LaunchURL())
+	baseURL := d.BaseURL()
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	doJSON := func(method, path string, headers map[string]string, body string) (*http.Response, []byte) {
+		t.Helper()
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, baseURL+path, reader)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, b
+	}
+
+	// 1. Auth & anti-CSRF checks on SSE stream and decision endpoints
+	r, _ := doJSON(http.MethodGet, "/api/v1/hitl/stream?token="+token, map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query token SSE status = %d, want 401", r.StatusCode)
+	}
+	r, _ = doJSON(http.MethodGet, "/api/v1/hitl/pending", nil, "")
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/v1/hitl/pending status = %d, want 401", r.StatusCode)
+	}
+	r, _ = doJSON(http.MethodPost, "/api/v1/hitl/missing/decision", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "text/plain",
+	}, `{"decision":"approve_once"}`)
+	if r.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain decision status = %d, want 415", r.StatusCode)
+	}
+	r, _ = doJSON(http.MethodPost, "/api/v1/hitl/missing/decision", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}, `{"decision":"approve_once"}`)
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown id decision status = %d, want 404", r.StatusCode)
+	}
+
+	// 2. Open SSE stream with Bearer header
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/api/v1/hitl/stream", nil)
+	if err != nil {
+		t.Fatalf("NewRequest SSE: %v", err)
+	}
+	sseReq.Header.Set("Authorization", "Bearer "+token)
+	sseClient := &http.Client{}
+	sseResp, err := sseClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("Do SSE: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", sseResp.StatusCode)
+	}
+	sseReader := bufio.NewReader(sseResp.Body)
+
+	// 3. Submit HITL card -> verify SSE hitl_request & /pending snapshot
+	targetFile := filepath.Join(subAllowed, "main.go")
+	card1 := ipc.HITLCard{
+		ApprovalID:          "hitl_test_1",
+		SessionID:           "sess-hitl",
+		ServerID:            "fs",
+		ToolName:            "write_file",
+		RiskLevel:           "high",
+		ActiveTaints:        []string{},
+		TaintEpoch:          0,
+		AllowMultiCallLease: true,
+		NormalizedArgs: ipc.HITLNormalizedArgs{
+			ResolvedPaths: map[string][]string{"path": {targetFile}},
+		},
+		SuggestedLeaseScope: map[string][]string{"path": {targetFile}},
+	}
+	type hitlOut struct {
+		resp *ipc.Response
+		err  error
+	}
+	resCh := make(chan hitlOut, 1)
+	go func() {
+		resp, reqErr := d.RequestHITL(context.Background(), card1, 15)
+		resCh <- hitlOut{resp: resp, err: reqErr}
+	}()
+
+	evName, evData := readSSEEvent(t, sseReader, 3*time.Second)
+	if evName != "hitl_request" {
+		t.Fatalf("SSE event = %q, want hitl_request (%s)", evName, evData)
+	}
+	var streamedCard ipc.HITLCard
+	if err := json.Unmarshal([]byte(evData), &streamedCard); err != nil {
+		t.Fatalf("unmarshal streamed card: %v", err)
+	}
+	if streamedCard.ApprovalID != card1.ApprovalID || streamedCard.ToolName != "write_file" {
+		t.Fatalf("unexpected streamedCard: %+v", streamedCard)
+	}
+
+	r, pendingBody := doJSON(http.MethodGet, "/api/v1/hitl/pending", map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusOK || !strings.Contains(string(pendingBody), card1.ApprovalID) {
+		t.Fatalf("GET /api/v1/hitl/pending status=%d body=%s", r.StatusCode, string(pendingBody))
+	}
+
+	// 4. Decision validation errors (400 / 403) MUST leave request pending
+	authJSON := map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"invalid decision", `{"decision":"allow_all"}`, http.StatusBadRequest},
+		{"empty body", ``, http.StatusBadRequest},
+		{"duplicate json keys", `{"decision":"deny","decision":"approve_once"}`, http.StatusBadRequest},
+		{"duplicate nested lease_scope keys", fmt.Sprintf(`{"decision":"approve_lease","max_calls":2,"lease_scope":{"path":[%q],"path":[%q]}}`, appDir, appDir), http.StatusBadRequest},
+		{"unknown json field", `{"decision":"approve_once","extra_unexpected_field":123}`, http.StatusBadRequest},
+		{"trailing json token", `{"decision":"approve_once"} {}`, http.StatusBadRequest},
+		{"lease zero max_calls", `{"decision":"approve_lease","max_calls":0}`, http.StatusBadRequest},
+		{"lease negative ttl", `{"decision":"approve_lease","max_calls":2,"ttl_sec":-1}`, http.StatusBadRequest},
+		{"scope escape workspace", fmt.Sprintf(`{"decision":"approve_lease","max_calls":3,"lease_scope":{"path":[%q]}}`, filepath.Join(t.TempDir(), "outside")), http.StatusForbidden},
+		{"scope prefix collision", fmt.Sprintf(`{"decision":"approve_lease","max_calls":3,"lease_scope":{"path":[%q]}}`, prefixSibling), http.StatusForbidden},
+	} {
+		r, b := doJSON(http.MethodPost, "/api/v1/hitl/"+card1.ApprovalID+"/decision", authJSON, tc.body)
+		if r.StatusCode != tc.want {
+			t.Fatalf("%s: status = %d, want %d (body=%s)", tc.name, r.StatusCode, tc.want, string(b))
+		}
+	}
+
+	// 5. Untainted approve_lease with max_calls=3 and directory scope (default ttl_sec=0 -> 300)
+	r, decBody := doJSON(http.MethodPost, "/api/v1/hitl/"+card1.ApprovalID+"/decision", authJSON,
+		fmt.Sprintf(`{"decision":"approve_lease","max_calls":3,"ttl_sec":0,"lease_scope":{"path":[%q]}}`, appDir))
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("approve_lease status = %d, want 200 (%s)", r.StatusCode, string(decBody))
+	}
+	var decResp struct {
+		EffectiveDecision string `json:"effective_decision"`
+		EffectiveMaxCalls int    `json:"effective_max_calls"`
+		LeaseCreated      bool   `json:"lease_created"`
+		LeaseID           string `json:"lease_id"`
+		RemainingCalls    int    `json:"remaining_calls"`
+	}
+	if err := json.Unmarshal(decBody, &decResp); err != nil {
+		t.Fatalf("unmarshal approve_lease resp: %v", err)
+	}
+	if decResp.EffectiveDecision != "approve_lease" || decResp.EffectiveMaxCalls != 3 || !decResp.LeaseCreated || decResp.LeaseID == "" || decResp.RemainingCalls != 2 {
+		t.Fatalf("unexpected approve_lease response: %+v", decResp)
+	}
+
+	// Verify waiter woke up approved
+	out := <-resCh
+	if out.err != nil || out.resp == nil || !out.resp.Approved || out.resp.Decision != "approve_lease" || out.resp.EffectiveMaxCalls != 3 {
+		t.Fatalf("waiter out = %+v, err=%v", out.resp, out.err)
+	}
+
+	// Verify SSE hitl_resolved emitted
+	evName, evData = readSSEEvent(t, sseReader, 3*time.Second)
+	if evName != "hitl_resolved" || !strings.Contains(evData, card1.ApprovalID) {
+		t.Fatalf("expected hitl_resolved for %s, got ev=%q data=%s", card1.ApprovalID, evName, evData)
+	}
+
+	// Re-submitting decision on already-resolved ID -> 404
+	r, _ = doJSON(http.MethodPost, "/api/v1/hitl/"+card1.ApprovalID+"/decision", authJSON, `{"decision":"approve_once"}`)
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("already-resolved decision status = %d, want 404", r.StatusCode)
+	}
+
+	// 6. Verify subsequent ConsumeScopedLease works via directory prefix fallback (2 remaining calls),
+	// misses prefix-collision sibling, and misses once exhausted.
+	ctx := context.Background()
+	otherInApp := filepath.Join(appDir, "README.md")
+	consumed, lid, rem, err := d.ConsumeScopedLease(ctx, "sess-hitl", "fs", "write_file", "different-exact-hash", map[string][]string{"path": {otherInApp}}, 0)
+	if err != nil || !consumed || lid != decResp.LeaseID || rem != 1 {
+		t.Fatalf("1st ConsumeScopedLease failed: consumed=%v lid=%q rem=%d err=%v", consumed, lid, rem, err)
+	}
+	// Prefix-collision sibling MUST miss
+	consumed, _, _, err = d.ConsumeScopedLease(ctx, "sess-hitl", "fs", "write_file", "other-hash", map[string][]string{"path": {filepath.Join(prefixSibling, ".env")}}, 0)
+	if err != nil || consumed {
+		t.Fatalf("prefix-collision path must NOT consume lease: consumed=%v err=%v", consumed, err)
+	}
+	// 2nd valid consumption -> remaining=0
+	consumed, lid, rem, err = d.ConsumeScopedLease(ctx, "sess-hitl", "fs", "write_file", "different-exact-hash", map[string][]string{"path": {otherInApp}}, 0)
+	if err != nil || !consumed || lid != decResp.LeaseID || rem != 0 {
+		t.Fatalf("2nd ConsumeScopedLease failed: consumed=%v lid=%q rem=%d err=%v", consumed, lid, rem, err)
+	}
+	// 3rd attempt -> exhausted
+	consumed, _, _, err = d.ConsumeScopedLease(ctx, "sess-hitl", "fs", "write_file", "different-exact-hash", map[string][]string{"path": {otherInApp}}, 0)
+	if err != nil || consumed {
+		t.Fatalf("expected exhausted lease miss: consumed=%v err=%v", consumed, err)
+	}
+
+	// 7. Untainted approve_lease with max_calls=1 inserts NO row in scoped_leases
+	leasesBefore, err := st.ListScopedLeases(ctx, "sess-hitl")
+	if err != nil {
+		t.Fatalf("ListScopedLeases: %v", err)
+	}
+	card2 := card1
+	card2.ApprovalID = "hitl_max1"
+	resCh2 := make(chan hitlOut, 1)
+	go func() {
+		resp, reqErr := d.RequestHITL(context.Background(), card2, 15)
+		resCh2 <- hitlOut{resp: resp, err: reqErr}
+	}()
+	_, _ = readSSEEvent(t, sseReader, 3*time.Second) // hitl_request
+	r, decBody = doJSON(http.MethodPost, "/api/v1/hitl/"+card2.ApprovalID+"/decision", authJSON, `{"decision":"approve_lease","max_calls":1}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("max_calls=1 approve_lease status = %d (%s)", r.StatusCode, string(decBody))
+	}
+	if !strings.Contains(string(decBody), `"lease_created":false`) {
+		t.Fatalf("expected lease_created:false for max_calls=1, got %s", string(decBody))
+	}
+	out2 := <-resCh2
+	if out2.err != nil || !out2.resp.Approved || out2.resp.EffectiveMaxCalls != 1 {
+		t.Fatalf("max_calls=1 waiter out=%+v err=%v", out2.resp, out2.err)
+	}
+	_, _ = readSSEEvent(t, sseReader, 3*time.Second) // hitl_resolved
+	leasesAfterMax1, err := st.ListScopedLeases(ctx, "sess-hitl")
+	if err != nil {
+		t.Fatalf("ListScopedLeases after max1: %v", err)
+	}
+	if len(leasesAfterMax1) != len(leasesBefore) {
+		t.Fatalf("max_calls=1 must insert NO lease row: before=%d after=%d", len(leasesBefore), len(leasesAfterMax1))
+	}
+
+	// 8. Tainted clamp: approve_lease with max_calls=5 on tainted card -> clamped_to_single_use: true, NO lease row
+	cardTainted := ipc.HITLCard{
+		ApprovalID:          "hitl_tainted",
+		SessionID:           "sess-tainted",
+		ServerID:            "fs",
+		ToolName:            "write_file",
+		RiskLevel:           "high",
+		ActiveTaints:        []string{"TAINT_UNTRUSTED_EXTERNAL"},
+		TaintEpoch:          1,
+		AllowMultiCallLease: false,
+		NormalizedArgs: ipc.HITLNormalizedArgs{
+			ResolvedPaths: map[string][]string{"path": {targetFile}},
+		},
+	}
+	resChT := make(chan hitlOut, 1)
+	go func() {
+		resp, reqErr := d.RequestHITL(context.Background(), cardTainted, 15)
+		resChT <- hitlOut{resp: resp, err: reqErr}
+	}()
+	_, _ = readSSEEvent(t, sseReader, 3*time.Second) // hitl_request
+	r, clampBody := doJSON(http.MethodPost, "/api/v1/hitl/"+cardTainted.ApprovalID+"/decision", authJSON, `{"decision":"approve_lease","max_calls":5,"ttl_sec":300}`)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("tainted clamp status = %d (%s)", r.StatusCode, string(clampBody))
+	}
+	var clampResp struct {
+		EffectiveDecision  string `json:"effective_decision"`
+		EffectiveMaxCalls  int    `json:"effective_max_calls"`
+		LeaseCreated       bool   `json:"lease_created"`
+		ClampedToSingleUse bool   `json:"clamped_to_single_use"`
+	}
+	if err := json.Unmarshal(clampBody, &clampResp); err != nil {
+		t.Fatalf("unmarshal clampResp: %v", err)
+	}
+	if clampResp.EffectiveDecision != "approve_once" || clampResp.EffectiveMaxCalls != 1 || clampResp.LeaseCreated || !clampResp.ClampedToSingleUse {
+		t.Fatalf("unexpected tainted clamp response: %+v", clampResp)
+	}
+	outT := <-resChT
+	if outT.err != nil || !outT.resp.Approved || outT.resp.Decision != "approve_once" || outT.resp.EffectiveMaxCalls != 1 {
+		t.Fatalf("tainted waiter out=%+v err=%v", outT.resp, outT.err)
+	}
+	taintedLeases, err := st.ListScopedLeases(ctx, "sess-tainted")
+	if err != nil || len(taintedLeases) != 0 {
+		t.Fatalf("tainted clamp must create 0 leases, got %d (err=%v)", len(taintedLeases), err)
+	}
+	_, _ = readSSEEvent(t, sseReader, 3*time.Second) // hitl_resolved
+
+	// 9. Explicit deny decision -> Approved=false, Decision="deny"
+	cardDeny := card1
+	cardDeny.ApprovalID = "hitl_deny"
+	resChDeny := make(chan hitlOut, 1)
+	go func() {
+		resp, reqErr := d.RequestHITL(context.Background(), cardDeny, 15)
+		resChDeny <- hitlOut{resp: resp, err: reqErr}
+	}()
+	_, _ = readSSEEvent(t, sseReader, 3*time.Second) // hitl_request
+	r, denyBody := doJSON(http.MethodPost, "/api/v1/hitl/"+cardDeny.ApprovalID+"/decision", authJSON, `{"decision":"deny"}`)
+	if r.StatusCode != http.StatusOK || !strings.Contains(string(denyBody), `"effective_decision":"deny"`) {
+		t.Fatalf("deny status=%d body=%s", r.StatusCode, string(denyBody))
+	}
+	outDeny := <-resChDeny
+	if outDeny.err != nil || outDeny.resp == nil || outDeny.resp.Approved || outDeny.resp.Decision != "deny" || outDeny.resp.EffectiveMaxCalls != 0 {
+		t.Fatalf("deny waiter out=%+v err=%v", outDeny.resp, outDeny.err)
+	}
+	_, _ = readSSEEvent(t, sseReader, 3*time.Second) // hitl_resolved
+
+	// 10. Timeout expiration -> Approved=false, Decision="timeout" and removed from pending
+	cardTimeout := card1
+	cardTimeout.ApprovalID = "hitl_timeout"
+	respTO, errTO := d.RequestHITL(context.Background(), cardTimeout, 1)
+	if errTO != nil || respTO == nil || respTO.Approved || respTO.Decision != "timeout" || respTO.EffectiveMaxCalls != 0 {
+		t.Fatalf("timeout RequestHITL resp=%+v err=%v", respTO, errTO)
+	}
+	_, _ = readSSEEvent(t, sseReader, 3*time.Second) // hitl_request
+	evTO, dataTO := readSSEEvent(t, sseReader, 3*time.Second)
+	if evTO != "hitl_resolved" || !strings.Contains(dataTO, `"timeout"`) {
+		t.Fatalf("expected timeout hitl_resolved, got ev=%q data=%s", evTO, dataTO)
+	}
+	r, pendingAfterTO := doJSON(http.MethodGet, "/api/v1/hitl/pending", map[string]string{
+		"Authorization": "Bearer " + token,
+	}, "")
+	if r.StatusCode != http.StatusOK || strings.Contains(string(pendingAfterTO), cardTimeout.ApprovalID) {
+		t.Fatalf("timed-out card still in pending: status=%d body=%s", r.StatusCode, string(pendingAfterTO))
+	}
+}
+
+func TestDaemonHITLKillSwitchAndFastCloseWithActiveSSE(t *testing.T) {
+	// 1. TriggerKill immediately wakes pending HITL waiters with Killed=true and revokes active leases.
+	dbPath := filepath.Join(t.TempDir(), "kill.db")
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wsRoot := filepath.Join(t.TempDir(), "workspace")
+	stateDir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Daemon.Listen = "127.0.0.1:0"
+	cfg.Security.AllowedWorkspaceRoots = []string{wsRoot}
+
+	d := startTestDaemon(t, Options{
+		Config:   cfg,
+		StateDir: stateDir,
+		Store:    st,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Seed an active lease that must be revoked on TriggerKill.
+	scopeDesc, scopeHash, err := policy.CanonicalScopeDescriptor(map[string][]string{"path": {wsRoot}})
+	if err != nil {
+		t.Fatalf("CanonicalScopeDescriptor: %v", err)
+	}
+	if _, err := st.CreateScopedLease(ctx, store.ScopedLease{
+		SessionID:         "sess-kill",
+		ServerID:          "fs",
+		ToolName:          "write_file",
+		ArgScopeHash:      scopeHash,
+		ScopeDescJSON:     scopeDesc,
+		TaintEpochAtIssue: 0,
+		RemainingCalls:    5,
+		ExpiresAt:         time.Now().Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("CreateScopedLease: %v", err)
+	}
+
+	ipcClient, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer func() { _ = ipcClient.Close() }()
+
+	type hitlRes struct {
+		resp *ipc.Response
+		err  error
+	}
+	waiterCh := make(chan hitlRes, 1)
+	go func() {
+		resp, reqErr := ipcClient.RequestHITL(ctx, ipc.HITLCard{
+			ApprovalID: "hitl_wait_kill",
+			SessionID:  "sess-kill",
+			ServerID:   "fs",
+			ToolName:   "write_file",
+			RiskLevel:  "critical",
+		}, 30)
+		waiterCh <- hitlRes{resp: resp, err: reqErr}
+	}()
+
+	// Wait until card appears in PendingCards.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(d.hitl.PendingCards()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for pending HITL card")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	killStart := time.Now()
+	d.TriggerKill("emergency_stop")
+
+	select {
+	case res := <-waiterCh:
+		if res.err != nil || res.resp == nil || res.resp.Approved || !res.resp.Killed || res.resp.Decision != "killed" {
+			t.Fatalf("expected killed HITL response, got resp=%+v err=%v", res.resp, res.err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("pending HITL waiter did not wake promptly after TriggerKill")
+	}
+	if elapsed := time.Since(killStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("TriggerKill wake took %s, expected fast wakeup", elapsed)
+	}
+
+	leases, err := st.ListScopedLeases(ctx, "sess-kill")
+	if err != nil || len(leases) != 1 || leases[0].RemainingCalls != 0 {
+		t.Fatalf("expected TriggerKill to revoke remaining_calls=0, got %+v err=%v", leases, err)
+	}
+
+	// 2. Fast Daemon.Close() with an active SSE client open (must NOT stall 2s ShutdownTimeout).
+	dSSE := startTestDaemon(t, Options{
+		StateDir:        t.TempDir(),
+		ListenAddr:      "127.0.0.1:0",
+		ShutdownTimeout: 2 * time.Second,
+	})
+	tok := extractTokenFromLaunchURL(t, dSSE.LaunchURL())
+	sseReq, _ := http.NewRequest(http.MethodGet, dSSE.BaseURL()+"/api/v1/hitl/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+tok)
+	sseResp, err := (&http.Client{}).Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect SSE: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+
+	closeStart := time.Now()
+	if err := dSSE.Close(); err != nil {
+		t.Fatalf("Daemon.Close with active SSE: %v", err)
+	}
+	if closeElapsed := time.Since(closeStart); closeElapsed > 500*time.Millisecond {
+		t.Fatalf("Daemon.Close stalled for %s with active SSE client", closeElapsed)
+	}
+}
+
+func TestDaemonSessionTaintAndM2IPCRoundtrips(t *testing.T) {
+	wsRoot := filepath.Join(t.TempDir(), "workspace")
+	dbPath := filepath.Join(t.TempDir(), "m2ipc.db")
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Mock Docker Engine HTTP server for ExecDockerSandbox roundtrip.
+	var capturedCreate dockersandbox.DockerCreatePayload
+	dockerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			_ = json.NewDecoder(r.Body).Decode(&capturedCreate)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"ctr_m2e_1"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/ctr_m2e_1/start":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/ctr_m2e_1/wait":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"StatusCode":0}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/containers/ctr_m2e_1/logs"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("docker ok\n"))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/containers/ctr_m2e_1"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer dockerSrv.Close()
+
+	dockerClient, err := dockersandbox.NewClient(dockerSrv.URL)
+	if err != nil {
+		t.Fatalf("dockersandbox.NewClient: %v", err)
+	}
+	defer func() { _ = dockerClient.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Daemon.Listen = "127.0.0.1:0"
+	cfg.Security.AllowedWorkspaceRoots = []string{wsRoot}
+	cfg.Servers["runner"] = config.ServerConfig{
+		Transport: "stdio",
+		Sandbox: config.SandboxConfig{
+			Mode: "docker",
+			DockerOptions: config.DockerOptionsConfig{
+				Image:     "busybox:latest",
+				Network:   "none",
+				PidsLimit: 32,
+				Memory:    "128m",
+			},
+		},
+	}
+
+	stateDir := t.TempDir()
+	d := startTestDaemon(t, Options{
+		Config:       cfg,
+		StateDir:     stateDir,
+		Store:        st,
+		DockerRunner: dockersandbox.NewRunner(dockerClient),
+	})
+	token := extractTokenFromLaunchURL(t, d.LaunchURL())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Seed a lease at taint_epoch=0
+	target := filepath.Join(wsRoot, "data.txt")
+	scopeDesc, scopeHash, err := policy.CanonicalScopeDescriptor(map[string][]string{"path": {target}})
+	if err != nil {
+		t.Fatalf("CanonicalScopeDescriptor: %v", err)
+	}
+	if _, err := st.CreateScopedLease(ctx, store.ScopedLease{
+		SessionID:         "sess-taint",
+		ServerID:          "fs",
+		ToolName:          "write_file",
+		ArgScopeHash:      scopeHash,
+		ScopeDescJSON:     scopeDesc,
+		TaintEpochAtIssue: 0,
+		RemainingCalls:    3,
+		ExpiresAt:         time.Now().Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("CreateScopedLease: %v", err)
+	}
+
+	client, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// 1. ConsumeScopedLease works at epoch 0
+	consumed, _, rem, err := client.ConsumeScopedLease(ctx, "sess-taint", "fs", "write_file", scopeHash, map[string][]string{"path": {target}}, 0)
+	if err != nil || !consumed || rem != 2 {
+		t.Fatalf("pre-taint ConsumeScopedLease: consumed=%v rem=%d err=%v", consumed, rem, err)
+	}
+
+	// 2. SetSessionTaint over IPC increments epoch and blocks lease consumption
+	ts, err := client.SetSessionTaint(ctx, "sess-taint", policy.TaintUntrustedExternal, nil, "untrusted\nfetch", false)
+	if err != nil || ts.TaintEpoch != 1 || ts.TaintFlags != policy.TaintUntrustedExternal || len(ts.ActiveTaints) != 1 {
+		t.Fatalf("SetSessionTaint: ts=%+v err=%v", ts, err)
+	}
+	if ts.TaintReason != "untrustedfetch" {
+		t.Fatalf("expected sanitized taint_reason, got %q", ts.TaintReason)
+	}
+	gotTS, err := client.GetSessionTaint(ctx, "sess-taint")
+	if err != nil || gotTS.TaintEpoch != 1 {
+		t.Fatalf("GetSessionTaint: got=%+v err=%v", gotTS, err)
+	}
+	consumed, _, _, err = client.ConsumeScopedLease(ctx, "sess-taint", "fs", "write_file", scopeHash, map[string][]string{"path": {target}}, 0)
+	if err != nil || consumed {
+		t.Fatalf("tainted session must NOT consume lease: consumed=%v err=%v", consumed, err)
+	}
+
+	// 3. HTTP /api/v1/sessions/{id}/clear-taint requires confirm=true & non-empty reason
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	postSession := func(path, body string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, d.BaseURL()+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, reqErr := httpClient.Do(req)
+		if reqErr != nil {
+			t.Fatalf("POST %s: %v", path, reqErr)
+		}
+		return resp
+	}
+	rBad := postSession("/api/v1/sessions/sess-taint/clear-taint", `{"reason":"ok","confirm":false}`)
+	_ = rBad.Body.Close()
+	if rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("clear-taint without confirm=true status = %d, want 400", rBad.StatusCode)
+	}
+	rBad2 := postSession("/api/v1/sessions/sess-taint/clear-taint", `{"reason":" ","confirm":true}`)
+	_ = rBad2.Body.Close()
+	if rBad2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("clear-taint with empty reason status = %d, want 400", rBad2.StatusCode)
+	}
+
+	rClear := postSession("/api/v1/sessions/sess-taint/clear-taint", `{"reason":"operator reviewed","confirm":true}`)
+	var clearedTS ipc.TaintState
+	_ = json.NewDecoder(rClear.Body).Decode(&clearedTS)
+	_ = rClear.Body.Close()
+	if rClear.StatusCode != http.StatusOK || clearedTS.TaintEpoch != 2 || clearedTS.TaintFlags != 0 || len(clearedTS.ActiveTaints) != 0 {
+		t.Fatalf("unexpected clear-taint response status=%d ts=%+v", rClear.StatusCode, clearedTS)
+	}
+
+	// Pre-taint lease (epoch=0) remains unusable after taint cleared (epoch=2)
+	consumed, _, _, err = client.ConsumeScopedLease(ctx, "sess-taint", "fs", "write_file", scopeHash, map[string][]string{"path": {target}}, 0)
+	if err != nil || consumed {
+		t.Fatalf("pre-taint lease must stay invalid after clear-taint: consumed=%v err=%v", consumed, err)
+	}
+
+	// 4. HTTP /api/v1/sessions/{id}/taint sets taint and increments epoch to 3
+	rSet := postSession("/api/v1/sessions/sess-taint/taint", `{"active_taints":["TAINT_SENSITIVE_READ"],"reason":"read secret"}`)
+	var setTS ipc.TaintState
+	_ = json.NewDecoder(rSet.Body).Decode(&setTS)
+	_ = rSet.Body.Close()
+	if rSet.StatusCode != http.StatusOK || setTS.TaintEpoch != 3 || len(setTS.ActiveTaints) != 1 {
+		t.Fatalf("unexpected HTTP set taint response status=%d ts=%+v", rSet.StatusCode, setTS)
+	}
+
+	// 5. ExecDockerSandbox over IPC uses server DockerOptions + AllowedWorkspaceRoots
+	dockerRes, err := client.ExecDockerSandbox(ctx, "sess-taint", "runner", ipc.DockerExecRequest{
+		Command: []string{"echo", "hello"},
+	})
+	if err != nil {
+		t.Fatalf("ExecDockerSandbox: %v", err)
+	}
+	if dockerRes.ExitCode != 0 || dockerRes.ContainerID != "ctr_m2e_1" || dockerRes.Stdout != "docker ok\n" {
+		t.Fatalf("unexpected dockerRes: %+v", dockerRes)
+	}
+	if capturedCreate.Image != "busybox:latest" || capturedCreate.HostConfig.PidsLimit != 32 || !capturedCreate.HostConfig.ReadonlyRootfs {
+		t.Fatalf("unexpected DockerCreatePayload: %+v", capturedCreate)
+	}
+
+	// 6. RequestHITL over IPC approve_once roundtrip
+	hitlDone := make(chan *ipc.Response, 1)
+	go func() {
+		resp, _ := client.RequestHITL(ctx, ipc.HITLCard{
+			ApprovalID: "hitl_ipc_1",
+			SessionID:  "sess-ipc",
+			ServerID:   "runner",
+			ToolName:   "echo",
+			RiskLevel:  "high",
+		}, 15)
+		hitlDone <- resp
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(d.hitl.PendingCards()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for hitl_ipc_1")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	decReq, _ := http.NewRequest(http.MethodPost, d.BaseURL()+"/api/v1/hitl/hitl_ipc_1/decision", strings.NewReader(`{"decision":"approve_once"}`))
+	decReq.Header.Set("Authorization", "Bearer "+token)
+	decReq.Header.Set("Content-Type", "application/json")
+	decResp, err := httpClient.Do(decReq)
+	if err != nil {
+		t.Fatalf("POST decision: %v", err)
+	}
+	_ = decResp.Body.Close()
+	if decResp.StatusCode != http.StatusOK {
+		t.Fatalf("decision status = %d, want 200", decResp.StatusCode)
+	}
+	ipcResp := <-hitlDone
+	if ipcResp == nil || !ipcResp.Approved || ipcResp.Decision != "approve_once" || ipcResp.EffectiveMaxCalls != 1 {
+		t.Fatalf("unexpected IPC RequestHITL resp: %+v", ipcResp)
+	}
+}
+
+func TestDaemonStaticHTMLAntiASI09Invariants(t *testing.T) {
+	d := startTestDaemon(t, Options{StateDir: t.TempDir()})
+	resp, err := http.Get(d.BaseURL() + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	}
+	html := string(bodyBytes)
+
+	required := []string{
+		"window.location.hash",
+		"history.replaceState",
+		"textContent",
+		"fetch(",
+		"Authorization",
+		"/api/v1/hitl/stream",
+		"allow_multi_call_lease",
+		"Approve Once",
+		"Approve Lease",
+		"Deny",
+		"Check Health",
+		"Trigger Kill Switch",
+		"/api/v1/kill",
+	}
+	for _, want := range required {
+		if !strings.Contains(html, want) {
+			t.Errorf("static/index.html missing required invariant %q", want)
+		}
+	}
+
+	forbidden := []string{
+		"innerHTML",
+		"outerHTML",
+		"insertAdjacentHTML",
+		"document.write",
+		"EventSource",
+		"https://",
+		"http://",
+	}
+	for _, bad := range forbidden {
+		if strings.Contains(html, bad) {
+			t.Errorf("static/index.html contains forbidden pattern %q", bad)
+		}
 	}
 }

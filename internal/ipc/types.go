@@ -18,9 +18,14 @@ const (
 	OpSubscribe         = "subscribe"
 	OpGetUILaunchURL    = "get_ui_launch_url"
 	OpKillAll           = "kill_all"
-	OpVerifyToolPin     = "verify_tool_pin"
-	OpTrustToolPin      = "trust_tool_pin"
-	OpListToolPins      = "list_tool_pins"
+	OpVerifyToolPin      = "verify_tool_pin"
+	OpTrustToolPin       = "trust_tool_pin"
+	OpListToolPins       = "list_tool_pins"
+	OpConsumeScopedLease = "consume_scoped_lease"
+	OpRequestHITL        = "request_hitl"
+	OpExecDockerSandbox  = "exec_docker_sandbox"
+	OpGetSessionTaint    = "get_session_taint"
+	OpSetSessionTaint    = "set_session_taint"
 
 	EventTypeEvent = "event"
 	EventKill      = "kill"
@@ -62,32 +67,110 @@ type PinRecord struct {
 	Drifted        bool   `json:"drifted,omitempty"`
 }
 
+// HITLNormalizedArgs describes sanitized tool call arguments displayed on an approval card.
+type HITLNormalizedArgs struct {
+	ResolvedPaths map[string][]string `json:"resolved_paths,omitempty"`
+	ContentBytes  *int                `json:"content_bytes,omitempty"`
+	ContentSHA256 string              `json:"content_sha256,omitempty"`
+	SafeSummary   map[string]string   `json:"safe_summary,omitempty"`
+}
+
+// HITLCard describes an out-of-band human-in-the-loop approval request payload.
+type HITLCard struct {
+	ApprovalID          string              `json:"approval_id"`
+	SessionID           string              `json:"session_id"`
+	ServerID            string              `json:"server_id"`
+	ToolName            string              `json:"tool_name"`
+	RiskLevel           string              `json:"risk_level"`
+	ActiveTaints        []string            `json:"active_taints"`
+	TaintEpoch          int64               `json:"taint_epoch"`
+	TaintReason         string              `json:"taint_reason,omitempty"`
+	AllowMultiCallLease bool                `json:"allow_multi_call_lease"`
+	NormalizedArgs      HITLNormalizedArgs  `json:"normalized_args"`
+	SuggestedLeaseScope map[string][]string `json:"suggested_lease_scope"`
+	CreatedAtMs         int64               `json:"created_at_ms"`
+	ExpiresAtMs         int64               `json:"expires_at_ms"`
+}
+
+// TaintState captures the current taint flags and monotonic taint epoch for a session.
+type TaintState struct {
+	SessionID    string   `json:"session_id"`
+	TaintFlags   uint32   `json:"taint_flags"`
+	ActiveTaints []string `json:"active_taints"`
+	TaintEpoch   int64    `json:"taint_epoch"`
+	TaintReason  string   `json:"taint_reason,omitempty"`
+}
+
+// DockerExecRequest describes a command workload to execute inside a Layer 3 Docker sandbox.
+type DockerExecRequest struct {
+	Image        string   `json:"image,omitempty"`
+	Command      []string `json:"command"`
+	Env          []string `json:"env,omitempty"`
+	WorkDir      string   `json:"work_dir,omitempty"`
+	AllowedRoots []string `json:"allowed_roots,omitempty"`
+	TimeoutMs    int      `json:"timeout_ms,omitempty"`
+	Network      string   `json:"network,omitempty"`
+	ReadOnlyRoot *bool    `json:"read_only_root,omitempty"`
+	MemoryMB     int      `json:"memory_mb,omitempty"`
+	Memory       string   `json:"memory,omitempty"`
+	PidsLimit    int      `json:"pids_limit,omitempty"`
+}
+
+// DockerExecResult captures the exit status and output of a Layer 3 Docker sandbox execution.
+type DockerExecResult struct {
+	ExitCode    int    `json:"exit_code"`
+	Stdout      string `json:"stdout"`
+	Stderr      string `json:"stderr"`
+	ContainerID string `json:"container_id,omitempty"`
+	TimedOut    bool   `json:"timed_out,omitempty"`
+	DurationMs  int64  `json:"duration_ms"`
+}
+
 // Request represents a line-JSON control-plane request sent over IPC.
 type Request struct {
-	ID              string           `json:"id"`
-	Op              string           `json:"op"`
-	PID             int              `json:"pid,omitempty"`
-	PGID            int              `json:"pgid,omitempty"`
-	ServerID        string           `json:"server_id,omitempty"`
-	SessionID       string           `json:"session_id,omitempty"`
-	ToolName        string           `json:"tool_name,omitempty"`
-	TrustOnFirstUse bool             `json:"trust_on_first_use,omitempty"`
-	Force           bool             `json:"force,omitempty"`
-	Pins            []PinVerifyInput `json:"pins,omitempty"`
+	ID              string              `json:"id"`
+	Op              string              `json:"op"`
+	PID             int                 `json:"pid,omitempty"`
+	PGID            int                 `json:"pgid,omitempty"`
+	ServerID        string              `json:"server_id,omitempty"`
+	SessionID       string              `json:"session_id,omitempty"`
+	ToolName        string              `json:"tool_name,omitempty"`
+	TrustOnFirstUse bool                `json:"trust_on_first_use,omitempty"`
+	Force           bool                `json:"force,omitempty"`
+	Pins            []PinVerifyInput    `json:"pins,omitempty"`
+	ArgScopeHash    string              `json:"arg_scope_hash,omitempty"`
+	ResolvedPaths   map[string][]string `json:"resolved_paths,omitempty"`
+	TaintEpoch      int64               `json:"taint_epoch,omitempty"`
+	TaintFlags      uint32              `json:"taint_flags,omitempty"`
+	ActiveTaints    []string            `json:"active_taints,omitempty"`
+	TaintReason     string              `json:"taint_reason,omitempty"`
+	ClearTaint      bool                `json:"clear_taint,omitempty"`
+	HITLCard        *HITLCard           `json:"hitl_card,omitempty"`
+	TimeoutSec      int                 `json:"timeout_sec,omitempty"`
+	DockerRequest   *DockerExecRequest  `json:"docker_request,omitempty"`
 }
 
 // Response represents a line-JSON control-plane response returned by the daemon.
 type Response struct {
-	ID              string      `json:"id"`
-	OK              bool        `json:"ok"`
-	Error           string      `json:"error,omitempty"`
-	Code            string      `json:"code,omitempty"`
-	LaunchURL       string      `json:"launch_url,omitempty"`
-	Killed          bool        `json:"killed,omitempty"`
-	TerminatedTrees int         `json:"terminated_trees,omitempty"`
-	DaemonPID       int         `json:"daemon_pid,omitempty"`
-	PinResults      []PinRecord `json:"pin_results,omitempty"`
-	UpdatedCount    int         `json:"updated_count,omitempty"`
+	ID                string            `json:"id"`
+	OK                bool              `json:"ok"`
+	Error             string            `json:"error,omitempty"`
+	Code              string            `json:"code,omitempty"`
+	LaunchURL         string            `json:"launch_url,omitempty"`
+	Killed            bool              `json:"killed,omitempty"`
+	TerminatedTrees   int               `json:"terminated_trees,omitempty"`
+	DaemonPID         int               `json:"daemon_pid,omitempty"`
+	PinResults        []PinRecord       `json:"pin_results,omitempty"`
+	UpdatedCount      int               `json:"updated_count,omitempty"`
+	Consumed          bool              `json:"consumed,omitempty"`
+	LeaseID           string            `json:"lease_id,omitempty"`
+	RemainingCalls    int               `json:"remaining_calls,omitempty"`
+	Approved          bool              `json:"approved,omitempty"`
+	Decision          string            `json:"decision,omitempty"`
+	ApprovalID        string            `json:"approval_id,omitempty"`
+	EffectiveMaxCalls int               `json:"effective_max_calls,omitempty"`
+	TaintState        *TaintState       `json:"taint_state,omitempty"`
+	DockerResult      *DockerExecResult `json:"docker_result,omitempty"`
 }
 
 // Event represents an asynchronous push notification delivered on a subscribe connection.

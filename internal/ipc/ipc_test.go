@@ -948,3 +948,547 @@ func TestPinIPCOpsSerializationAndClientMethods(t *testing.T) {
 	}
 }
 
+func TestM2IPCDTOJSONRoundTrip(t *testing.T) {
+	contentBytes := 256
+	readOnly := true
+	card := HITLCard{
+		ApprovalID:          "apr_123",
+		SessionID:           "sess_abc",
+		ServerID:            "fs",
+		ToolName:            "copy_file",
+		RiskLevel:           "high",
+		ActiveTaints:        []string{"TAINT_UNTRUSTED_EXTERNAL"},
+		TaintEpoch:          3,
+		TaintReason:         "external http read",
+		AllowMultiCallLease: false,
+		NormalizedArgs: HITLNormalizedArgs{
+			ResolvedPaths: map[string][]string{
+				"dst": {"/workspace/app/out.txt"},
+				"src": {"/workspace/app/in.txt"},
+			},
+			ContentBytes:  &contentBytes,
+			ContentSHA256: "deadbeef",
+			SafeSummary:   map[string]string{"mode": "overwrite"},
+		},
+		SuggestedLeaseScope: map[string][]string{
+			"src": {"/workspace/app"},
+		},
+		CreatedAtMs: 1700000000000,
+		ExpiresAtMs: 1700000060000,
+	}
+
+	req := Request{
+		ID:            "req-42",
+		Op:            OpRequestHITL,
+		SessionID:     "sess_abc",
+		ServerID:      "fs",
+		ToolName:      "copy_file",
+		ArgScopeHash:  "0123456789abcdef",
+		ResolvedPaths: map[string][]string{"src": {"/workspace/app/in.txt"}},
+		TaintEpoch:    3,
+		TaintFlags:    1,
+		ActiveTaints:  []string{"TAINT_UNTRUSTED_EXTERNAL"},
+		TaintReason:   "external http read",
+		ClearTaint:    true,
+		HITLCard:      &card,
+		TimeoutSec:    45,
+		DockerRequest: &DockerExecRequest{
+			Image:        "alpine:3.20",
+			Command:      []string{"sh", "-c", "echo ok"},
+			Env:          []string{"FOO=bar"},
+			WorkDir:      "/workspace",
+			AllowedRoots: []string{"/workspace"},
+			TimeoutMs:    7500,
+			Network:      "none",
+			ReadOnlyRoot: &readOnly,
+			MemoryMB:     256,
+			Memory:       "256m",
+			PidsLimit:    64,
+		},
+	}
+
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("Marshal Request: %v", err)
+	}
+	var rawReqMap map[string]any
+	if err := json.Unmarshal(rawReq, &rawReqMap); err != nil {
+		t.Fatalf("Unmarshal Request map: %v", err)
+	}
+	for _, key := range []string{
+		"arg_scope_hash", "resolved_paths", "taint_epoch", "taint_flags",
+		"active_taints", "taint_reason", "clear_taint", "hitl_card",
+		"timeout_sec", "docker_request",
+	} {
+		if _, ok := rawReqMap[key]; !ok {
+			t.Fatalf("expected JSON key %q in marshaled Request: %s", key, string(rawReq))
+		}
+	}
+
+	var decodedReq Request
+	if err := json.Unmarshal(rawReq, &decodedReq); err != nil {
+		t.Fatalf("Unmarshal Request: %v", err)
+	}
+	if decodedReq.HITLCard == nil || decodedReq.HITLCard.ApprovalID != card.ApprovalID {
+		t.Fatalf("HITLCard mismatch after roundtrip: %+v", decodedReq.HITLCard)
+	}
+	if decodedReq.HITLCard.NormalizedArgs.ContentBytes == nil || *decodedReq.HITLCard.NormalizedArgs.ContentBytes != 256 {
+		t.Fatalf("ContentBytes mismatch: %+v", decodedReq.HITLCard.NormalizedArgs)
+	}
+	if decodedReq.DockerRequest == nil || decodedReq.DockerRequest.ReadOnlyRoot == nil || !*decodedReq.DockerRequest.ReadOnlyRoot {
+		t.Fatalf("DockerRequest mismatch: %+v", decodedReq.DockerRequest)
+	}
+
+	resp := Response{
+		ID:                "req-42",
+		OK:                true,
+		Consumed:          true,
+		LeaseID:           "lease_xyz",
+		RemainingCalls:    4,
+		Approved:          true,
+		Decision:          "approve_lease",
+		ApprovalID:        "apr_123",
+		EffectiveMaxCalls: 5,
+		TaintState: &TaintState{
+			SessionID:    "sess_abc",
+			TaintFlags:   1,
+			ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
+			TaintEpoch:   3,
+			TaintReason:  "external http read",
+		},
+		DockerResult: &DockerExecResult{
+			ExitCode:    0,
+			Stdout:      "ok\n",
+			Stderr:      "",
+			ContainerID: "ctr_123",
+			TimedOut:    false,
+			DurationMs:  125,
+		},
+	}
+
+	rawResp, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("Marshal Response: %v", err)
+	}
+	var rawRespMap map[string]any
+	if err := json.Unmarshal(rawResp, &rawRespMap); err != nil {
+		t.Fatalf("Unmarshal Response map: %v", err)
+	}
+	for _, key := range []string{
+		"consumed", "lease_id", "remaining_calls", "approved", "decision",
+		"approval_id", "effective_max_calls", "taint_state", "docker_result",
+	} {
+		if _, ok := rawRespMap[key]; !ok {
+			t.Fatalf("expected JSON key %q in marshaled Response: %s", key, string(rawResp))
+		}
+	}
+
+	var decodedResp Response
+	if err := json.Unmarshal(rawResp, &decodedResp); err != nil {
+		t.Fatalf("Unmarshal Response: %v", err)
+	}
+	if !decodedResp.Consumed || decodedResp.LeaseID != "lease_xyz" || decodedResp.RemainingCalls != 4 {
+		t.Fatalf("lease response fields mismatch: %+v", decodedResp)
+	}
+	if !decodedResp.Approved || decodedResp.Decision != "approve_lease" || decodedResp.EffectiveMaxCalls != 5 {
+		t.Fatalf("HITL response fields mismatch: %+v", decodedResp)
+	}
+	if decodedResp.TaintState == nil || decodedResp.TaintState.TaintEpoch != 3 {
+		t.Fatalf("TaintState mismatch: %+v", decodedResp.TaintState)
+	}
+	if decodedResp.DockerResult == nil || decodedResp.DockerResult.ContainerID != "ctr_123" {
+		t.Fatalf("DockerResult mismatch: %+v", decodedResp.DockerResult)
+	}
+}
+
+func TestM2ClientServerRoundTrip(t *testing.T) {
+	stateDir := t.TempDir()
+	ln, err := Listen(stateDir)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		r := bufio.NewReader(conn)
+		for {
+			line, rerr := r.ReadBytes('\n')
+			if rerr != nil {
+				return
+			}
+			var req Request
+			if jerr := json.Unmarshal(line, &req); jerr != nil {
+				return
+			}
+
+			switch req.Op {
+			case OpConsumeScopedLease:
+				if req.SessionID == "sess-hit" && req.ArgScopeHash == "hash-1" && req.TaintEpoch == 0 {
+					_ = writeJSONLine(conn, Response{
+						ID:             req.ID,
+						OK:             true,
+						Consumed:       true,
+						LeaseID:        "lease_001",
+						RemainingCalls: 2,
+					})
+				} else {
+					_ = writeJSONLine(conn, Response{
+						ID:       req.ID,
+						OK:       true,
+						Consumed: false,
+					})
+				}
+
+			case OpGetSessionTaint:
+				_ = writeJSONLine(conn, Response{
+					ID: req.ID,
+					OK: true,
+					TaintState: &TaintState{
+						SessionID:    req.SessionID,
+						TaintFlags:   1,
+						ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
+						TaintEpoch:   2,
+						TaintReason:  "fetched external resource",
+					},
+				})
+
+			case OpSetSessionTaint:
+				if req.ClearTaint {
+					_ = writeJSONLine(conn, Response{
+						ID: req.ID,
+						OK: true,
+						TaintState: &TaintState{
+							SessionID:    req.SessionID,
+							TaintFlags:   0,
+							ActiveTaints: nil,
+							TaintEpoch:   3,
+						},
+					})
+				} else {
+					_ = writeJSONLine(conn, Response{
+						ID: req.ID,
+						OK: true,
+						TaintState: &TaintState{
+							SessionID:    req.SessionID,
+							TaintFlags:   req.TaintFlags,
+							ActiveTaints: req.ActiveTaints,
+							TaintEpoch:   2,
+							TaintReason:  req.TaintReason,
+						},
+					})
+				}
+
+			case OpRequestHITL:
+				if req.HITLCard == nil || req.TimeoutSec != 30 {
+					_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "invalid hitl payload"})
+					continue
+				}
+				approved := req.HITLCard.ToolName != "rm_rf"
+				decision := "approve_once"
+				maxCalls := 1
+				if !approved {
+					decision = "deny"
+					maxCalls = 0
+				}
+				_ = writeJSONLine(conn, Response{
+					ID:                req.ID,
+					OK:                true,
+					Approved:          approved,
+					Decision:          decision,
+					ApprovalID:        req.HITLCard.ApprovalID,
+					EffectiveMaxCalls: maxCalls,
+				})
+
+			case OpExecDockerSandbox:
+				if req.DockerRequest == nil || len(req.DockerRequest.Command) == 0 {
+					_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "missing docker command"})
+					continue
+				}
+				if req.DockerRequest.Image == "missing-result" {
+					_ = writeJSONLine(conn, Response{ID: req.ID, OK: true})
+					continue
+				}
+				_ = writeJSONLine(conn, Response{
+					ID: req.ID,
+					OK: true,
+					DockerResult: &DockerExecResult{
+						ExitCode:    0,
+						Stdout:      "hello sandbox\n",
+						Stderr:      "",
+						ContainerID: "ctr_abc",
+						DurationMs:  42,
+					},
+				})
+
+			default:
+				_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "unexpected op"})
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() {
+		_ = client.Close()
+		<-done
+	}()
+
+	consumed, leaseID, rem, err := client.ConsumeScopedLease(ctx, "sess-hit", "fs", "write_file", "hash-1", map[string][]string{"path": {"/workspace/a.txt"}}, 0)
+	if err != nil || !consumed || leaseID != "lease_001" || rem != 2 {
+		t.Fatalf("ConsumeScopedLease hit failed: consumed=%v leaseID=%q rem=%d err=%v", consumed, leaseID, rem, err)
+	}
+
+	consumed, leaseID, rem, err = client.ConsumeScopedLease(ctx, "sess-miss", "fs", "write_file", "hash-1", nil, 0)
+	if err != nil || consumed || leaseID != "" || rem != 0 {
+		t.Fatalf("ConsumeScopedLease miss failed: consumed=%v leaseID=%q rem=%d err=%v", consumed, leaseID, rem, err)
+	}
+
+	ts, err := client.SetSessionTaint(ctx, "sess-1", 1, []string{"TAINT_UNTRUSTED_EXTERNAL"}, "untrusted tool", false)
+	if err != nil || ts.TaintFlags != 1 || ts.TaintEpoch != 2 || ts.TaintReason != "untrusted tool" {
+		t.Fatalf("SetSessionTaint failed: ts=%+v err=%v", ts, err)
+	}
+
+	tsGet, err := client.GetSessionTaint(ctx, "sess-1")
+	if err != nil || tsGet.SessionID != "sess-1" || tsGet.TaintEpoch != 2 {
+		t.Fatalf("GetSessionTaint failed: ts=%+v err=%v", tsGet, err)
+	}
+
+	tsCleared, err := client.SetSessionTaint(ctx, "sess-1", 0, nil, "", true)
+	if err != nil || tsCleared.TaintFlags != 0 || tsCleared.TaintEpoch != 3 {
+		t.Fatalf("SetSessionTaint clear failed: ts=%+v err=%v", tsCleared, err)
+	}
+
+	hitlResp, err := client.RequestHITL(ctx, HITLCard{
+		ApprovalID: "apr_1",
+		SessionID:  "sess-1",
+		ServerID:   "fs",
+		ToolName:   "write_file",
+		RiskLevel:  "high",
+	}, 30)
+	if err != nil || !hitlResp.Approved || hitlResp.Decision != "approve_once" || hitlResp.EffectiveMaxCalls != 1 {
+		t.Fatalf("RequestHITL approve failed: resp=%+v err=%v", hitlResp, err)
+	}
+
+	denyResp, err := client.RequestHITL(ctx, HITLCard{
+		ApprovalID: "apr_2",
+		SessionID:  "sess-1",
+		ServerID:   "fs",
+		ToolName:   "rm_rf",
+		RiskLevel:  "critical",
+	}, 30)
+	if err != nil || denyResp.Approved || denyResp.Decision != "deny" {
+		t.Fatalf("RequestHITL deny failed: resp=%+v err=%v", denyResp, err)
+	}
+
+	dockerRes, err := client.ExecDockerSandbox(ctx, "sess-1", "runner", DockerExecRequest{
+		Image:     "alpine:3.20",
+		Command:   []string{"echo", "hello sandbox"},
+		TimeoutMs: 5000,
+	})
+	if err != nil || dockerRes.ExitCode != 0 || dockerRes.Stdout != "hello sandbox\n" || dockerRes.ContainerID != "ctr_abc" {
+		t.Fatalf("ExecDockerSandbox failed: res=%+v err=%v", dockerRes, err)
+	}
+
+	_, err = client.ExecDockerSandbox(ctx, "sess-1", "runner", DockerExecRequest{
+		Image:     "missing-result",
+		Command:   []string{"true"},
+		TimeoutMs: 2000,
+	})
+	if !errors.Is(err, ErrProtocol) {
+		t.Fatalf("expected ErrProtocol when docker_result missing, got %v", err)
+	}
+}
+
+func TestRequestHITLAndDockerLongDeadlineBeyondDefaultTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hitl_wait_exceeds_default_5s_ipc_timeout", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		ln, err := Listen(stateDir)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+
+			r := bufio.NewReader(conn)
+			line, rerr := r.ReadBytes('\n')
+			if rerr != nil {
+				return
+			}
+			var req Request
+			if jerr := json.Unmarshal(line, &req); jerr != nil {
+				return
+			}
+			// Sleep strictly longer than defaultIPCTimeout (5s), shorter than timeoutSec (6s) + margin.
+			time.Sleep(5200 * time.Millisecond)
+			_ = writeJSONLine(conn, Response{
+				ID:                req.ID,
+				OK:                true,
+				Approved:          true,
+				Decision:          "approve_once",
+				ApprovalID:        req.HITLCard.ApprovalID,
+				EffectiveMaxCalls: 1,
+			})
+		}()
+
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		client, err := Dial(dialCtx, stateDir)
+		dialCancel()
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer func() {
+			_ = client.Close()
+			<-done
+		}()
+
+		// Pass context.Background() (no outer deadline) so RequestHITL's timeoutSec + margin governs.
+		resp, err := client.RequestHITL(context.Background(), HITLCard{
+			ApprovalID: "apr_long",
+			SessionID:  "sess-long",
+			ServerID:   "fs",
+			ToolName:   "write_file",
+			RiskLevel:  "high",
+		}, 6)
+		if err != nil {
+			t.Fatalf("RequestHITL unexpectedly failed after >5s wait: %v", err)
+		}
+		if !resp.Approved || resp.ApprovalID != "apr_long" {
+			t.Fatalf("unexpected HITL response: %+v", resp)
+		}
+	})
+
+	t.Run("docker_wait_exceeds_default_5s_ipc_timeout", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		ln, err := Listen(stateDir)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+
+			r := bufio.NewReader(conn)
+			line, rerr := r.ReadBytes('\n')
+			if rerr != nil {
+				return
+			}
+			var req Request
+			if jerr := json.Unmarshal(line, &req); jerr != nil {
+				return
+			}
+			time.Sleep(5200 * time.Millisecond)
+			_ = writeJSONLine(conn, Response{
+				ID: req.ID,
+				OK: true,
+				DockerResult: &DockerExecResult{
+					ExitCode:   0,
+					Stdout:     "done",
+					DurationMs: 5200,
+				},
+			})
+		}()
+
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		client, err := Dial(dialCtx, stateDir)
+		dialCancel()
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer func() {
+			_ = client.Close()
+			<-done
+		}()
+
+		res, err := client.ExecDockerSandbox(context.Background(), "sess-long", "runner", DockerExecRequest{
+			Image:     "alpine:3.20",
+			Command:   []string{"sleep", "5"},
+			TimeoutMs: 6000,
+		})
+		if err != nil {
+			t.Fatalf("ExecDockerSandbox unexpectedly failed after >5s wait: %v", err)
+		}
+		if res.ExitCode != 0 || res.Stdout != "done" {
+			t.Fatalf("unexpected DockerExecResult: %+v", res)
+		}
+	})
+
+	t.Run("hitl_respects_earlier_caller_cancellation", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		ln, err := Listen(stateDir)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		accepted := make(chan Conn, 1)
+		go func() {
+			c, aerr := ln.Accept()
+			if aerr == nil {
+				accepted <- c
+			}
+		}()
+
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		client, err := Dial(dialCtx, stateDir)
+		dialCancel()
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		serverConn := <-accepted
+		defer func() { _ = serverConn.Close() }()
+
+		hitlCtx, hitlCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer hitlCancel()
+
+		start := time.Now()
+		_, err = client.RequestHITL(hitlCtx, HITLCard{
+			ApprovalID: "apr_cancel",
+			SessionID:  "sess-cancel",
+			ServerID:   "fs",
+			ToolName:   "write_file",
+			RiskLevel:  "high",
+		}, 60)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded when caller ctx expires early, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("RequestHITL took too long to respect caller cancellation: %s", elapsed)
+		}
+	})
+}
+
