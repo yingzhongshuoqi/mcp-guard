@@ -30,6 +30,12 @@
       flex-wrap: wrap;
       gap: 0.75rem;
     }
+    .header-controls {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
     .actions {
       display: flex;
       gap: 0.75rem;
@@ -44,6 +50,16 @@
       color: #111827;
       cursor: pointer;
       font-weight: 600;
+    }
+    button.lang-toggle {
+      padding: 0.3rem 0.65rem;
+      font-size: 0.8rem;
+      background: #f3f4f6;
+      border-color: #d1d5db;
+      color: #1f2937;
+    }
+    button.lang-toggle:hover {
+      background: #e5e7eb;
     }
     button:disabled {
       opacity: 0.45;
@@ -134,8 +150,11 @@
 <body>
   <div class="panel">
     <div class="header-row">
-      <h1>MCP-Guard Control Plane</h1>
-      <span id="stream-status" class="badge">Stream: idle</span>
+      <h1 id="title-control-plane">MCP-Guard Control Plane</h1>
+      <div class="header-controls">
+        <span id="stream-status" class="badge">Stream: idle</span>
+        <button id="btn-lang-toggle" class="lang-toggle" type="button" data-lang="en">中文 / EN</button>
+      </div>
     </div>
     <p id="token-status">Initializing control token...</p>
     <div class="actions">
@@ -147,7 +166,7 @@
 
   <div class="panel">
     <div class="header-row">
-      <h2>Pending HITL Approvals</h2>
+      <h2 id="heading-pending-hitl">Pending HITL Approvals</h2>
       <span id="pending-count" class="badge">0 pending</span>
     </div>
     <p id="hitl-empty">No pending approval requests.</p>
@@ -156,16 +175,16 @@
 
   <div class="panel">
     <div class="header-row">
-      <h2>Session Taint Control</h2>
+      <h2 id="heading-session-taint">Session Taint Control</h2>
     </div>
     <div class="lease-controls">
-      <label>Session ID <input id="taint-session-id" type="text" style="width: 14rem;" placeholder="session_id"></label>
+      <label><span id="label-taint-session-id">Session ID</span> <input id="taint-session-id" type="text" style="width: 14rem;" placeholder="session_id"></label>
       <button id="btn-inspect-taint" type="button">Inspect Taint</button>
     </div>
     <div id="taint-info"></div>
     <div class="lease-controls">
-      <label>Reason <input id="taint-clear-reason" type="text" style="width: 16rem;" placeholder="operator reviewed"></label>
-      <label><input id="taint-clear-confirm" type="checkbox"> Confirm clear taint</label>
+      <label><span id="label-taint-clear-reason">Reason</span> <input id="taint-clear-reason" type="text" style="width: 16rem;" placeholder="operator reviewed"></label>
+      <label><input id="taint-clear-confirm" type="checkbox"> <span id="label-taint-clear-confirm">Confirm clear taint</span></label>
       <button id="btn-clear-taint" class="danger" type="button">Clear Taint</button>
     </div>
     <pre id="taint-output">No session inspected.</pre>
@@ -173,6 +192,135 @@
 
   <script>
     (function () {
+      var LANG_STORAGE_KEY = "mcp_guard_lang";
+      var I18N = /*I18N_START*/{
+        "en": {
+          "pageTitle": "MCP-Guard Control Plane",
+          "headerTitle": "MCP-Guard Control Plane",
+          "langToggleTitle": "Switch to Chinese (切换到中文)",
+          "streamIdle": "Stream: idle",
+          "streamMissingToken": "Stream: missing token",
+          "streamConnecting": "Stream: connecting",
+          "streamConnected": "Stream: connected",
+          "streamClosed": "Stream: closed",
+          "streamDisconnected": "Stream: disconnected",
+          "streamErrorPrefix": "Stream: error ",
+          "tokenLoaded": "Control token loaded in memory (fragment scrubbed from URL).",
+          "tokenMissing": "No control token provided in URL fragment.",
+          "btnHealth": "Check Health",
+          "btnKill": "Trigger Kill Switch",
+          "outputReady": "Ready.",
+          "sseParseErrorPrefix": "SSE parse error: ",
+          "streamErrorDetailPrefix": "Stream error: ",
+          "headingPendingHitl": "Pending HITL Approvals",
+          "pendingCountSuffix": " pending",
+          "hitlEmpty": "No pending approval requests.",
+          "riskPrefix": "risk: ",
+          "taintedPrefix": "TAINTED: ",
+          "singleUseOnly": "single-use only",
+          "metaApprovalId": "Approval ID",
+          "metaSessionId": "Session ID",
+          "metaTaintEpoch": "Taint Epoch",
+          "metaTaintReason": "Taint Reason",
+          "metaResolvedPaths": "Resolved Paths",
+          "metaContentBytes": "Content Bytes",
+          "metaContentSha256": "Content SHA-256",
+          "metaSafeSummary": "Safe Summary",
+          "metaSuggestedScope": "Suggested Scope",
+          "metaTaintFlags": "Taint Flags",
+          "metaActiveTaints": "Active Taints",
+          "taintNone": "none",
+          "labelMaxCalls": "Max Calls ",
+          "labelTtlSec": "TTL (s) ",
+          "btnApproveOnce": "Approve Once",
+          "btnApproveLease": "Approve Lease",
+          "btnDeny": "Deny",
+          "headingSessionTaint": "Session Taint Control",
+          "labelSessionId": "Session ID",
+          "placeholderSessionId": "session_id",
+          "btnInspectTaint": "Inspect Taint",
+          "labelReason": "Reason",
+          "placeholderReason": "operator reviewed",
+          "labelConfirmClearTaint": "Confirm clear taint",
+          "btnClearTaint": "Clear Taint",
+          "taintOutputEmpty": "No session inspected.",
+          "taintSessionRequired": "Session ID is required."
+        },
+        "zh": {
+          "pageTitle": "MCP-Guard 控制面板",
+          "headerTitle": "MCP-Guard 控制面板",
+          "langToggleTitle": "切换到英文 (Switch to English)",
+          "streamIdle": "事件流：空闲",
+          "streamMissingToken": "事件流：缺少令牌",
+          "streamConnecting": "事件流：连接中",
+          "streamConnected": "事件流：已连接",
+          "streamClosed": "事件流：已关闭",
+          "streamDisconnected": "事件流：已断开",
+          "streamErrorPrefix": "事件流：错误 ",
+          "tokenLoaded": "控制令牌已加载至内存（已从 URL 片段中清除）。",
+          "tokenMissing": "URL 片段中未提供控制令牌。",
+          "btnHealth": "健康检查",
+          "btnKill": "触发紧急熔断",
+          "outputReady": "就绪。",
+          "sseParseErrorPrefix": "SSE 解析错误：",
+          "streamErrorDetailPrefix": "事件流错误：",
+          "headingPendingHitl": "待处理人工审批 (HITL)",
+          "pendingCountSuffix": " 项待审批",
+          "hitlEmpty": "暂无待审批请求。",
+          "riskPrefix": "风险：",
+          "taintedPrefix": "已污染 (TAINTED)：",
+          "singleUseOnly": "仅限单次授权",
+          "metaApprovalId": "审批 ID",
+          "metaSessionId": "会话 ID",
+          "metaTaintEpoch": "污点纪元",
+          "metaTaintReason": "污点原因",
+          "metaResolvedPaths": "解析路径",
+          "metaContentBytes": "内容字节数",
+          "metaContentSha256": "内容 SHA-256",
+          "metaSafeSummary": "安全摘要",
+          "metaSuggestedScope": "建议租约范围",
+          "metaTaintFlags": "污点标记",
+          "metaActiveTaints": "活跃污点",
+          "taintNone": "无",
+          "labelMaxCalls": "最大调用次数 ",
+          "labelTtlSec": "有效期 (秒) ",
+          "btnApproveOnce": "批准一次",
+          "btnApproveLease": "批准租约",
+          "btnDeny": "拒绝",
+          "headingSessionTaint": "会话污点控制",
+          "labelSessionId": "会话 ID",
+          "placeholderSessionId": "输入会话 ID",
+          "btnInspectTaint": "查看污点",
+          "labelReason": "清除原因",
+          "placeholderReason": "操作员已复核",
+          "labelConfirmClearTaint": "确认清除污点",
+          "btnClearTaint": "清除污点",
+          "taintOutputEmpty": "尚未查看任何会话。",
+          "taintSessionRequired": "请输入会话 ID。"
+        }
+      }/*I18N_END*/;
+
+      function detectInitialLang() {
+        try {
+          var saved = window.localStorage.getItem(LANG_STORAGE_KEY);
+          if (saved === "zh" || saved === "en") {
+            return saved;
+          }
+        } catch (e) {}
+        var navLang = "";
+        try {
+          navLang = String((window.navigator && window.navigator.language) || "");
+        } catch (e) {}
+        return /^zh/i.test(navLang) ? "zh" : "en";
+      }
+
+      var currentLang = detectInitialLang();
+
+      function t(key) {
+        var dict = I18N[currentLang] || I18N.en;
+        return Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : (I18N.en[key] || key);
+      }
+
       var controlToken = "";
       var hash = window.location.hash || "";
       if (hash.indexOf("#token=") === 0) {
@@ -185,18 +333,148 @@
         window.history.replaceState(null, "", "/");
       }
 
+      var titleControlPlaneEl = document.getElementById("title-control-plane");
+      var langToggleBtn = document.getElementById("btn-lang-toggle");
       var statusEl = document.getElementById("token-status");
       var streamEl = document.getElementById("stream-status");
+      var btnHealthEl = document.getElementById("btn-health");
+      var btnKillEl = document.getElementById("btn-kill");
       var outEl = document.getElementById("output");
+      var headingPendingHitlEl = document.getElementById("heading-pending-hitl");
       var pendingCountEl = document.getElementById("pending-count");
       var emptyEl = document.getElementById("hitl-empty");
       var listEl = document.getElementById("hitl-list");
-
-      statusEl.textContent = controlToken
-        ? "Control token loaded in memory (fragment scrubbed from URL)."
-        : "No control token provided in URL fragment.";
+      var headingSessionTaintEl = document.getElementById("heading-session-taint");
+      var labelTaintSessionIdEl = document.getElementById("label-taint-session-id");
+      var taintSessionInput = document.getElementById("taint-session-id");
+      var btnInspectTaintEl = document.getElementById("btn-inspect-taint");
+      var labelTaintClearReasonEl = document.getElementById("label-taint-clear-reason");
+      var taintClearReasonInput = document.getElementById("taint-clear-reason");
+      var labelTaintClearConfirmEl = document.getElementById("label-taint-clear-confirm");
+      var taintClearConfirmInput = document.getElementById("taint-clear-confirm");
+      var btnClearTaintEl = document.getElementById("btn-clear-taint");
+      var taintInfoEl = document.getElementById("taint-info");
+      var taintOutEl = document.getElementById("taint-output");
 
       var pendingCards = new Map();
+      var cardDrafts = new Map();
+      var streamState = { kind: "idle", code: null };
+      var outputState = { kind: "ready", detail: "" };
+      var taintOutputState = { kind: "empty", raw: "" };
+      var lastTaintState = null;
+
+      function renderStreamStatus() {
+        switch (streamState.kind) {
+          case "missing_token":
+            streamEl.className = "badge";
+            streamEl.textContent = t("streamMissingToken");
+            break;
+          case "connecting":
+            streamEl.className = "badge";
+            streamEl.textContent = t("streamConnecting");
+            break;
+          case "connected":
+            streamEl.className = "badge stream-ok";
+            streamEl.textContent = t("streamConnected");
+            break;
+          case "closed":
+            streamEl.className = "badge";
+            streamEl.textContent = t("streamClosed");
+            break;
+          case "disconnected":
+            streamEl.className = "badge";
+            streamEl.textContent = t("streamDisconnected");
+            break;
+          case "error":
+            streamEl.className = "badge";
+            streamEl.textContent = t("streamErrorPrefix") + String(streamState.code != null ? streamState.code : "");
+            break;
+          default:
+            streamEl.className = "badge";
+            streamEl.textContent = t("streamIdle");
+            break;
+        }
+      }
+
+      function setStreamState(kind, code) {
+        streamState = { kind: kind, code: code != null ? code : null };
+        renderStreamStatus();
+      }
+
+      function renderOutputState() {
+        if (outputState.kind === "ready") {
+          outEl.textContent = t("outputReady");
+        } else if (outputState.kind === "sse_parse_error") {
+          outEl.textContent = t("sseParseErrorPrefix") + outputState.detail;
+        } else if (outputState.kind === "stream_error") {
+          outEl.textContent = t("streamErrorDetailPrefix") + outputState.detail;
+        }
+      }
+
+      function setOutputLocalized(kind, detail) {
+        outputState = { kind: kind, detail: detail != null ? String(detail) : "" };
+        renderOutputState();
+      }
+
+      function setOutputRaw(text) {
+        outputState = { kind: "raw", detail: "" };
+        outEl.textContent = text;
+      }
+
+      function renderTaintOutputState() {
+        if (taintOutputState.kind === "empty") {
+          taintOutEl.textContent = t("taintOutputEmpty");
+        } else if (taintOutputState.kind === "required") {
+          taintOutEl.textContent = t("taintSessionRequired");
+        }
+      }
+
+      function setTaintOutputLocalized(kind) {
+        taintOutputState = { kind: kind, raw: "" };
+        renderTaintOutputState();
+      }
+
+      function setTaintOutputRaw(text) {
+        taintOutputState = { kind: "raw", raw: text };
+        taintOutEl.textContent = text;
+      }
+
+      function applyLanguage() {
+        document.documentElement.lang = currentLang;
+        document.title = t("pageTitle");
+        titleControlPlaneEl.textContent = t("headerTitle");
+        langToggleBtn.setAttribute("data-lang", currentLang);
+        langToggleBtn.title = t("langToggleTitle");
+        langToggleBtn.setAttribute("aria-label", t("langToggleTitle"));
+        statusEl.textContent = controlToken ? t("tokenLoaded") : t("tokenMissing");
+        btnHealthEl.textContent = t("btnHealth");
+        btnKillEl.textContent = t("btnKill");
+        headingPendingHitlEl.textContent = t("headingPendingHitl");
+        emptyEl.textContent = t("hitlEmpty");
+        headingSessionTaintEl.textContent = t("headingSessionTaint");
+        labelTaintSessionIdEl.textContent = t("labelSessionId");
+        taintSessionInput.placeholder = t("placeholderSessionId");
+        btnInspectTaintEl.textContent = t("btnInspectTaint");
+        labelTaintClearReasonEl.textContent = t("labelReason");
+        taintClearReasonInput.placeholder = t("placeholderReason");
+        labelTaintClearConfirmEl.textContent = t("labelConfirmClearTaint");
+        btnClearTaintEl.textContent = t("btnClearTaint");
+        renderStreamStatus();
+        renderOutputState();
+        renderTaintOutputState();
+        renderPending();
+        if (lastTaintState) {
+          renderTaintState(lastTaintState);
+        }
+      }
+
+      langToggleBtn.addEventListener("click", function () {
+        currentLang = currentLang === "zh" ? "en" : "zh";
+        try {
+          window.localStorage.setItem(LANG_STORAGE_KEY, currentLang);
+        } catch (e) {}
+        applyLanguage();
+      });
 
       function authHeaders(includeContentType) {
         var headers = {};
@@ -227,14 +505,15 @@
           body: JSON.stringify(payload)
         }).then(function (resp) {
           return resp.text().then(function (body) {
-            outEl.textContent = resp.status + " " + body;
+            setOutputRaw(resp.status + " " + body);
             if (resp.ok) {
               pendingCards.delete(approvalId);
+              cardDrafts.delete(approvalId);
               renderPending();
             }
           });
         }).catch(function (err) {
-          outEl.textContent = String(err);
+          setOutputRaw(String(err));
         });
       }
 
@@ -243,7 +522,7 @@
           listEl.removeChild(listEl.firstChild);
         }
         var cards = Array.from(pendingCards.values());
-        pendingCountEl.textContent = cards.length + " pending";
+        pendingCountEl.textContent = String(cards.length) + t("pendingCountSuffix");
         emptyEl.style.display = cards.length === 0 ? "block" : "none";
 
         cards.forEach(function (card) {
@@ -262,13 +541,13 @@
           var riskBadge = document.createElement("span");
           var riskLevel = String(card.risk_level || "unknown").toLowerCase();
           riskBadge.className = "badge risk-" + riskLevel;
-          riskBadge.textContent = "risk: " + (card.risk_level || "unknown");
+          riskBadge.textContent = t("riskPrefix") + (card.risk_level || "unknown");
           header.appendChild(riskBadge);
 
           if (isTainted) {
             var taintBadge = document.createElement("span");
             taintBadge.className = "badge tainted";
-            taintBadge.textContent = "TAINTED: " + (taints.length > 0 ? taints.join(", ") : "single-use only");
+            taintBadge.textContent = t("taintedPrefix") + (taints.length > 0 ? taints.join(", ") : t("singleUseOnly"));
             header.appendChild(taintBadge);
           }
 
@@ -276,50 +555,59 @@
 
           var grid = document.createElement("div");
           grid.className = "meta-grid";
-          appendMetaRow(grid, "Approval ID", String(card.approval_id || ""));
-          appendMetaRow(grid, "Session ID", String(card.session_id || ""));
-          appendMetaRow(grid, "Taint Epoch", String(card.taint_epoch != null ? card.taint_epoch : 0));
+          appendMetaRow(grid, t("metaApprovalId"), String(card.approval_id || ""));
+          appendMetaRow(grid, t("metaSessionId"), String(card.session_id || ""));
+          appendMetaRow(grid, t("metaTaintEpoch"), String(card.taint_epoch != null ? card.taint_epoch : 0));
           if (card.taint_reason) {
-            appendMetaRow(grid, "Taint Reason", String(card.taint_reason));
+            appendMetaRow(grid, t("metaTaintReason"), String(card.taint_reason));
           }
           var norm = card.normalized_args || {};
           if (norm.resolved_paths) {
-            appendMetaRow(grid, "Resolved Paths", JSON.stringify(norm.resolved_paths));
+            appendMetaRow(grid, t("metaResolvedPaths"), JSON.stringify(norm.resolved_paths));
           }
           if (norm.content_bytes != null) {
-            appendMetaRow(grid, "Content Bytes", String(norm.content_bytes));
+            appendMetaRow(grid, t("metaContentBytes"), String(norm.content_bytes));
           }
           if (norm.content_sha256) {
-            appendMetaRow(grid, "Content SHA-256", String(norm.content_sha256));
+            appendMetaRow(grid, t("metaContentSha256"), String(norm.content_sha256));
           }
           if (norm.safe_summary) {
-            appendMetaRow(grid, "Safe Summary", JSON.stringify(norm.safe_summary));
+            appendMetaRow(grid, t("metaSafeSummary"), JSON.stringify(norm.safe_summary));
           }
           if (card.suggested_lease_scope) {
-            appendMetaRow(grid, "Suggested Scope", JSON.stringify(card.suggested_lease_scope));
+            appendMetaRow(grid, t("metaSuggestedScope"), JSON.stringify(card.suggested_lease_scope));
           }
           box.appendChild(grid);
 
+          var draft = cardDrafts.get(card.approval_id) || { maxCalls: "3", ttlSec: "300" };
           var leaseRow = document.createElement("div");
           leaseRow.className = "lease-controls";
 
           var maxLabel = document.createElement("label");
-          maxLabel.textContent = "Max Calls ";
+          maxLabel.textContent = t("labelMaxCalls");
           var maxInput = document.createElement("input");
           maxInput.type = "number";
           maxInput.min = "2";
-          maxInput.value = "3";
+          maxInput.value = draft.maxCalls;
           maxInput.disabled = !card.allow_multi_call_lease;
+          maxInput.addEventListener("input", function () {
+            draft.maxCalls = maxInput.value;
+            cardDrafts.set(card.approval_id, draft);
+          });
           maxLabel.appendChild(maxInput);
           leaseRow.appendChild(maxLabel);
 
           var ttlLabel = document.createElement("label");
-          ttlLabel.textContent = "TTL (s) ";
+          ttlLabel.textContent = t("labelTtlSec");
           var ttlInput = document.createElement("input");
           ttlInput.type = "number";
           ttlInput.min = "1";
-          ttlInput.value = "300";
+          ttlInput.value = draft.ttlSec;
           ttlInput.disabled = !card.allow_multi_call_lease;
+          ttlInput.addEventListener("input", function () {
+            draft.ttlSec = ttlInput.value;
+            cardDrafts.set(card.approval_id, draft);
+          });
           ttlLabel.appendChild(ttlInput);
           leaseRow.appendChild(ttlLabel);
           box.appendChild(leaseRow);
@@ -330,7 +618,7 @@
           var btnApproveOnce = document.createElement("button");
           btnApproveOnce.type = "button";
           btnApproveOnce.className = "primary";
-          btnApproveOnce.textContent = "Approve Once";
+          btnApproveOnce.textContent = t("btnApproveOnce");
           btnApproveOnce.addEventListener("click", function () {
             sendDecision(card.approval_id, { decision: "approve_once" });
           });
@@ -338,7 +626,7 @@
           var btnApproveLease = document.createElement("button");
           btnApproveLease.type = "button";
           btnApproveLease.className = "secondary";
-          btnApproveLease.textContent = "Approve Lease";
+          btnApproveLease.textContent = t("btnApproveLease");
           btnApproveLease.disabled = !card.allow_multi_call_lease;
           btnApproveLease.addEventListener("click", function () {
             var maxCalls = parseInt(maxInput.value, 10) || 2;
@@ -357,7 +645,7 @@
           var btnDeny = document.createElement("button");
           btnDeny.type = "button";
           btnDeny.className = "danger";
-          btnDeny.textContent = "Deny";
+          btnDeny.textContent = t("btnDeny");
           btnDeny.addEventListener("click", function () {
             sendDecision(card.approval_id, { decision: "deny" });
           });
@@ -397,29 +685,29 @@
             renderPending();
           } else if (eventType === "hitl_resolved" && payload && payload.approval_id) {
             pendingCards.delete(payload.approval_id);
+            cardDrafts.delete(payload.approval_id);
             renderPending();
           }
         } catch (e) {
-          outEl.textContent = "SSE parse error: " + String(e);
+          setOutputLocalized("sse_parse_error", String(e));
         }
       }
 
       function startHITLStream() {
         if (!controlToken) {
-          streamEl.textContent = "Stream: missing token";
+          setStreamState("missing_token");
           return;
         }
-        streamEl.textContent = "Stream: connecting";
+        setStreamState("connecting");
         fetch("/api/v1/hitl/stream", {
           method: "GET",
           headers: authHeaders(false)
         }).then(function (resp) {
           if (!resp.ok || !resp.body) {
-            streamEl.textContent = "Stream: error " + resp.status;
+            setStreamState("error", resp.status);
             return;
           }
-          streamEl.className = "badge stream-ok";
-          streamEl.textContent = "Stream: connected";
+          setStreamState("connected");
           var reader = resp.body.getReader();
           var decoder = new TextDecoder("utf-8");
           var buffer = "";
@@ -427,8 +715,7 @@
           function pump() {
             return reader.read().then(function (chunk) {
               if (chunk.done) {
-                streamEl.className = "badge";
-                streamEl.textContent = "Stream: closed";
+                setStreamState("closed");
                 return;
               }
               buffer += decoder.decode(chunk.value, { stream: true });
@@ -442,46 +729,40 @@
           }
           return pump();
         }).catch(function (err) {
-          streamEl.className = "badge";
-          streamEl.textContent = "Stream: disconnected";
-          outEl.textContent = "Stream error: " + String(err);
+          setStreamState("disconnected");
+          setOutputLocalized("stream_error", String(err));
         });
       }
 
-      document.getElementById("btn-health").addEventListener("click", function () {
+      btnHealthEl.addEventListener("click", function () {
         fetch("/api/v1/health", {
           method: "GET",
           headers: authHeaders(true)
         }).then(function (resp) {
           return resp.text().then(function (body) {
-            outEl.textContent = resp.status + " " + body;
+            setOutputRaw(resp.status + " " + body);
           });
         }).catch(function (err) {
-          outEl.textContent = String(err);
+          setOutputRaw(String(err));
         });
       });
 
-      document.getElementById("btn-kill").addEventListener("click", function () {
+      btnKillEl.addEventListener("click", function () {
         fetch("/api/v1/kill", {
           method: "POST",
           headers: authHeaders(true),
           body: "{}"
         }).then(function (resp) {
           return resp.text().then(function (body) {
-            outEl.textContent = resp.status + " " + body;
+            setOutputRaw(resp.status + " " + body);
           });
         }).catch(function (err) {
-          outEl.textContent = String(err);
+          setOutputRaw(String(err));
         });
       });
 
-      var taintSessionInput = document.getElementById("taint-session-id");
-      var taintClearReasonInput = document.getElementById("taint-clear-reason");
-      var taintClearConfirmInput = document.getElementById("taint-clear-confirm");
-      var taintInfoEl = document.getElementById("taint-info");
-      var taintOutEl = document.getElementById("taint-output");
-
       function renderTaintState(ts) {
+        lastTaintState = ts;
         while (taintInfoEl.firstChild) {
           taintInfoEl.removeChild(taintInfoEl.firstChild);
         }
@@ -490,21 +771,21 @@
         }
         var grid = document.createElement("div");
         grid.className = "meta-grid";
-        appendMetaRow(grid, "Session ID", String(ts.session_id || ""));
-        appendMetaRow(grid, "Taint Flags", String(ts.taint_flags != null ? ts.taint_flags : 0));
-        appendMetaRow(grid, "Taint Epoch", String(ts.taint_epoch != null ? ts.taint_epoch : 0));
+        appendMetaRow(grid, t("metaSessionId"), String(ts.session_id || ""));
+        appendMetaRow(grid, t("metaTaintFlags"), String(ts.taint_flags != null ? ts.taint_flags : 0));
+        appendMetaRow(grid, t("metaTaintEpoch"), String(ts.taint_epoch != null ? ts.taint_epoch : 0));
         var active = Array.isArray(ts.active_taints) ? ts.active_taints : [];
-        appendMetaRow(grid, "Active Taints", active.length > 0 ? active.join(", ") : "none");
+        appendMetaRow(grid, t("metaActiveTaints"), active.length > 0 ? active.join(", ") : t("taintNone"));
         if (ts.taint_reason) {
-          appendMetaRow(grid, "Taint Reason", String(ts.taint_reason));
+          appendMetaRow(grid, t("metaTaintReason"), String(ts.taint_reason));
         }
         taintInfoEl.appendChild(grid);
       }
 
-      document.getElementById("btn-inspect-taint").addEventListener("click", function () {
+      btnInspectTaintEl.addEventListener("click", function () {
         var sid = String(taintSessionInput.value || "").trim();
         if (!sid) {
-          taintOutEl.textContent = "Session ID is required.";
+          setTaintOutputLocalized("required");
           return;
         }
         fetch("/api/v1/sessions/" + encodeURIComponent(sid) + "/taint", {
@@ -512,7 +793,7 @@
           headers: authHeaders(false)
         }).then(function (resp) {
           return resp.text().then(function (body) {
-            taintOutEl.textContent = resp.status + " " + body;
+            setTaintOutputRaw(resp.status + " " + body);
             if (resp.ok) {
               try {
                 renderTaintState(JSON.parse(body));
@@ -520,16 +801,16 @@
             }
           });
         }).catch(function (err) {
-          taintOutEl.textContent = String(err);
+          setTaintOutputRaw(String(err));
         });
       });
 
-      document.getElementById("btn-clear-taint").addEventListener("click", function () {
+      btnClearTaintEl.addEventListener("click", function () {
         var sid = String(taintSessionInput.value || "").trim();
         var reason = String(taintClearReasonInput.value || "").trim();
         var confirm = Boolean(taintClearConfirmInput.checked);
         if (!sid) {
-          taintOutEl.textContent = "Session ID is required.";
+          setTaintOutputLocalized("required");
           return;
         }
         fetch("/api/v1/sessions/" + encodeURIComponent(sid) + "/clear-taint", {
@@ -538,7 +819,7 @@
           body: JSON.stringify({ reason: reason, confirm: confirm })
         }).then(function (resp) {
           return resp.text().then(function (body) {
-            taintOutEl.textContent = resp.status + " " + body;
+            setTaintOutputRaw(resp.status + " " + body);
             if (resp.ok) {
               try {
                 renderTaintState(JSON.parse(body));
@@ -546,11 +827,11 @@
             }
           });
         }).catch(function (err) {
-          taintOutEl.textContent = String(err);
+          setTaintOutputRaw(String(err));
         });
       });
 
-      renderPending();
+      applyLanguage();
       startHITLStream();
     })();
   </script>
