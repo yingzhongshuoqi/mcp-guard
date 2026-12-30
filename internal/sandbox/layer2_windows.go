@@ -353,7 +353,7 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 	if opts.Layer2.enabled() && (opts.Layer2.WriteTokenFile || opts.Layer2.RequireDirIsolation) {
 		tok, terr := createRestrictedPrimaryToken()
 		if terr != nil {
-			fmt.Fprintf(stderrOut, "mcp-guard sandbox: warning: restricted token unavailable (%v); falling back to standard Launch\n", terr)
+			fmt.Fprintf(stderrOut, "wardcage sandbox: warning: restricted token unavailable (%v); falling back to standard Launch\n", terr)
 		} else {
 			cerr := windows.CreateProcessAsUser(
 				tok,
@@ -372,7 +372,7 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 			if cerr == nil {
 				launched = true
 			} else {
-				fmt.Fprintf(stderrOut, "mcp-guard sandbox: warning: CreateProcessAsUser failed (%v); falling back to CreateProcessW\n", cerr)
+				fmt.Fprintf(stderrOut, "wardcage sandbox: warning: CreateProcessAsUser failed (%v); falling back to CreateProcessW\n", cerr)
 			}
 		}
 	}
@@ -454,7 +454,7 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 
 		if aerr := windows.AssignProcessToJobObject(job, pi.Process); aerr != nil {
 			_ = windows.CloseHandle(job)
-			fmt.Fprintf(stderrOut, "mcp-guard sandbox: warning: AssignProcessToJobObject failed (%v); continuing without job limits\n", aerr)
+			fmt.Fprintf(stderrOut, "wardcage sandbox: warning: AssignProcessToJobObject failed (%v); continuing without job limits\n", aerr)
 		} else {
 			jobHandle = job
 		}

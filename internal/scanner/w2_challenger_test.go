@@ -132,7 +132,7 @@ command = "python" # no args key
 	// Wrap once
 	wrap1, err := WrapConfig(WrapConfigOptions{
 		Path:       tomlPath,
-		BinaryPath: `C:\Program Files\mcp-guard\mcp-guard.exe`,
+		BinaryPath: `C:\Program Files\wardcage\wardcage.exe`,
 	})
 	if err != nil {
 		t.Fatalf("WrapConfig(1): %v", err)
@@ -144,7 +144,7 @@ command = "python" # no args key
 	// Wrap second time -> MUST be idempotent
 	wrap2, err := WrapConfig(WrapConfigOptions{
 		Path:       tomlPath,
-		BinaryPath: `C:\Program Files\mcp-guard\mcp-guard.exe`,
+		BinaryPath: `C:\Program Files\wardcage\wardcage.exe`,
 	})
 	if err != nil {
 		t.Fatalf("WrapConfig(2): %v", err)
@@ -244,7 +244,7 @@ func TestW2Challenger_LethalTrifectaBoundariesAndMSIXGlob(t *testing.T) {
 	partialWrapPath := filepath.Join(dir, "partial_wrap.json")
 	if err := os.WriteFile(partialWrapPath, []byte(`{
   "mcpServers": {
-    "fs": {"command": "mcp-guard", "args": ["wrap", "--server-id", "fs", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "./ws"]},
+    "fs": {"command": "wardcage", "args": ["wrap", "--server-id", "fs", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "./ws"]},
     "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]}
   }
 }`), 0o600); err != nil {

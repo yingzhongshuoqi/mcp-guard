@@ -12,14 +12,14 @@ import (
 )
 
 type auditMockServer struct {
-	ln     Listener
-	mu     sync.Mutex
-	fail   bool
-	seq    int64
-	last   Request
-	conns  map[Conn]struct{}
-	subs   map[Conn]struct{}
-	wg     sync.WaitGroup
+	ln    Listener
+	mu    sync.Mutex
+	fail  bool
+	seq   int64
+	last  Request
+	conns map[Conn]struct{}
+	subs  map[Conn]struct{}
+	wg    sync.WaitGroup
 }
 
 func newAuditMockServer(ln Listener) *auditMockServer {

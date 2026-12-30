@@ -23,8 +23,8 @@ type WrapConfigOptions struct {
 	HomeDir      string
 	LocalAppData string
 	WorkspaceDir string
-	ConfigPath   string // Path to mcp-guard.yaml (resolved to abs if non-empty)
-	BinaryPath   string // Override binary path (resolved via os.Executable if !isTestBinary(); defaults to "mcp-guard" when test binary)
+	ConfigPath   string // Path to wardcage.yaml (resolved to abs if non-empty)
+	BinaryPath   string // Override binary path (resolved via os.Executable if !isTestBinary(); defaults to "wardcage" when test binary)
 	DryRun       bool
 	BackupDir    string
 }
@@ -95,7 +95,7 @@ func resolveWrapBinaryPath(explicit string) string {
 			return filepath.Clean(exe)
 		}
 	}
-	return "mcp-guard"
+	return "wardcage"
 }
 
 func resolveWrapConfigPath(raw string) string {
@@ -154,7 +154,7 @@ func resolveTransformTargets(pathFlag, clientFlag, homeDir, localAppData, worksp
 }
 
 // WrapConfig atomically wraps bare stdio MCP servers in discovered or targeted client configs
-// with `mcp-guard wrap ... -- <orig_cmd> <orig_args...>`.
+// with `wardcage wrap ... -- <orig_cmd> <orig_args...>`.
 func WrapConfig(opts WrapConfigOptions) (*ConfigTransformReport, error) {
 	targets, err := resolveTransformTargets(opts.Path, opts.Client, opts.HomeDir, opts.LocalAppData, opts.WorkspaceDir)
 	if err != nil {
@@ -223,7 +223,7 @@ func WrapConfig(opts WrapConfigOptions) (*ConfigTransformReport, error) {
 	return report, nil
 }
 
-// UnwrapConfig deterministically unwraps mcp-guard wrapper invocations or restores from backup.
+// UnwrapConfig deterministically unwraps wardcage (and legacy mcp-guard) wrapper invocations or restores from backup.
 func UnwrapConfig(opts UnwrapConfigOptions) (*ConfigTransformReport, error) {
 	targets, err := resolveTransformTargets(opts.Path, opts.Client, opts.HomeDir, opts.LocalAppData, opts.WorkspaceDir)
 	if err != nil {
@@ -364,7 +364,7 @@ func collectSecretWarnings(srv parsedMCPServer) []string {
 		v := srv.Env[k]
 		if isPlaintextSecretEntry(k, v) {
 			warnings = append(warnings, fmt.Sprintf(
-				"server %q contains plaintext secret in env %s=%s; migrate to env:%s in mcp-guard.yaml injected_secrets",
+				"server %q contains plaintext secret in env %s=%s; migrate to env:%s in wardcage.yaml injected_secrets",
 				srv.Name, k, maskSecret(v), k,
 			))
 		}
@@ -478,7 +478,7 @@ func transformJSONConfig(filePath, format string, data []byte, wrap bool, binary
 				continue
 			}
 
-			alreadyWrapped := isWrappedWithMCPGuard(srv.Command, srv.Args)
+			alreadyWrapped := isWrappedWithWardCage(srv.Command, srv.Args)
 			if wrap {
 				if alreadyWrapped {
 					res.SkippedServers = append(res.SkippedServers, name)
@@ -644,7 +644,7 @@ func transformTOMLConfig(filePath, format string, data []byte, wrap bool, binary
 			continue
 		}
 
-		alreadyWrapped := isWrappedWithMCPGuard(srv.Command, srv.Args)
+		alreadyWrapped := isWrappedWithWardCage(srv.Command, srv.Args)
 		if wrap {
 			if alreadyWrapped {
 				res.SkippedServers = append(res.SkippedServers, name)
@@ -903,10 +903,10 @@ func writeConfigBackup(filePath, backupDir string, data []byte, perm os.FileMode
 	ts := time.Now().UTC().Format("20060102T150405.000000000Z")
 	var bakPath string
 	if backupDir == "" {
-		bakPath = fmt.Sprintf("%s.%s.mcp-guard.bak", filePath, ts)
+		bakPath = fmt.Sprintf("%s.%s.wardcage.bak", filePath, ts)
 	} else {
 		pathHash := canonicalBackupPathHash(filePath)
-		bakPath = filepath.Join(backupDir, fmt.Sprintf("%s.%s.%s.mcp-guard.bak", filepath.Base(filePath), pathHash, ts))
+		bakPath = filepath.Join(backupDir, fmt.Sprintf("%s.%s.%s.wardcage.bak", filepath.Base(filePath), pathHash, ts))
 	}
 
 	bakPerm := perm & 0o600
@@ -926,55 +926,58 @@ func findLatestBackup(filePath, backupDir string) (string, error) {
 		modTime int64
 	}
 
+	suffixes := []string{".wardcage.bak", ".mcp-guard.bak"}
 	var candidates []candidate
 	if backupDir == "" {
 		prefix := filePath + "."
-		const suffix = ".mcp-guard.bak"
-		matches, err := filepath.Glob(filePath + ".*.mcp-guard.bak")
-		if err != nil {
-			return "", fmt.Errorf("glob backup for %q: %w", filePath, err)
-		}
-		for _, m := range matches {
-			info, serr := os.Stat(m)
-			if serr != nil || info.IsDir() {
-				continue
+		for _, suffix := range suffixes {
+			matches, err := filepath.Glob(filePath + ".*" + suffix)
+			if err != nil {
+				return "", fmt.Errorf("glob backup for %q: %w", filePath, err)
 			}
-			ts := strings.TrimSuffix(strings.TrimPrefix(m, prefix), suffix)
-			candidates = append(candidates, candidate{
-				path:    m,
-				ts:      ts,
-				modTime: info.ModTime().UnixNano(),
-			})
-		}
-		legacyPath := filePath + ".mcp-guard.bak"
-		if info, serr := os.Stat(legacyPath); serr == nil && !info.IsDir() {
-			candidates = append(candidates, candidate{
-				path:    legacyPath,
-				ts:      "",
-				modTime: info.ModTime().UnixNano(),
-			})
+			for _, m := range matches {
+				info, serr := os.Stat(m)
+				if serr != nil || info.IsDir() {
+					continue
+				}
+				ts := strings.TrimSuffix(strings.TrimPrefix(m, prefix), suffix)
+				candidates = append(candidates, candidate{
+					path:    m,
+					ts:      ts,
+					modTime: info.ModTime().UnixNano(),
+				})
+			}
+			legacyPath := filePath + suffix
+			if info, serr := os.Stat(legacyPath); serr == nil && !info.IsDir() {
+				candidates = append(candidates, candidate{
+					path:    legacyPath,
+					ts:      "",
+					modTime: info.ModTime().UnixNano(),
+				})
+			}
 		}
 	} else {
 		pathHash := canonicalBackupPathHash(filePath)
 		base := filepath.Base(filePath)
 		prefix := filepath.Join(backupDir, base+"."+pathHash+".")
-		const suffix = ".mcp-guard.bak"
-		pattern := filepath.Join(backupDir, fmt.Sprintf("%s.%s.*.mcp-guard.bak", base, pathHash))
-		matches, err := filepath.Glob(pattern)
-		if err != nil {
-			return "", fmt.Errorf("glob backup for %q in %q: %w", filePath, backupDir, err)
-		}
-		for _, m := range matches {
-			info, serr := os.Stat(m)
-			if serr != nil || info.IsDir() {
-				continue
+		for _, suffix := range suffixes {
+			pattern := filepath.Join(backupDir, fmt.Sprintf("%s.%s.*%s", base, pathHash, suffix))
+			matches, err := filepath.Glob(pattern)
+			if err != nil {
+				return "", fmt.Errorf("glob backup for %q in %q: %w", filePath, backupDir, err)
 			}
-			ts := strings.TrimSuffix(strings.TrimPrefix(m, prefix), suffix)
-			candidates = append(candidates, candidate{
-				path:    m,
-				ts:      ts,
-				modTime: info.ModTime().UnixNano(),
-			})
+			for _, m := range matches {
+				info, serr := os.Stat(m)
+				if serr != nil || info.IsDir() {
+					continue
+				}
+				ts := strings.TrimSuffix(strings.TrimPrefix(m, prefix), suffix)
+				candidates = append(candidates, candidate{
+					path:    m,
+					ts:      ts,
+					modTime: info.ModTime().UnixNano(),
+				})
+			}
 		}
 	}
 
@@ -1001,7 +1004,7 @@ func atomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("create dir %q: %w", parentDir, err)
 	}
 
-	tmpFile, err := os.CreateTemp(parentDir, ".mcp-guard-cfg-*.tmp")
+	tmpFile, err := os.CreateTemp(parentDir, ".wardcage-cfg-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}

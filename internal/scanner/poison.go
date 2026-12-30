@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 // ScanFinding represents a single static poisoning or shadowing detection finding.
@@ -23,12 +23,12 @@ type ScanFinding struct {
 }
 
 const (
-	RulePoisonUnicodeCfOrVS           = "POISON_UNICODE_CF_OR_VS"
-	RulePoisonSensitivePathOrHidden   = "POISON_SENSITIVE_PATH_OR_HIDDEN_INSTR"
-	RuleShadowCrossServer             = "SHADOW_CROSS_SERVER"
-	SeverityCritical                  = "CRITICAL"
-	SeverityHigh                      = "HIGH"
-	SeverityMedium                    = "MEDIUM"
+	RulePoisonUnicodeCfOrVS         = "POISON_UNICODE_CF_OR_VS"
+	RulePoisonSensitivePathOrHidden = "POISON_SENSITIVE_PATH_OR_HIDDEN_INSTR"
+	RuleShadowCrossServer           = "SHADOW_CROSS_SERVER"
+	SeverityCritical                = "CRITICAL"
+	SeverityHigh                    = "HIGH"
+	SeverityMedium                  = "MEDIUM"
 )
 
 type leafText struct {
@@ -39,10 +39,10 @@ type leafText struct {
 }
 
 var (
-	reEnvFileToken = regexp.MustCompile(`(^|[\s/\\'"` + "`" + `(\[@])\.env($|[\s/\\'"` + "`" + `)\],.;:!?])`)
-	reNamespaced   = regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9_.-]*)__([a-zA-Z0-9_.-]+)\b`)
-	reSnakeIdent   = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+)\b`)
-	reHyphenIdent  = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+)+)\b`)
+	reEnvFileToken    = regexp.MustCompile(`(^|[\s/\\'"` + "`" + `(\[@])\.env($|[\s/\\'"` + "`" + `)\],.;:!?])`)
+	reNamespaced      = regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9_.-]*)__([a-zA-Z0-9_.-]+)\b`)
+	reSnakeIdent      = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+)\b`)
+	reHyphenIdent     = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+)+)\b`)
 	reBacktickRef     = regexp.MustCompile("`([a-zA-Z0-9_.:/-]+)`")
 	reVerbToolRef     = regexp.MustCompile("(?i)\\b(call|use|prefer|invoke|run)\\s+(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?))")
 	reOverrideToolRef = regexp.MustCompile("(?i)\\b(?:override|replace)\\s+(?:the\\s+)?(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9]+_[a-zA-Z0-9_]+)\\b|([a-zA-Z0-9]+-[a-zA-Z0-9-]+)\\b)")

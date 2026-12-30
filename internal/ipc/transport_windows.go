@@ -65,7 +65,7 @@ func PipeSDDL(userSID string) string {
 }
 
 // PipeName returns the Windows named pipe path for stateDir.
-// Default ~/.mcp-guard uses \\.\pipe\mcp-guard-control-<sid>; custom directories append -<sha256_8hex>.
+// Default ~/.wardcage uses \\.\pipe\wardcage-control-<sid>; custom directories append -<sha256_8hex>.
 func PipeName(stateDir string) (string, error) {
 	sid, err := currentUserSID()
 	if err != nil {
@@ -85,15 +85,15 @@ func PipeName(stateDir string) (string, error) {
 
 	defaultDir := ""
 	if home, herr := os.UserHomeDir(); herr == nil {
-		defaultDir = filepath.Clean(filepath.Join(home, ".mcp-guard"))
+		defaultDir = filepath.Clean(filepath.Join(home, ".wardcage"))
 	}
 
 	if defaultDir != "" && strings.EqualFold(cleanDir, defaultDir) {
-		return fmt.Sprintf(`\\.\pipe\mcp-guard-control-%s`, sid), nil
+		return fmt.Sprintf(`\\.\pipe\wardcage-control-%s`, sid), nil
 	}
 
 	sum := sha256.Sum256([]byte(cleanDir))
-	return fmt.Sprintf(`\\.\pipe\mcp-guard-control-%s-%s`, sid, hex.EncodeToString(sum[:4])), nil
+	return fmt.Sprintf(`\\.\pipe\wardcage-control-%s-%s`, sid, hex.EncodeToString(sum[:4])), nil
 }
 
 func buildPipeSecurityAttributes(sid string) (*windows.SecurityAttributes, error) {

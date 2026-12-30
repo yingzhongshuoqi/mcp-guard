@@ -19,7 +19,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 	"golang.org/x/sys/windows"
 )
 
@@ -29,7 +29,7 @@ const (
 )
 
 func TestHelperSandboxWindowsProcess(t *testing.T) {
-	mode := os.Getenv("MCP_GUARD_SANDBOX_HELPER")
+	mode := os.Getenv("WARDCAGE_SANDBOX_HELPER")
 	if mode == "" {
 		return
 	}
@@ -44,7 +44,7 @@ func TestHelperSandboxWindowsProcess(t *testing.T) {
 		_, _ = os.Stdout.WriteString("V8_RESERVE_OK\n")
 	case "spawn_grandchild":
 		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSandboxProcess$")
-		cmd.Env = []string{"MCP_GUARD_SANDBOX_HELPER=sleep"}
+		cmd.Env = []string{"WARDCAGE_SANDBOX_HELPER=sleep"}
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			HideWindow:    true,
 			CreationFlags: windows.CREATE_NO_WINDOW,
@@ -331,7 +331,7 @@ func TestWindows_JobObjectKillTreeAndRestrictedToken(t *testing.T) {
 	mp, err := StartProcess(ctx, ProcessOptions{
 		Command: os.Args[0],
 		Args:    []string{"-test.run=^TestHelperSandboxWindowsProcess$"},
-		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=spawn_grandchild"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=spawn_grandchild"},
 		Stdout:  &out,
 		Stderr:  &errBuf,
 		Layer2: Layer2Config{
@@ -397,7 +397,7 @@ func TestWindows_V8VirtualReserve(t *testing.T) {
 	v8Proc, err := StartProcess(ctx, ProcessOptions{
 		Command: os.Args[0],
 		Args:    []string{"-test.run=^TestHelperSandboxWindowsProcess$"},
-		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=v8_reserve"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=v8_reserve"},
 		Stdout:  &v8Out,
 		Stderr:  &v8Err,
 	})
@@ -412,7 +412,6 @@ func TestWindows_V8VirtualReserve(t *testing.T) {
 		t.Fatalf("expected V8_RESERVE_OK, got stdout=%q stderr=%q", v8Out.String(), v8Err.String())
 	}
 }
-
 
 func TestWindows_TrailingDotAndSpaceRejected(t *testing.T) {
 	root := t.TempDir()

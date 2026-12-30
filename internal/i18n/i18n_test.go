@@ -74,10 +74,16 @@ func TestResolvePriorityOrder(t *testing.T) {
 		t.Fatalf("expected error on invalid flag")
 	}
 
-	// 3. Env MCP_GUARD_LANG overrides OS locale.
-	got, err = ResolveWith("", envMap(map[string]string{EnvLang: "zh"}), func() Lang { return EN })
+	// 3. Env WARDCAGE_LANG overrides legacy MCP_GUARD_LANG and OS locale.
+	got, err = ResolveWith("", envMap(map[string]string{EnvLang: "zh", LegacyEnvLang: "en"}), func() Lang { return EN })
 	if err != nil || got != ZH {
 		t.Fatalf("env priority: got (%q, %v), want (zh, nil)", got, err)
+	}
+
+	// 3b. Legacy MCP_GUARD_LANG fallback works when WARDCAGE_LANG is unset.
+	got, err = ResolveWith("", envMap(map[string]string{LegacyEnvLang: "zh"}), func() Lang { return EN })
+	if err != nil || got != ZH {
+		t.Fatalf("legacy env fallback: got (%q, %v), want (zh, nil)", got, err)
 	}
 
 	// 4. Invalid env falls back cleanly to OS locale.

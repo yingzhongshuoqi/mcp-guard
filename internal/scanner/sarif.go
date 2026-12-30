@@ -34,12 +34,12 @@ type sarifDriver struct {
 }
 
 type sarifRule struct {
-	ID                   string                   `json:"id"`
-	Name                 string                   `json:"name"`
-	ShortDescription     sarifText                `json:"shortDescription"`
-	FullDescription      sarifText                `json:"fullDescription"`
-	DefaultConfiguration sarifRuleDefaultConfig   `json:"defaultConfiguration"`
-	Properties           map[string]any           `json:"properties,omitempty"`
+	ID                   string                 `json:"id"`
+	Name                 string                 `json:"name"`
+	ShortDescription     sarifText              `json:"shortDescription"`
+	FullDescription      sarifText              `json:"fullDescription"`
+	DefaultConfiguration sarifRuleDefaultConfig `json:"defaultConfiguration"`
+	Properties           map[string]any         `json:"properties,omitempty"`
 }
 
 type sarifRuleDefaultConfig struct {
@@ -76,7 +76,7 @@ func defaultSARIFRules() []sarifRule {
 			ID:               ConfigRulePlaintextSecret,
 			Name:             "PlaintextSecretInMCPConfig",
 			ShortDescription: sarifText{Text: "Plaintext secret or credential detected in MCP client configuration"},
-			FullDescription:  sarifText{Text: "Static credentials in client MCP config files can be exfiltrated by local agents or accidental commits. Migrate secrets to env:VAR references or mcp-guard injected_secrets."},
+			FullDescription:  sarifText{Text: "Static credentials in client MCP config files can be exfiltrated by local agents or accidental commits. Migrate secrets to env:VAR references or wardcage injected_secrets."},
 			DefaultConfiguration: sarifRuleDefaultConfig{
 				Level: "error",
 			},
@@ -99,7 +99,7 @@ func defaultSARIFRules() []sarifRule {
 		{
 			ID:               ConfigRuleUnwrappedServer,
 			Name:             "UnwrappedMCPServer",
-			ShortDescription: sarifText{Text: "MCP server executes directly without mcp-guard zero-trust proxy"},
+			ShortDescription: sarifText{Text: "MCP server executes directly without wardcage zero-trust proxy"},
 			FullDescription:  sarifText{Text: "Unwrapped MCP servers bypass deterministic policy evaluation, path canonicalization, tool pinning, and secret redaction."},
 			DefaultConfiguration: sarifRuleDefaultConfig{
 				Level: "warning",
@@ -141,7 +141,7 @@ func FormatReportSARIF(r *ConfigScanReport, toolVersion string) ([]byte, error) 
 	}
 	ver := strings.TrimSpace(toolVersion)
 	if ver == "" {
-		ver = "0.2.1"
+		ver = "0.3.0"
 	}
 
 	results := make([]sarifResult, 0, len(r.Findings))
@@ -183,9 +183,9 @@ func FormatReportSARIF(r *ConfigScanReport, toolVersion string) ([]byte, error) 
 			{
 				Tool: sarifTool{
 					Driver: sarifDriver{
-						Name:           "mcp-guard",
+						Name:           "wardcage",
 						Version:        ver,
-						InformationURI: "https://github.com/yingzhongshuoqi/mcp-guard",
+						InformationURI: "https://github.com/yingzhongshuoqi/wardcage",
 						Rules:          defaultSARIFRules(),
 					},
 				},

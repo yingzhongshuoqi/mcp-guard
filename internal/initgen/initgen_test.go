@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/initgen"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/initgen"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 )
 
 func TestParsePresets(t *testing.T) {
@@ -88,9 +88,9 @@ func TestNormalizeWorkspaceAndFileURI(t *testing.T) {
 			wantURI: `file:///C:/Users/Alice/My%20Project`,
 		},
 		{
-			raw:     `D:/Allcodes/mcp-guard/`,
-			want:    `D:/Allcodes/mcp-guard`,
-			wantURI: `file:///D:/Allcodes/mcp-guard`,
+			raw:     `D:/Allcodes/wardcage/`,
+			want:    `D:/Allcodes/wardcage`,
+			wantURI: `file:///D:/Allcodes/wardcage`,
 		},
 		{
 			raw:     `/workspace/my app/`,
@@ -164,14 +164,14 @@ func TestGenerateMatrixPassesConfigLoadAndPolicyEngine(t *testing.T) {
 					Presets:    presets,
 					Mode:       mode,
 					Workspace:  ws,
-					ConfigPath: filepath.Join(t.TempDir(), "mcp-guard.yaml"),
+					ConfigPath: filepath.Join(t.TempDir(), "wardcage.yaml"),
 					Client:     initgen.ClientAll,
 				})
 				if err != nil {
 					t.Fatalf("Generate(presets=%v mode=%s ws=%q): %v", presets, mode, ws, err)
 				}
 
-				yamlPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+				yamlPath := filepath.Join(t.TempDir(), "wardcage.yaml")
 				if err := os.WriteFile(yamlPath, []byte(res.YAML), 0o600); err != nil {
 					t.Fatalf("write temp yaml: %v", err)
 				}
@@ -207,7 +207,7 @@ func TestGenerateMatrixPassesConfigLoadAndPolicyEngine(t *testing.T) {
 				}
 
 				if mode == initgen.ModeObserve {
-					for _, needle := range []string{"mcp-guard audit verify", "mcp-guard trust", "trust_on_first_use: false"} {
+					for _, needle := range []string{"wardcage audit verify", "wardcage trust", "trust_on_first_use: false"} {
 						if !strings.Contains(res.YAML, needle) {
 							t.Fatalf("observe mode YAML missing convergence comment %q", needle)
 						}
@@ -309,7 +309,7 @@ func TestGenerateMatrixPassesConfigLoadAndPolicyEngine(t *testing.T) {
 
 func TestClientSnippetsAreValidAndPassConfigScanCleanly(t *testing.T) {
 	ws := filepath.Join(t.TempDir(), "project-alpha")
-	cfgPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
 
 	res, err := initgen.Generate(initgen.Options{
 		Presets:    []string{"all"},
@@ -407,13 +407,13 @@ func TestClientSnippetsAreValidAndPassConfigScanCleanly(t *testing.T) {
 	if noneRes.ClientSnippets != "" {
 		t.Fatalf("expected empty ClientSnippets for client=none, got %q", noneRes.ClientSnippets)
 	}
-	for _, needle := range []string{"mcp-guard daemon", "mcp-guard ui", "mcp-guard trust filesystem", "mcp-guard scan"} {
+	for _, needle := range []string{"wardcage daemon", "wardcage ui", "wardcage trust filesystem", "wardcage scan"} {
 		if !strings.Contains(noneRes.NextSteps, needle) {
 			t.Fatalf("NextSteps missing %q:\n%s", needle, noneRes.NextSteps)
 		}
 	}
-	if !strings.Contains(res.NextSteps, "mcp-guard proxy") {
-		t.Fatalf("all-preset NextSteps should mention mcp-guard proxy for github HTTP server:\n%s", res.NextSteps)
+	if !strings.Contains(res.NextSteps, "wardcage proxy") {
+		t.Fatalf("all-preset NextSteps should mention wardcage proxy for github HTTP server:\n%s", res.NextSteps)
 	}
 
 	// Verify zh bilingual output is also valid YAML + snippets.

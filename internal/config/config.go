@@ -13,6 +13,8 @@ import (
 	"unicode"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 const (
@@ -25,13 +27,14 @@ const (
 	DefaultMaxResponseBytes    = 1048576 // 1 MiB
 	DefaultMaxJSONDepth        = 64
 	DefaultClassifierTimeoutMs = 150
-	DefaultSQLitePath          = "~/.mcp-guard/ledger.db"
+	DefaultSQLitePath          = "~/.wardcage/ledger.db"
 	DefaultSQLiteSynchronous   = "NORMAL"
 	DefaultAuditLowRiskFlushMs = 10
 	DefaultOtelRingBufferBytes = 4194304 // 4 MiB
 	MaxOtelRingBufferBytes     = 8388608 // 8 MiB
 	DefaultServerTimeoutMs     = 5000
-	EnvStateDir                = "MCP_GUARD_STATE_DIR"
+	EnvStateDir                = "WARDCAGE_STATE_DIR"
+	LegacyEnvStateDir          = "MCP_GUARD_STATE_DIR"
 )
 
 type Config struct {
@@ -52,11 +55,11 @@ type DaemonConfig struct {
 }
 
 type SecurityConfig struct {
-	DefaultAction         string               `yaml:"default_action"`          // default "deny"
-	MaxFrameBytes         int                  `yaml:"max_frame_bytes"`         // default 4194304 (4 MiB)
-	MaxResponseBytes      int                  `yaml:"max_response_bytes"`      // default 1048576 (1 MiB)
-	MaxJSONDepth          int                  `yaml:"max_json_depth"`          // default 64
-	NamespacePrefix       bool                 `yaml:"namespace_prefix"`        // default true
+	DefaultAction         string               `yaml:"default_action"`     // default "deny"
+	MaxFrameBytes         int                  `yaml:"max_frame_bytes"`    // default 4194304 (4 MiB)
+	MaxResponseBytes      int                  `yaml:"max_response_bytes"` // default 1048576 (1 MiB)
+	MaxJSONDepth          int                  `yaml:"max_json_depth"`     // default 64
+	NamespacePrefix       bool                 `yaml:"namespace_prefix"`   // default true
 	AllowedWorkspaceRoots []string             `yaml:"allowed_workspace_roots"`
 	ClassifierHook        ClassifierHookConfig `yaml:"classifier_hook"`
 	TaintPolicy           TaintPolicyConfig    `yaml:"taint_policy"`
@@ -75,7 +78,7 @@ type TaintPolicyConfig struct {
 }
 
 type ObservabilityConfig struct {
-	SQLitePath          string `yaml:"sqlite_path"`             // default "~/.mcp-guard/ledger.db"
+	SQLitePath          string `yaml:"sqlite_path"`             // default "~/.wardcage/ledger.db"
 	SQLiteSynchronous   string `yaml:"sqlite_synchronous"`      // default "NORMAL"
 	AuditLowRiskFlushMs int    `yaml:"audit_low_risk_flush_ms"` // default 10
 	OtelEndpoint        string `yaml:"otel_endpoint"`
@@ -83,7 +86,7 @@ type ObservabilityConfig struct {
 }
 
 type ServerConfig struct {
-	Transport            string                `yaml:"transport"`              // "stdio" | "streamable-http"
+	Transport            string                `yaml:"transport"` // "stdio" | "streamable-http"
 	UpstreamURL          string                `yaml:"upstream_url"`
 	AllowPrivateUpstream bool                  `yaml:"allow_private_upstream"` // default false
 	TrustOnFirstUse      bool                  `yaml:"trust_on_first_use"`     // default false
@@ -525,25 +528,48 @@ func isValidExtensionID(id string) bool {
 
 // ResolveStateDir resolves the runtime state directory in priority order:
 // 1. explicit override flag
-// 2. MCP_GUARD_STATE_DIR environment variable
-// 3. ~/.mcp-guard
+// 2. WARDCAGE_STATE_DIR environment variable (falling back to MCP_GUARD_STATE_DIR)
+// 3. ~/.wardcage (falling back to existing ~/.mcp-guard directory if ~/.wardcage does not exist)
 func ResolveStateDir(override string) (string, error) {
+	dir, _, _, err := ResolveStateDirWithCompat(override)
+	return dir, err
+}
+
+// ResolveStateDirWithCompat resolves the runtime state directory and reports whether
+// a legacy ~/.mcp-guard directory was used as fallback (along with a bilingual migration hint).
+func ResolveStateDirWithCompat(override string) (dir string, usedLegacyDir bool, migrationHint string, err error) {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
-		return filepath.Clean(trimmed), nil
+		return filepath.Clean(trimmed), false, "", nil
 	}
-	if envDir := strings.TrimSpace(os.Getenv(EnvStateDir)); envDir != "" {
-		return filepath.Clean(envDir), nil
+	if envDir, _ := protocol.GetenvCompat(EnvStateDir, LegacyEnvStateDir); strings.TrimSpace(envDir) != "" {
+		return filepath.Clean(envDir), false, "", nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
+	home, herr := os.UserHomeDir()
+	if herr != nil {
+		return "", false, "", fmt.Errorf("resolve home directory: %w", herr)
 	}
-	return filepath.Join(home, ".mcp-guard"), nil
+	defaultDir := filepath.Join(home, ".wardcage")
+	if _, serr := os.Stat(defaultDir); serr == nil {
+		return defaultDir, false, "", nil
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return defaultDir, false, "", nil
+	}
+
+	legacyDir := filepath.Join(home, ".mcp-guard")
+	if info, lerr := os.Stat(legacyDir); lerr == nil && info.IsDir() {
+		hint := fmt.Sprintf(
+			"[wardcage] 迁移提示 / migration hint: 检测到旧版状态目录 %q（%q 尚不存在），正兼容使用旧目录；请停止进程后手动迁移重命名至 %q (legacy state dir %q detected while %q is absent; migrate to %q after stopping processes).",
+			legacyDir, defaultDir, defaultDir, legacyDir, defaultDir, defaultDir,
+		)
+		return legacyDir, true, hint, nil
+	}
+	return defaultDir, false, "", nil
 }
 
 // ResolveSQLitePath resolves the SQLite ledger database path.
 // When cfg uses the default SQLite path (or is nil / empty) and stateDir is non-empty,
-// it places ledger.db inside stateDir so isolated --state-dir runs never touch ~/.mcp-guard/ledger.db.
+// it places ledger.db inside stateDir so isolated --state-dir runs never touch ~/.wardcage/ledger.db.
+// When stateDir is empty and default SQLite path is used, it resolves via ResolveStateDir("").
 func ResolveSQLitePath(cfg *Config, stateDir string) (string, error) {
 	rawPath := ""
 	if cfg != nil {
@@ -555,6 +581,13 @@ func ResolveSQLitePath(cfg *Config, stateDir string) (string, error) {
 	}
 	if rawPath == "" {
 		rawPath = DefaultSQLitePath
+	}
+	if rawPath == DefaultSQLitePath && trimmedStateDir == "" {
+		resolvedDir, err := ResolveStateDir("")
+		if err != nil {
+			return "", fmt.Errorf("resolve state directory for sqlite_path: %w", err)
+		}
+		return filepath.Join(resolvedDir, "ledger.db"), nil
 	}
 	if rawPath == "~" || strings.HasPrefix(rawPath, "~/") || strings.HasPrefix(rawPath, `~\`) {
 		home, err := os.UserHomeDir()

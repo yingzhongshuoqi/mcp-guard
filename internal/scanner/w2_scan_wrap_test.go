@@ -219,7 +219,7 @@ args = ["-y", "@modelcontextprotocol/server-sqlite", "/tmp/app.db"]
 
 	// Verify full plaintext secrets never leak in formatted outputs.
 	term := FormatReportTerminal(report)
-	sarifBytes, err := FormatReportSARIF(report, "0.2.1")
+	sarifBytes, err := FormatReportSARIF(report, "0.3.0")
 	if err != nil {
 		t.Fatalf("FormatReportSARIF: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestW2Scan_LethalTrifectaAndSARIF(t *testing.T) {
 	}
 
 	// Validate OASIS SARIF 2.1.0 JSON output.
-	sarifRaw, err := FormatReportSARIF(rep, "0.2.1")
+	sarifRaw, err := FormatReportSARIF(rep, "0.3.0")
 	if err != nil {
 		t.Fatalf("FormatReportSARIF: %v", err)
 	}
@@ -292,9 +292,9 @@ func TestW2Scan_LethalTrifectaAndSARIF(t *testing.T) {
 				} `json:"driver"`
 			} `json:"tool"`
 			Results []struct {
-				RuleID    string `json:"ruleId"`
-				Level     string `json:"level"`
-				Message   struct {
+				RuleID  string `json:"ruleId"`
+				Level   string `json:"level"`
+				Message struct {
 					Text string `json:"text"`
 				} `json:"message"`
 				Locations []struct {
@@ -313,7 +313,7 @@ func TestW2Scan_LethalTrifectaAndSARIF(t *testing.T) {
 	if parsedSARIF.Version != "2.1.0" || !strings.Contains(parsedSARIF.Schema, "sarif-2.1.0.json") {
 		t.Fatalf("invalid SARIF header: version=%q schema=%q", parsedSARIF.Version, parsedSARIF.Schema)
 	}
-	if len(parsedSARIF.Runs) != 1 || parsedSARIF.Runs[0].Tool.Driver.Name != "mcp-guard" || len(parsedSARIF.Runs[0].Tool.Driver.Rules) < 4 {
+	if len(parsedSARIF.Runs) != 1 || parsedSARIF.Runs[0].Tool.Driver.Name != "wardcage" || len(parsedSARIF.Runs[0].Tool.Driver.Rules) < 4 {
 		t.Fatalf("invalid SARIF driver/rules: %+v", parsedSARIF.Runs)
 	}
 	if len(parsedSARIF.Runs[0].Results) != len(rep.Findings) {
@@ -342,11 +342,11 @@ func TestW2Scan_LethalTrifectaAndSARIF(t *testing.T) {
 	wrappedCfg := `{
   "mcpServers": {
     "filesystem": {
-      "command": "mcp-guard",
+      "command": "wardcage",
       "args": ["wrap", "--server-id", "filesystem", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace/project"]
     },
     "github": {
-      "command": "mcp-guard",
+      "command": "wardcage",
       "args": ["wrap", "--server-id", "github", "--", "npx", "-y", "@modelcontextprotocol/server-github"]
     }
   }
@@ -377,7 +377,7 @@ func TestW2WrapAndUnwrap_LosslessRoundTrip_JSON_JSONC_TOML(t *testing.T) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 
-	guardCfg := filepath.Join(homeDir, "mcp-guard.yaml")
+	guardCfg := filepath.Join(homeDir, "wardcage.yaml")
 	if err := os.WriteFile(guardCfg, []byte("version: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -491,7 +491,7 @@ command = "uvx" # command-only server without args
 		}
 	}
 
-	// 2. Real WrapConfig (BinaryPath empty inside .test binary -> falls back to "mcp-guard").
+	// 2. Real WrapConfig (BinaryPath empty inside .test binary -> falls back to "wardcage").
 	wrapRep, err := WrapConfig(WrapConfigOptions{
 		HomeDir:    homeDir,
 		ConfigPath: guardCfg,
@@ -500,8 +500,8 @@ command = "uvx" # command-only server without args
 		t.Fatalf("WrapConfig: %v", err)
 	}
 	for _, fr := range wrapRep.Files {
-		if !fr.Changed || !strings.HasSuffix(fr.BackupPath, ".mcp-guard.bak") {
-			t.Fatalf("expected changed file with .mcp-guard.bak, got %+v", fr)
+		if !fr.Changed || !strings.HasSuffix(fr.BackupPath, ".wardcage.bak") {
+			t.Fatalf("expected changed file with .wardcage.bak, got %+v", fr)
 		}
 		if fr.FilePath == cursorPath {
 			if len(fr.SecretWarnings) == 0 || strings.Contains(strings.Join(fr.SecretWarnings, "\n"), secretGH) {
@@ -533,8 +533,8 @@ command = "uvx" # command-only server without args
 		t.Fatalf("unmarshal wrapped opencode: %v", err)
 	}
 	ocCmd := ocRoot["mcp"].(map[string]any)["oc_fs"].(map[string]any)["command"].([]any)
-	if ocCmd[0] != "mcp-guard" || ocCmd[1] != "wrap" {
-		t.Fatalf("expected OpenCode command array starting with mcp-guard wrap, got %v", ocCmd)
+	if ocCmd[0] != "wardcage" || ocCmd[1] != "wrap" {
+		t.Fatalf("expected OpenCode command array starting with wardcage wrap, got %v", ocCmd)
 	}
 
 	// Verify VS Code inputs preserved.
@@ -646,7 +646,7 @@ func TestW2WrapAndUnwrap_BackupDirCollisionIsolationAndRestore(t *testing.T) {
 	rep, err := WrapConfig(WrapConfigOptions{
 		HomeDir:    homeDir,
 		BackupDir:  backupDir,
-		BinaryPath: "/opt/bin/mcp-guard",
+		BinaryPath: "/opt/bin/wardcage",
 	})
 	if err != nil {
 		t.Fatalf("WrapConfig(BackupDir): %v", err)
@@ -679,7 +679,7 @@ func TestW2WrapAndUnwrap_BackupDirCollisionIsolationAndRestore(t *testing.T) {
 	}
 
 	// Test in-place backup restore (`BackupDir == ""`) on a single explicit file.
-	if _, err := WrapConfig(WrapConfigOptions{Path: cursorPath, BinaryPath: "mcp-guard"}); err != nil {
+	if _, err := WrapConfig(WrapConfigOptions{Path: cursorPath, BinaryPath: "wardcage"}); err != nil {
 		t.Fatalf("WrapConfig(in-place): %v", err)
 	}
 	if _, err := UnwrapConfig(UnwrapConfigOptions{Path: cursorPath, FromBackup: true}); err != nil {

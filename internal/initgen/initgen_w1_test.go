@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/initgen"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/initgen"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 )
 
 func TestWave1InitgenFilesystemToolsGitHubAuthAndBinaryPath(t *testing.T) {
@@ -21,8 +21,8 @@ func TestWave1InitgenFilesystemToolsGitHubAuthAndBinaryPath(t *testing.T) {
 				Presets:    []string{initgen.PresetAll},
 				Mode:       mode,
 				Workspace:  ws,
-				ConfigPath: filepath.Join(ws, "mcp-guard.yaml"),
-				BinaryPath: `C:/Program Files/mcp-guard/mcp-guard.exe`,
+				ConfigPath: filepath.Join(ws, "wardcage.yaml"),
+				BinaryPath: `C:/Program Files/wardcage/wardcage.exe`,
 				Client:     initgen.ClientAll,
 				Lang:       "en",
 			})
@@ -30,7 +30,7 @@ func TestWave1InitgenFilesystemToolsGitHubAuthAndBinaryPath(t *testing.T) {
 				t.Fatalf("Generate(%s): %v", mode, err)
 			}
 
-			cfgPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+			cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
 			if err := os.WriteFile(cfgPath, []byte(res.YAML), 0o600); err != nil {
 				t.Fatalf("write generated yaml: %v", err)
 			}
@@ -83,16 +83,16 @@ func TestWave1InitgenFilesystemToolsGitHubAuthAndBinaryPath(t *testing.T) {
 			}
 
 			// UX-06: BinaryPath populates both JSON and TOML client snippets.
-			if !strings.Contains(res.ClientSnippets, `"command": "C:/Program Files/mcp-guard/mcp-guard.exe"`) {
+			if !strings.Contains(res.ClientSnippets, `"command": "C:/Program Files/wardcage/wardcage.exe"`) {
 				t.Fatalf("JSON snippet did not use BinaryPath:\n%s", res.ClientSnippets)
 			}
-			if !strings.Contains(res.ClientSnippets, `command = "C:/Program Files/mcp-guard/mcp-guard.exe"`) {
+			if !strings.Contains(res.ClientSnippets, `command = "C:/Program Files/wardcage/wardcage.exe"`) {
 				t.Fatalf("TOML snippet did not use BinaryPath:\n%s", res.ClientSnippets)
 			}
 		})
 	}
 
-	// Default empty BinaryPath falls back to "mcp-guard".
+	// Default empty BinaryPath falls back to "wardcage".
 	resDefault, err := initgen.Generate(initgen.Options{
 		Presets:   []string{initgen.PresetFilesystem},
 		Mode:      initgen.ModeStrict,
@@ -111,7 +111,7 @@ func TestWave1InitgenFilesystemToolsGitHubAuthAndBinaryPath(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonPart), &parsed); err != nil {
 		t.Fatalf("unmarshal snippet json: %v\n%s", err, jsonPart)
 	}
-	if parsed.MCPServers["filesystem"].Command != "mcp-guard" {
-		t.Fatalf("expected default command \"mcp-guard\", got %q", parsed.MCPServers["filesystem"].Command)
+	if parsed.MCPServers["filesystem"].Command != "wardcage" {
+		t.Fatalf("expected default command \"wardcage\", got %q", parsed.MCPServers["filesystem"].Command)
 	}
 }

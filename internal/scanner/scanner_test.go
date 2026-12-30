@@ -13,7 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 func TestCanonicalizeJCS_UTF16KeyOrdering(t *testing.T) {
@@ -472,8 +472,12 @@ func TestConfigScan_JSON_TOML_ReadOnlyAndPathsIsolation(t *testing.T) {
       }
     },
     "wrapped_ok": {
-      "command": "mcp-guard",
+      "command": "wardcage",
       "args": ["wrap", "--server-id", "wrapped_ok", "--", "npx", "ok-server"]
+    },
+    "wrapped_legacy": {
+      "command": "mcp-guard",
+      "args": ["wrap", "--server-id", "wrapped_legacy", "--", "npx", "legacy-ok-server"]
     }
   }
 }`
@@ -559,11 +563,11 @@ args = ["notes.py", "~"]
 	for _, f := range report.Findings {
 		ruleCounts[f.RuleID]++
 		if f.RuleID == ConfigRuleUnwrappedServer && f.ServerName == "github" {
-			if strings.Contains(f.Remediation, "mcp-guard wrap --server-id github -- npx -y @modelcontextprotocol/server-github") {
+			if strings.Contains(f.Remediation, "wardcage wrap --server-id github -- npx -y @modelcontextprotocol/server-github") {
 				hasWrapRemediation = true
 			}
 		}
-		if f.ServerName == "wrapped_ok" && f.RuleID == ConfigRuleUnwrappedServer {
+		if (f.ServerName == "wrapped_ok" || f.ServerName == "wrapped_legacy") && f.RuleID == ConfigRuleUnwrappedServer {
 			t.Fatalf("already-wrapped server should not be flagged as unwrapped: %+v", f)
 		}
 	}
@@ -577,7 +581,7 @@ args = ["notes.py", "~"]
 		t.Fatalf("expected 5 unwrapped server findings (github, fs, filesystem, my-aws, notes), got %d", ruleCounts[ConfigRuleUnwrappedServer])
 	}
 	if !hasWrapRemediation {
-		t.Fatal("missing exact mcp-guard wrap remediation for github server")
+		t.Fatal("missing exact wardcage wrap remediation for github server")
 	}
 
 	// Ensure full plaintext secrets NEVER appear in terminal or JSON output.

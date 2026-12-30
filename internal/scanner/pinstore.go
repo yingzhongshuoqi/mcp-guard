@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 )
 
 const (

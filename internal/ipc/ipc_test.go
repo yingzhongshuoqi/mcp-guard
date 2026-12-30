@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const envTestHelper = "MCP_GUARD_IPC_TEST_HELPER"
+const envTestHelper = "WARDCAGE_IPC_TEST_HELPER"
 
 func TestMain(m *testing.M) {
 	if os.Getenv(envTestHelper) == "1" && len(os.Args) >= 2 && os.Args[1] == "daemon" {
@@ -643,21 +643,24 @@ func TestTransportIsolationAndPermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		sum1 := sha256.Sum256([]byte(filepath.Clean(dir1)))
 		wantSuffix1 := "-" + hex.EncodeToString(sum1[:4])
-		if !strings.HasPrefix(addr1, `\\.\pipe\mcp-guard-control-`) || !strings.HasSuffix(addr1, wantSuffix1) {
-			t.Fatalf("unexpected Windows pipe name %q, want prefix \\\\.\\pipe\\mcp-guard-control- and suffix %q", addr1, wantSuffix1)
+		if !strings.HasPrefix(addr1, `\\.\pipe\wardcage-control-`) || !strings.HasSuffix(addr1, wantSuffix1) {
+			t.Fatalf("unexpected Windows pipe name %q, want prefix \\\\.\\pipe\\wardcage-control- and suffix %q", addr1, wantSuffix1)
 		}
 
-		// Verify default ~/.mcp-guard path omits the hash suffix (using an isolated fake home).
+		// Verify default ~/.wardcage path omits the hash suffix (using an isolated fake home).
 		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
 		t.Setenv("USERPROFILE", fakeHome)
-		defaultDir := filepath.Join(fakeHome, ".mcp-guard")
+		t.Setenv("WARDCAGE_STATE_DIR", "")
+		t.Setenv("MCP_GUARD_STATE_DIR", "")
+		defaultDir := filepath.Join(fakeHome, ".wardcage")
 		lnDefault, err := Listen(defaultDir)
 		if err != nil {
 			t.Fatalf("Listen defaultDir: %v", err)
 		}
 		defAddr := lnDefault.Addr().String()
 		_ = lnDefault.Close()
-		if !strings.HasPrefix(defAddr, `\\.\pipe\mcp-guard-control-S-`) {
+		if !strings.HasPrefix(defAddr, `\\.\pipe\wardcage-control-S-`) {
 			t.Fatalf("expected SID-based default pipe name, got %q", defAddr)
 		}
 		if strings.HasSuffix(defAddr, wantSuffix1) {
@@ -671,17 +674,17 @@ func TestTransportIsolationAndPermissions(t *testing.T) {
 		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
 			t.Fatalf("state dir perm = %#o, want 0700", perm)
 		}
-		sockInfo, err := os.Stat(filepath.Join(dir1, "control.sock"))
+		sockInfo, err := os.Stat(filepath.Join(dir1, "wardcage-control.sock"))
 		if err != nil {
-			t.Fatalf("Stat control.sock: %v", err)
+			t.Fatalf("Stat wardcage-control.sock: %v", err)
 		}
 		if perm := sockInfo.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("control.sock perm = %#o, want 0600", perm)
+			t.Fatalf("wardcage-control.sock perm = %#o, want 0600", perm)
 		}
 
 		// Stale socket file should be cleaned up cleanly when no active listener exists.
 		staleDir := t.TempDir()
-		staleSock := filepath.Join(staleDir, "control.sock")
+		staleSock := filepath.Join(staleDir, "wardcage-control.sock")
 		if err := os.WriteFile(staleSock, []byte("stale"), 0o600); err != nil {
 			t.Fatalf("write stale file: %v", err)
 		}
@@ -1516,4 +1519,3 @@ func TestEnsureDaemonRefusesTestBinaryFallback(t *testing.T) {
 		t.Fatalf("expected daemon.log not to be created on refusal, statErr=%v", statErr)
 	}
 }
-

@@ -16,13 +16,13 @@ import (
 )
 
 const (
-	socketFileName = "control.sock"
+	socketFileName = "wardcage-control.sock"
 	// maxUnixSocketPathLen stays safely below Linux (108) and macOS (104) sockaddr_un.sun_path limits.
 	maxUnixSocketPathLen = 100
 )
 
 // SocketPath returns the Unix domain socket path for stateDir.
-// When <stateDir>/control.sock exceeds sockaddr_un.sun_path limits, it falls back to
+// When <stateDir>/wardcage-control.sock exceeds sockaddr_un.sun_path limits, it falls back to
 // a deterministic, user-private short path under os.TempDir().
 func SocketPath(stateDir string) string {
 	clean := filepath.Clean(stateDir)
@@ -31,7 +31,7 @@ func SocketPath(stateDir string) string {
 		return direct
 	}
 	sum := sha256.Sum256([]byte(clean))
-	return filepath.Join(os.TempDir(), fmt.Sprintf("mcp-guard-%d", os.Getuid()), "c-"+hex.EncodeToString(sum[:8])+".sock")
+	return filepath.Join(os.TempDir(), fmt.Sprintf("wardcage-%d", os.Getuid()), "c-"+hex.EncodeToString(sum[:8])+".sock")
 }
 
 func ensurePrivateSocketDir(dir string) error {
@@ -69,7 +69,7 @@ type unixListener struct {
 	sockPath string
 }
 
-// Listen binds and listens on <stateDir>/control.sock with 0700 directory and 0600 socket permissions.
+// Listen binds and listens on <stateDir>/wardcage-control.sock with 0700 directory and 0600 socket permissions.
 func Listen(stateDir string) (Listener, error) {
 	resolved, err := resolveOrDefaultStateDir(stateDir)
 	if err != nil {

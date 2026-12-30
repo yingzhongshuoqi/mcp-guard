@@ -173,7 +173,7 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 	if useShim {
 		exePath, err := os.Executable()
 		if err != nil {
-			fmt.Fprintf(stderrOut, "mcp-guard sandbox: os.Executable failed (%v); falling back to direct Layer 2 spawn\n", err)
+			fmt.Fprintf(stderrOut, "wardcage sandbox: os.Executable failed (%v); falling back to direct Layer 2 spawn\n", err)
 			useShim = false
 		} else {
 			r, w, perr := os.Pipe()
@@ -381,7 +381,7 @@ func computeSafeNprocLimit(cfg Layer2Config, rlimMax uint64, warnOut io.Writer) 
 		safeFloor := uint64(tasks) + headroom
 		if requested < safeFloor {
 			if warnOut != nil {
-				fmt.Fprintf(warnOut, "mcp-guard sandbox: clamping RLIMIT_NPROC from %d to %d (uid=%d active_tasks=%d)\n", requested, safeFloor, uid, tasks)
+				fmt.Fprintf(warnOut, "wardcage sandbox: clamping RLIMIT_NPROC from %d to %d (uid=%d active_tasks=%d)\n", requested, safeFloor, uid, tasks)
 			}
 			requested = safeFloor
 		}
@@ -408,7 +408,7 @@ func tryAttachCgroupV2(pid int, cfg Layer2Config) string {
 		return ""
 	}
 	parentCgroup := filepath.Join("/sys/fs/cgroup", filepath.Clean(relCgroup))
-	subDir := filepath.Join(parentCgroup, fmt.Sprintf("mcp-guard-%d", pid))
+	subDir := filepath.Join(parentCgroup, fmt.Sprintf("wardcage-%d", pid))
 	if err := os.Mkdir(subDir, 0o755); err != nil {
 		return ""
 	}
@@ -448,7 +448,7 @@ func applySelfLayer2WithTarget(cfg Layer2Config, targetBinary string, warnOut io
 
 	// 1. PR_SET_NO_NEW_PRIVS (required for Landlock and privilege drop).
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-		fmt.Fprintf(warnOut, "mcp-guard sandbox: warning: prctl(PR_SET_NO_NEW_PRIVS) failed: %v\n", err)
+		fmt.Fprintf(warnOut, "wardcage sandbox: warning: prctl(PR_SET_NO_NEW_PRIVS) failed: %v\n", err)
 	}
 
 	// 2. Apply RLIMIT_NOFILE and RLIMIT_NPROC (NEVER RLIMIT_AS!).
@@ -471,7 +471,7 @@ func applySelfLayer2WithTarget(cfg Layer2Config, targetBinary string, warnOut io
 	// 3. Apply Landlock LSM when WriteTokenFile or RequireDirIsolation is enabled.
 	if cfg.WriteTokenFile || cfg.RequireDirIsolation {
 		if err := applyLandlockLSM(cfg, targetBinary, warnOut); err != nil {
-			fmt.Fprintf(warnOut, "mcp-guard sandbox: warning: Landlock LSM unavailable (%v); continuing with non-Landlock isolation\n", err)
+			fmt.Fprintf(warnOut, "wardcage sandbox: warning: Landlock LSM unavailable (%v); continuing with non-Landlock isolation\n", err)
 		}
 	}
 
@@ -550,7 +550,7 @@ func applyLandlockLSM(cfg Layer2Config, targetBinary string, warnOut io.Writer) 
 			0, 0, 0,
 		)
 		if rerr != 0 && warnOut != nil {
-			fmt.Fprintf(warnOut, "mcp-guard sandbox: warning: landlock_add_rule(%q) failed: %v\n", clean, rerr)
+			fmt.Fprintf(warnOut, "wardcage sandbox: warning: landlock_add_rule(%q) failed: %v\n", clean, rerr)
 		}
 	}
 

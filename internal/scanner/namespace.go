@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 // TargetTool identifies the upstream server and raw unprefixed tool name for an exposed tool.

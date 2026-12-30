@@ -7,17 +7,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 const (
-	EnvStateDir = "MCP_GUARD_STATE_DIR"
+	EnvStateDir       = "WARDCAGE_STATE_DIR"
+	LegacyEnvStateDir = "MCP_GUARD_STATE_DIR"
 
-	OpPing              = "ping"
-	OpRegisterPIDTree   = "register_pid_tree"
-	OpUnregisterPIDTree = "unregister_pid_tree"
-	OpSubscribe         = "subscribe"
-	OpGetUILaunchURL    = "get_ui_launch_url"
-	OpKillAll           = "kill_all"
+	OpPing               = "ping"
+	OpRegisterPIDTree    = "register_pid_tree"
+	OpUnregisterPIDTree  = "unregister_pid_tree"
+	OpSubscribe          = "subscribe"
+	OpGetUILaunchURL     = "get_ui_launch_url"
+	OpKillAll            = "kill_all"
 	OpVerifyToolPin      = "verify_tool_pin"
 	OpTrustToolPin       = "trust_tool_pin"
 	OpListToolPins       = "list_tool_pins"
@@ -262,20 +266,16 @@ type Listener interface {
 
 // ResolveStateDir resolves the runtime state directory in priority order:
 // 1. explicit override
-// 2. MCP_GUARD_STATE_DIR environment variable
-// 3. ~/.mcp-guard
+// 2. WARDCAGE_STATE_DIR environment variable (falling back to MCP_GUARD_STATE_DIR)
+// 3. ~/.wardcage (or existing ~/.mcp-guard fallback via config.ResolveStateDir)
 func ResolveStateDir(override string) (string, error) {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
 		return filepath.Clean(trimmed), nil
 	}
-	if envDir := strings.TrimSpace(os.Getenv(EnvStateDir)); envDir != "" {
+	if envDir, _ := protocol.GetenvCompat(EnvStateDir, LegacyEnvStateDir); strings.TrimSpace(envDir) != "" {
 		return filepath.Clean(envDir), nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
-	}
-	return filepath.Join(home, ".mcp-guard"), nil
+	return config.ResolveStateDir("")
 }
 
 // EnsureStateDir creates the state directory if missing and enforces restrictive permissions (0700).

@@ -15,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 	"golang.org/x/sys/unix"
 )
 
 func TestHelperSandboxLinuxProcess(t *testing.T) {
-	mode := os.Getenv("MCP_GUARD_SANDBOX_HELPER")
+	mode := os.Getenv("WARDCAGE_SANDBOX_HELPER")
 	if mode == "" {
 		return
 	}
@@ -34,8 +34,8 @@ func TestHelperSandboxLinuxProcess(t *testing.T) {
 		_ = unix.Munmap(mem)
 		os.Stdout.WriteString("V8_RESERVE_OK\n")
 	case "check_self_layer2":
-		stateDir := os.Getenv("MCP_GUARD_TEST_STATE_DIR")
-		allowedDir := os.Getenv("MCP_GUARD_TEST_ALLOWED_DIR")
+		stateDir := os.Getenv("WARDCAGE_TEST_STATE_DIR")
+		allowedDir := os.Getenv("WARDCAGE_TEST_ALLOWED_DIR")
 		cfg := Layer2Config{
 			WriteTokenFile: true,
 			AllowedRoots:   []string{allowedDir},
@@ -74,7 +74,7 @@ func TestHelperSandboxLinuxProcess(t *testing.T) {
 		}
 	case "spawn_grandchild":
 		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSandboxProcess$")
-		cmd.Env = []string{"MCP_GUARD_SANDBOX_HELPER=sleep"}
+		cmd.Env = []string{"WARDCAGE_SANDBOX_HELPER=sleep"}
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("spawn grandchild: %v", err)
 		}
@@ -229,9 +229,9 @@ func TestLinux_ApplySelfLayer2AndShimFD(t *testing.T) {
 		Command: os.Args[0],
 		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
 		Env: []string{
-			"MCP_GUARD_SANDBOX_HELPER=check_self_layer2",
-			"MCP_GUARD_TEST_STATE_DIR=" + stateDir,
-			"MCP_GUARD_TEST_ALLOWED_DIR=" + allowedDir,
+			"WARDCAGE_SANDBOX_HELPER=check_self_layer2",
+			"WARDCAGE_TEST_STATE_DIR=" + stateDir,
+			"WARDCAGE_TEST_ALLOWED_DIR=" + allowedDir,
 		},
 		Stdout: &out,
 		Stderr: &errBuf,
@@ -261,13 +261,13 @@ func TestLinux_ApplySelfLayer2AndShimFD(t *testing.T) {
 	_ = w.Close()
 
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHelperSandboxLinuxProcess$")
-	cmd.Env = []string{"MCP_GUARD_SANDBOX_HELPER=shim_exec"}
+	cmd.Env = []string{"WARDCAGE_SANDBOX_HELPER=shim_exec"}
 	cmd.ExtraFiles = []*os.File{r}
 	var shimOut, shimErr bytes.Buffer
 	cmd.Stdout = &shimOut
 	cmd.Stderr = &shimErr
 
-	// Note: shim_exec swaps helper mode only via env; check that no MCP_GUARD_SHIM* env exists.
+	// Note: shim_exec swaps helper mode only via env; check that no WARDCAGE_SHIM* env exists.
 	if err := cmd.Run(); err != nil {
 		_ = r.Close()
 		t.Fatalf("shim_exec failed: %v\nstdout=%s\nstderr=%s", err, shimOut.String(), shimErr.String())
@@ -286,7 +286,7 @@ func TestLinux_ProcessGroupKillTree(t *testing.T) {
 	mp, err := StartProcess(ctx, ProcessOptions{
 		Command: os.Args[0],
 		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
-		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=spawn_grandchild"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=spawn_grandchild"},
 		Stdout:  &out,
 	})
 	if err != nil {
@@ -327,7 +327,6 @@ func TestLinux_ProcessGroupKillTree(t *testing.T) {
 	}
 }
 
-
 func TestLinux_V8VirtualReserve(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -336,7 +335,7 @@ func TestLinux_V8VirtualReserve(t *testing.T) {
 	v8Proc, err := StartProcess(ctx, ProcessOptions{
 		Command: os.Args[0],
 		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
-		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=v8_reserve"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=v8_reserve"},
 		Stdout:  &v8Out,
 		Stderr:  &v8Err,
 	})

@@ -11,8 +11,8 @@ import (
 const langIDChinesePrimary = 0x04
 
 var (
-	modKernel32                   = windows.NewLazySystemDLL("kernel32.dll")
-	procGetUserDefaultUILanguage  = modKernel32.NewProc("GetUserDefaultUILanguage")
+	modKernel32                  = windows.NewLazySystemDLL("kernel32.dll")
+	procGetUserDefaultUILanguage = modKernel32.NewProc("GetUserDefaultUILanguage")
 )
 
 func detectOSLocale() Lang {

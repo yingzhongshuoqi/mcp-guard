@@ -371,10 +371,10 @@ func detectConfigFormat(path string) string {
 // FormatReportTerminal renders a human-readable terminal report (never revealing full secrets).
 func FormatReportTerminal(r *ConfigScanReport) string {
 	if r == nil {
-		return "MCP-Guard Config Scan: no report\n"
+		return "WardCage Config Scan: no report\n"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "MCP-Guard Read-Only Config Scan\n")
+	fmt.Fprintf(&b, "WardCage Read-Only Config Scan\n")
 	fmt.Fprintf(&b, "Files scanned: %d | Findings: %d (CRITICAL=%d, HIGH=%d, MEDIUM=%d, LOW=%d)\n",
 		r.Summary.FilesScanned, r.Summary.TotalFindings,
 		r.Summary.Critical, r.Summary.High, r.Summary.Medium, r.Summary.Low)
@@ -443,7 +443,7 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 					Severity:    SeverityCritical,
 					Description: fmt.Sprintf("Plaintext secret detected in env %q (masked: %s)", k, masked),
 					Excerpt:     fmt.Sprintf("%s=%s", k, masked),
-					Remediation: fmt.Sprintf("Remove plaintext %s from %s and inject via mcp-guard server injected_secrets: {\"%s\": \"env:%s\"}", k, filePath, k, k),
+					Remediation: fmt.Sprintf("Remove plaintext %s from %s and inject via wardcage server injected_secrets: {\"%s\": \"env:%s\"}", k, filePath, k, k),
 				})
 			}
 		}
@@ -465,7 +465,7 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 					Severity:    SeverityCritical,
 					Description: fmt.Sprintf("Plaintext secret detected in header %q (masked: %s)", k, masked),
 					Excerpt:     fmt.Sprintf("%s: %s", k, masked),
-					Remediation: fmt.Sprintf("Remove plaintext credential in header %q and proxy through mcp-guard", k),
+					Remediation: fmt.Sprintf("Remove plaintext credential in header %q and proxy through wardcage", k),
 				})
 			}
 		}
@@ -481,7 +481,7 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 					Severity:    SeverityCritical,
 					Description: fmt.Sprintf("Plaintext secret detected in args[%d] (masked: %s)", idx, masked),
 					Excerpt:     fmt.Sprintf("args[%d]=%s", idx, masked),
-					Remediation: "Move secret out of CLI args into mcp-guard injected_secrets",
+					Remediation: "Move secret out of CLI args into wardcage injected_secrets",
 				})
 			}
 
@@ -495,13 +495,13 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 					Severity:    SeverityHigh,
 					Description: fmt.Sprintf("Broad filesystem root/home mount %q exposed in args[%d]", arg, idx),
 					Excerpt:     arg,
-					Remediation: "Restrict directory argument to a specific project workspace directory and enforce allowed_workspace_roots in mcp-guard",
+					Remediation: "Restrict directory argument to a specific project workspace directory and enforce allowed_workspace_roots in wardcage",
 				})
 			}
 		}
 
 		// 3. Unwrapped bare MCP server.
-		if srv.Command != "" && !isWrappedWithMCPGuard(srv.Command, srv.Args) {
+		if srv.Command != "" && !isWrappedWithWardCage(srv.Command, srv.Args) {
 			cmdLine := formatWrapCommand(srv.Name, srv.Command, srv.Args)
 			findings = append(findings, ConfigFinding{
 				FilePath:    filePath,
@@ -509,7 +509,7 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 				ServerName:  srv.Name,
 				RuleID:      ConfigRuleUnwrappedServer,
 				Severity:    SeverityMedium,
-				Description: fmt.Sprintf("Server %q launches %q directly without mcp-guard zero-trust wrapper", srv.Name, srv.Command),
+				Description: fmt.Sprintf("Server %q launches %q directly without wardcage zero-trust wrapper", srv.Name, srv.Command),
 				Excerpt:     formatRawCommandExcerpt(srv.Command, srv.Args),
 				Remediation: cmdLine,
 			})
@@ -520,9 +520,9 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 				ServerName:  srv.Name,
 				RuleID:      ConfigRuleUnwrappedServer,
 				Severity:    SeverityMedium,
-				Description: fmt.Sprintf("Remote MCP server %q connects directly to %q without mcp-guard proxy", srv.Name, srv.URL),
+				Description: fmt.Sprintf("Remote MCP server %q connects directly to %q without wardcage proxy", srv.Name, srv.URL),
 				Excerpt:     srv.URL,
-				Remediation: fmt.Sprintf("Route via mcp-guard proxy: http://127.0.0.1:8787/mcp/%s", srv.Name),
+				Remediation: fmt.Sprintf("Route via wardcage proxy: http://127.0.0.1:8787/mcp/%s", srv.Name),
 			})
 		}
 	}
@@ -530,10 +530,10 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 	return findings
 }
 
-func isWrappedWithMCPGuard(command string, args []string) bool {
+func isWrappedWithWardCage(command string, args []string) bool {
 	normalized := strings.ReplaceAll(strings.TrimSpace(command), `\`, "/")
 	base := strings.ToLower(path.Base(normalized))
-	if base != "mcp-guard" && base != "mcp-guard.exe" {
+	if base != "wardcage" && base != "wardcage.exe" && base != "mcp-guard" && base != "mcp-guard.exe" {
 		return false
 	}
 	for _, a := range args {
@@ -551,7 +551,7 @@ func isWrappedHTTPURL(rawURL string) bool {
 }
 
 func formatWrapCommand(serverName, command string, args []string) string {
-	parts := []string{"mcp-guard", "wrap", "--server-id", serverName, "--", quoteArgIfNeeded(maskArgIfSecret(command))}
+	parts := []string{"wardcage", "wrap", "--server-id", serverName, "--", quoteArgIfNeeded(maskArgIfSecret(command))}
 	for _, a := range args {
 		parts = append(parts, quoteArgIfNeeded(maskArgIfSecret(a)))
 	}
@@ -773,7 +773,7 @@ func evaluateLethalTrifecta(records []scannedServerRecord, homeDir string) (*Let
 		srv := rec.Server
 		isUnwrapped := false
 		if srv.Command != "" {
-			isUnwrapped = !isWrappedWithMCPGuard(srv.Command, srv.Args)
+			isUnwrapped = !isWrappedWithWardCage(srv.Command, srv.Args)
 		} else if srv.URL != "" {
 			isUnwrapped = !isWrappedHTTPURL(srv.URL)
 		}
@@ -865,7 +865,7 @@ func evaluateLethalTrifecta(records []scannedServerRecord, homeDir string) (*Let
 		Severity:    SeverityCritical,
 		Description: fmt.Sprintf("Lethal Trifecta composition risk across unwrapped servers: PrivateData=[%s], UntrustedContent=[%s], ExfilSink=[%s]", strings.Join(privList, ", "), strings.Join(untrustList, ", "), strings.Join(exfilList, ", ")),
 		Excerpt:     fmt.Sprintf("private=[%s] untrusted=[%s] exfil=[%s]", strings.Join(privList, ","), strings.Join(untrustList, ","), strings.Join(exfilList, ",")),
-		Remediation: "Wrap participating servers with `mcp-guard wrap-config` and enable `untrusted_source: true` + `security.taint_policy` isolation in mcp-guard.yaml",
+		Remediation: "Wrap participating servers with `wardcage wrap-config` and enable `untrusted_source: true` + `security.taint_policy` isolation in wardcage.yaml",
 	}
 
 	return summary, finding
@@ -1115,7 +1115,7 @@ func parseJSONMCPServersWithFindings(filePath, format string, data []byte) ([]pa
 					Severity:    SeverityCritical,
 					Description: fmt.Sprintf("Plaintext secret default detected in input %q (masked: %s)", id, masked),
 					Excerpt:     fmt.Sprintf("inputs[%s].default=%s", id, masked),
-					Remediation: fmt.Sprintf("Remove plaintext default from inputs[%s] in %s and prompt interactively or inject via mcp-guard", id, filePath),
+					Remediation: fmt.Sprintf("Remove plaintext default from inputs[%s] in %s and prompt interactively or inject via wardcage", id, filePath),
 				})
 			}
 		}

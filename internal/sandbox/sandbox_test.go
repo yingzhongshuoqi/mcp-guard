@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 // TestHelperSandboxProcess is an internal test helper entrypoint invoked by subprocess tests.
 func TestHelperSandboxProcess(t *testing.T) {
-	mode := os.Getenv("MCP_GUARD_SANDBOX_HELPER")
+	mode := os.Getenv("WARDCAGE_SANDBOX_HELPER")
 	if mode == "" {
 		return
 	}
@@ -255,7 +255,7 @@ func TestStartProcess_PipesKillAndV8Compat(t *testing.T) {
 	mp, err := StartProcess(ctx, ProcessOptions{
 		Command: os.Args[0],
 		Args:    []string{"-test.run=^TestHelperSandboxProcess$"},
-		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=cat_stdin", "ONLY_ALLOWED=yes"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=cat_stdin", "ONLY_ALLOWED=yes"},
 		Stderr:  &stderrBuf,
 	})
 	if err != nil {
@@ -285,7 +285,7 @@ func TestStartProcess_PipesKillAndV8Compat(t *testing.T) {
 	sleepProc, err := StartProcess(ctx, ProcessOptions{
 		Command: os.Args[0],
 		Args:    []string{"-test.run=^TestHelperSandboxProcess$"},
-		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=sleep"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=sleep"},
 	})
 	if err != nil {
 		t.Fatalf("StartProcess(sleep): %v", err)
@@ -305,7 +305,7 @@ func TestStartProcess_PipesKillAndV8Compat(t *testing.T) {
 	exitProc, err := StartProcess(ctx, ProcessOptions{
 		Command: os.Args[0],
 		Args:    []string{"-test.run=^TestHelperSandboxProcess$"},
-		Env:     []string{"MCP_GUARD_SANDBOX_HELPER=exit_code"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=exit_code"},
 		Stderr:  &exitErrBuf,
 	})
 	if err != nil {

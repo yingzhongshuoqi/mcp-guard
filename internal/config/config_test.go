@@ -47,7 +47,7 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Security.ClassifierHook.TimeoutMs != 150 {
 		t.Fatalf("expected ClassifierHook.TimeoutMs=150, got %d", cfg.Security.ClassifierHook.TimeoutMs)
 	}
-	if cfg.Observability.SQLitePath != "~/.mcp-guard/ledger.db" {
+	if cfg.Observability.SQLitePath != "~/.wardcage/ledger.db" {
 		t.Fatalf("unexpected SQLitePath: %q", cfg.Observability.SQLitePath)
 	}
 	if cfg.Observability.SQLiteSynchronous != "NORMAL" {
@@ -109,7 +109,7 @@ security:
 
 func TestLoadFullSchemaRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "mcp-guard.yaml")
+	cfgPath := filepath.Join(dir, "wardcage.yaml")
 	fullYAML := `version: 1
 daemon:
   listen: "127.0.0.1:9988"
@@ -141,7 +141,7 @@ security:
       - "write_fs"
 
 observability:
-  sqlite_path: "/var/lib/mcp-guard/ledger.db"
+  sqlite_path: "/var/lib/wardcage/ledger.db"
   sqlite_synchronous: "FULL"
   audit_low_risk_flush_ms: 25
   otel_endpoint: "http://127.0.0.1:4318/v1/traces"
@@ -394,11 +394,13 @@ func TestValidateOriginEntry(t *testing.T) {
 func TestResolveStateDirPrecedence(t *testing.T) {
 	homeDir := t.TempDir()
 	envDir := filepath.Join(t.TempDir(), "from-env")
+	legacyEnvDir := filepath.Join(t.TempDir(), "from-legacy-env")
 	overrideDir := filepath.Join(t.TempDir(), "from-flag")
 
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv(EnvStateDir, envDir)
+	t.Setenv(LegacyEnvStateDir, legacyEnvDir)
 
 	got, err := ResolveStateDir(overrideDir)
 	if err != nil {
@@ -419,11 +421,45 @@ func TestResolveStateDirPrecedence(t *testing.T) {
 	t.Setenv(EnvStateDir, "")
 	got, err = ResolveStateDir("")
 	if err != nil {
-		t.Fatalf("ResolveStateDir home fallback failed: %v", err)
+		t.Fatalf("ResolveStateDir legacy env fallback failed: %v", err)
 	}
-	wantHome := filepath.Join(homeDir, ".mcp-guard")
-	if got != wantHome {
-		t.Fatalf("expected home fallback %q, got %q", wantHome, got)
+	if got != filepath.Clean(legacyEnvDir) {
+		t.Fatalf("expected legacy env dir %q, got %q", filepath.Clean(legacyEnvDir), got)
+	}
+
+	t.Setenv(LegacyEnvStateDir, "")
+	got, usedLegacy, hint, err := ResolveStateDirWithCompat("")
+	if err != nil {
+		t.Fatalf("ResolveStateDirWithCompat home fallback failed: %v", err)
+	}
+	wantHome := filepath.Join(homeDir, ".wardcage")
+	if got != wantHome || usedLegacy || hint != "" {
+		t.Fatalf("expected (%q, false, \"\"), got (%q, %v, %q)", wantHome, got, usedLegacy, hint)
+	}
+
+	// Legacy ~/.mcp-guard dir fallback when ~/.wardcage does not exist.
+	legacyHomeDir := filepath.Join(homeDir, ".mcp-guard")
+	if err := os.MkdirAll(legacyHomeDir, 0o700); err != nil {
+		t.Fatalf("mkdir legacyHomeDir: %v", err)
+	}
+	got, usedLegacy, hint, err = ResolveStateDirWithCompat("")
+	if err != nil {
+		t.Fatalf("ResolveStateDirWithCompat legacy dir fallback failed: %v", err)
+	}
+	if got != legacyHomeDir || !usedLegacy || hint == "" {
+		t.Fatalf("expected (%q, true, non-empty hint), got (%q, %v, %q)", legacyHomeDir, got, usedLegacy, hint)
+	}
+
+	// Once ~/.wardcage exists, primary dir wins with no legacy hint.
+	if err := os.MkdirAll(wantHome, 0o700); err != nil {
+		t.Fatalf("mkdir wantHome: %v", err)
+	}
+	got, usedLegacy, hint, err = ResolveStateDirWithCompat("")
+	if err != nil {
+		t.Fatalf("ResolveStateDirWithCompat primary dir failed: %v", err)
+	}
+	if got != wantHome || usedLegacy || hint != "" {
+		t.Fatalf("expected (%q, false, \"\"), got (%q, %v, %q)", wantHome, got, usedLegacy, hint)
 	}
 }
 
@@ -521,6 +557,8 @@ servers:
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv(EnvStateDir, "")
+	t.Setenv(LegacyEnvStateDir, "")
 
 	stateDir := filepath.Join(dir, "state")
 	defCfg := DefaultConfig()
@@ -544,12 +582,12 @@ servers:
 		t.Fatalf("got %q, want %q", got, wantCustom)
 	}
 
-	// Default config with empty stateDir expands ~/.mcp-guard/ledger.db.
+	// Default config with empty stateDir expands ~/.wardcage/ledger.db.
 	got, err = ResolveSQLitePath(nil, "")
 	if err != nil {
 		t.Fatalf("ResolveSQLitePath nil+empty: %v", err)
 	}
-	wantFallback := filepath.Join(fakeHome, ".mcp-guard", "ledger.db")
+	wantFallback := filepath.Join(fakeHome, ".wardcage", "ledger.db")
 	if got != wantFallback {
 		t.Fatalf("got %q, want %q", got, wantFallback)
 	}
