@@ -53,9 +53,10 @@ type HTTPProxyOptions struct {
 	HITLClient      HITLClient
 	DockerClient    DockerClient
 	AuditClient     AuditClient
-	ClassifierHook  policy.ClassifierHook
-	LocalTaintCache *taint.LocalTaintCache
-	OnSecretLeak    func(policy.SecretLeakEvent)
+	ClassifierHook        policy.ClassifierHook
+	LocalTaintCache       *taint.LocalTaintCache
+	OnSecretLeak          func(policy.SecretLeakEvent)
+	OnActiveRequestChange func(delta int64)
 }
 
 type httpSession struct {
@@ -69,6 +70,8 @@ type httpSession struct {
 	revalMu            sync.Mutex
 	catalogMu          sync.Mutex
 	cachedPins         []scanner.PinVerifyInput
+	toolPinStatuses    map[string]string
+	toolAnnotations    map[string]string
 	pendingReverseMu   sync.Mutex
 	pendingReverseReqs map[string]struct{}
 	lastActive         atomic.Int64
@@ -158,9 +161,10 @@ type HTTPProxyHandler struct {
 	effectiveApprover policy.HITLApprover
 	pipeClients       pipelineClients
 	classifierHook    policy.ClassifierHook
-	localTaintCache   *taint.LocalTaintCache
-	hitlReg           *hitlCancelRegistry
-	onSecretLeak      func(policy.SecretLeakEvent)
+	localTaintCache       *taint.LocalTaintCache
+	hitlReg               *hitlCancelRegistry
+	onSecretLeak          func(policy.SecretLeakEvent)
+	onActiveRequestChange func(int64)
 
 	clientsMu sync.RWMutex
 	clients   map[string]*http.Client
@@ -223,6 +227,15 @@ func NewHTTPProxyHandler(opts HTTPProxyOptions) *HTTPProxyHandler {
 		policyEngine, policyErr = policy.NewEngine(cfg)
 	}
 
+	classifierHook := opts.ClassifierHook
+	if classifierHook == nil && cfg.Security.ClassifierHook.Enabled {
+		var cerr error
+		classifierHook, cerr = policy.NewClassifierHook(cfg.Security.ClassifierHook)
+		if cerr != nil && policyErr == nil {
+			policyErr = cerr
+		}
+	}
+
 	hitlTimeoutSec := cfg.Daemon.HitlTimeoutSec
 	if hitlTimeoutSec <= 0 {
 		hitlTimeoutSec = config.DefaultHitlTimeoutSec
@@ -240,6 +253,16 @@ func NewHTTPProxyHandler(opts HTTPProxyOptions) *HTTPProxyHandler {
 		hitlTimeoutSec,
 	)
 
+	if cfg.Security.TaintPolicy.TTLSec > 0 {
+		taintTTL := time.Duration(cfg.Security.TaintPolicy.TTLSec) * time.Second
+		if opts.LocalTaintCache != nil {
+			opts.LocalTaintCache.SetTTL(taintTTL)
+		}
+		if mt, ok := pipeClients.taint.(*memoryTaintClient); ok {
+			mt.SetTTL(taintTTL)
+		}
+	}
+
 	sessionTTL := opts.SessionTTL
 	if sessionTTL <= 0 {
 		sessionTTL = defaultHTTPSessionTTL
@@ -250,33 +273,34 @@ func NewHTTPProxyHandler(opts HTTPProxyOptions) *HTTPProxyHandler {
 	}
 
 	return &HTTPProxyHandler{
-		cfg:               cfg,
-		listenPort:        strings.TrimSpace(opts.ListenPort),
-		sessionTTL:        sessionTTL,
-		nowFn:             nowFn,
-		allowedOrigins:    originSet,
-		standalone:        opts.Standalone,
-		strictDaemon:      strict,
-		isDaemonKilled:    opts.IsDaemonKilled,
-		ipcClient:         opts.IPCClient,
-		stateDir:          stateDir,
-		validator:         opts.Validator,
-		overrideClient:    opts.HTTPClient,
-		pinStore:          pinStore,
-		policyEngine:      policyEngine,
-		policyErr:         policyErr,
-		hitlApprover:      opts.HITLApprover,
-		effectiveApprover: effectiveApprover,
-		pipeClients:       pipeClients,
-		classifierHook:    opts.ClassifierHook,
-		localTaintCache:   opts.LocalTaintCache,
-		hitlReg:           newHITLCancelRegistry(),
-		onSecretLeak:      opts.OnSecretLeak,
-		clients:           make(map[string]*http.Client),
-		streamClients:     make(map[string]*http.Client),
-		redactors:         make(map[string]*serverRedactorEntry),
-		sessionCatalogs:   make(map[string]*scanner.NamespaceMapper),
-		sessions:          make(map[string]*httpSession),
+		cfg:                   cfg,
+		listenPort:            strings.TrimSpace(opts.ListenPort),
+		sessionTTL:            sessionTTL,
+		nowFn:                 nowFn,
+		allowedOrigins:        originSet,
+		standalone:            opts.Standalone,
+		strictDaemon:          strict,
+		isDaemonKilled:        opts.IsDaemonKilled,
+		ipcClient:             opts.IPCClient,
+		stateDir:              stateDir,
+		validator:             opts.Validator,
+		overrideClient:        opts.HTTPClient,
+		pinStore:              pinStore,
+		policyEngine:          policyEngine,
+		policyErr:             policyErr,
+		hitlApprover:          opts.HITLApprover,
+		effectiveApprover:     effectiveApprover,
+		pipeClients:           pipeClients,
+		classifierHook:        classifierHook,
+		localTaintCache:       opts.LocalTaintCache,
+		hitlReg:               newHITLCancelRegistry(),
+		onSecretLeak:          opts.OnSecretLeak,
+		onActiveRequestChange: opts.OnActiveRequestChange,
+		clients:               make(map[string]*http.Client),
+		streamClients:         make(map[string]*http.Client),
+		redactors:             make(map[string]*serverRedactorEntry),
+		sessionCatalogs:       make(map[string]*scanner.NamespaceMapper),
+		sessions:              make(map[string]*httpSession),
 	}
 }
 
@@ -309,6 +333,10 @@ func (h *HTTPProxyHandler) GetSessionInfo(mcpSessionID string) (sessionID string
 
 // ServeHTTP handles POST, GET, and DELETE /mcp/{server_id} requests.
 func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.onActiveRequestChange != nil {
+		h.onActiveRequestChange(1)
+		defer h.onActiveRequestChange(-1)
+	}
 	if !h.isAllowedHost(r.Host) {
 		http.Error(w, "forbidden host", http.StatusForbidden)
 		return
@@ -801,6 +829,8 @@ func (h *HTTPProxyHandler) handleInitialize(
 		sm:                sm,
 		nsMapper:          h.getOrCreateSessionMapper(sessionID),
 		taskMeta:          newTaskMetaTracker(),
+		toolPinStatuses:   make(map[string]string),
+		toolAnnotations:   make(map[string]string),
 	}
 	sess.lastActive.Store(h.now().UnixNano())
 
@@ -1328,30 +1358,53 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 			if len(pinsCopy) == 0 {
 				return nil
 			}
-			return recheckCachedPins(rctx, serverID, srv, h.pinStore, sess.sm, pinsCopy)
+			updatedStatuses, rerr := recheckCachedPinsWithMode(rctx, serverID, h.cfg, srv, h.pinStore, sess.sm, pinsCopy)
+			if rerr != nil {
+				return rerr
+			}
+			if updatedStatuses != nil {
+				sess.catalogMu.Lock()
+				sess.toolPinStatuses = updatedStatuses
+				sess.catalogMu.Unlock()
+			}
+			return nil
 		}
+		pinStatusFn := func(name string) string {
+			sess.catalogMu.Lock()
+			defer sess.catalogMu.Unlock()
+			return sess.toolPinStatuses[name]
+		}
+		annFn := func(name string) string {
+			sess.catalogMu.Lock()
+			defer sess.catalogMu.Unlock()
+			return sess.toolAnnotations[name]
+		}
+		isMultiServer := h.cfg != nil && len(h.cfg.Servers) > 1
 		res, perr := executeToolsCallPipeline(ctx, toolsCallPipelineInput{
-			ServerID:        serverID,
-			SessionID:       sess.sessionID,
-			Config:          h.cfg,
-			Server:          srv,
-			SM:              sess.sm,
-			NSMapper:        sess.nsMapper,
-			PolicyEngine:    h.policyEngine,
-			Clients:         h.pipeClients,
-			HITLApprover:    h.hitlApprover,
-			HITLRegistry:    h.hitlReg,
-			ClassifierHook:  h.classifierHook,
-			LocalTaintCache: h.localTaintCache,
-			IsKilled:        h.isDaemonKilled,
-			StrictDaemon:    h.strictDaemon,
-			Standalone:      h.standalone,
-			RequestID:       env.ID,
-			StartTime:       startTime,
-			RawItem:         rawItem,
-			RawParams:       env.Params,
-			RevalidateFn:    revalidateFn,
-			RecheckPinsFn:   recheckFn,
+			ServerID:          serverID,
+			SessionID:         sess.sessionID,
+			Config:            h.cfg,
+			Server:            srv,
+			IsMultiServer:     isMultiServer,
+			ToolPinStatusFn:   pinStatusFn,
+			ToolAnnotationsFn: annFn,
+			SM:                sess.sm,
+			NSMapper:          sess.nsMapper,
+			PolicyEngine:      h.policyEngine,
+			Clients:           h.pipeClients,
+			HITLApprover:      h.hitlApprover,
+			HITLRegistry:      h.hitlReg,
+			ClassifierHook:    h.classifierHook,
+			LocalTaintCache:   h.localTaintCache,
+			IsKilled:          h.isDaemonKilled,
+			StrictDaemon:      h.strictDaemon,
+			Standalone:        h.standalone,
+			RequestID:         env.ID,
+			StartTime:         startTime,
+			RawItem:           rawItem,
+			RawParams:         env.Params,
+			RevalidateFn:      revalidateFn,
+			RecheckPinsFn:     recheckFn,
 		})
 		if perr != nil {
 			code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
@@ -1363,6 +1416,7 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 		meta.decision = res.Decision
 		meta.argsSHA256 = res.ArgsSHA256
 		meta.taintFlags = res.TaintFlags
+		meta.sensitiveRead = res.SensitiveRead
 		meta.classifierTimedOut = res.ClassifierTimedOut
 		meta.preAudited = res.PreAudited
 
@@ -1568,16 +1622,19 @@ func (h *HTTPProxyHandler) revalidateCatalogHTTP(
 			return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "upstream returned error during tools/list revalidation"}
 		}
 
-		_, pins, verr := validateAndProcessToolsListWithEpoch(
+		isMultiServer := h.cfg != nil && len(h.cfg.Servers) > 1
+		vres, verr := validateAndProcessToolsListFull(
 			ctx, serverID, serverID, upEnv.Result,
 			h.cfg, srv, h.pinStore, h.policyEngine, sess.nsMapper, sess.sm, h.validator,
-			true, expectedEpoch, false,
+			isMultiServer, true, expectedEpoch, false,
 		)
 		if verr != nil {
 			return verr
 		}
 		sess.catalogMu.Lock()
-		sess.cachedPins = pins
+		sess.cachedPins = vres.pins
+		sess.toolPinStatuses = vres.pinStatuses
+		sess.toolAnnotations = vres.toolAnnotations
 		sess.catalogMu.Unlock()
 
 		if sess.sm.ToolCatalogState() != protocol.ToolCatalogStaleRevalidating {
@@ -1608,10 +1665,11 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 	if len(bytes.TrimSpace(upEnv.Error)) == 0 && len(bytes.TrimSpace(upEnv.Result)) > 0 {
 		switch meta.method {
 		case "tools/list":
-			rewritten, pins, verr := validateAndProcessToolsListWithEpoch(
+			isMultiServer := h.cfg != nil && len(h.cfg.Servers) > 1
+			vres, verr := validateAndProcessToolsListFull(
 				ctx, serverID, serverID, upEnv.Result,
 				h.cfg, srv, h.pinStore, h.policyEngine, sess.nsMapper, sess.sm, h.validator,
-				checkEpoch, expectedEpoch, true,
+				isMultiServer, checkEpoch, expectedEpoch, true,
 			)
 			if verr != nil {
 				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
@@ -1619,9 +1677,11 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 				return verr
 			}
 			sess.catalogMu.Lock()
-			sess.cachedPins = pins
+			sess.cachedPins = vres.pins
+			sess.toolPinStatuses = vres.pinStatuses
+			sess.toolAnnotations = vres.toolAnnotations
 			sess.catalogMu.Unlock()
-			upEnv.Result = rewritten
+			upEnv.Result = vres.rewritten
 		case "resources/list", "prompts/list":
 			if verr := validateListScanResult(serverID, meta.method, upEnv.Result); verr != nil {
 				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)

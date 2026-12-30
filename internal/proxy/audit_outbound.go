@@ -167,6 +167,7 @@ type outboundCallMeta struct {
 	decision           string
 	argsSHA256         string
 	taintFlags         uint32
+	sensitiveRead      bool
 	classifierTimedOut bool
 	preAudited         bool
 	taskID             string
@@ -370,11 +371,82 @@ func hasTagFold(tags []string, target string) bool {
 }
 
 func isExternalURI(uri string) bool {
-	trimmed := strings.TrimSpace(uri)
-	if trimmed == "" {
+	lower := strings.ToLower(strings.TrimSpace(uri))
+	if lower == "" {
 		return false
 	}
-	return !strings.HasPrefix(strings.ToLower(trimmed), "file://")
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "ftp://") ||
+		strings.HasPrefix(lower, "ws://") ||
+		strings.HasPrefix(lower, "wss://")
+}
+
+func isPublicDocsServer(serverID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(serverID))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "context7") {
+		return true
+	}
+	tokens := strings.FieldsFunc(lower, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	for _, tok := range tokens {
+		switch tok {
+		case "docs", "devdocs", "mdn", "publicdocs":
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitiveLocalPathOrURI(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || isExternalURI(trimmed) {
+		return false
+	}
+	lower := strings.ToLower(strings.ReplaceAll(trimmed, `\`, "/"))
+	if strings.HasPrefix(lower, "file://") {
+		lower = strings.TrimPrefix(lower, "file://")
+		if idx := strings.IndexByte(lower, '/'); idx >= 0 && !strings.HasPrefix(lower, "/") {
+			lower = lower[idx:]
+		}
+	}
+	if strings.Contains(lower, "/.ssh/") ||
+		strings.Contains(lower, "/.aws/") ||
+		strings.Contains(lower, "/.gnupg/") ||
+		strings.Contains(lower, "/.kube/config") ||
+		lower == "/etc/shadow" ||
+		lower == "/etc/passwd" ||
+		strings.HasSuffix(lower, "/etc/shadow") ||
+		strings.HasSuffix(lower, "/etc/passwd") {
+		return true
+	}
+	base := lower
+	if idx := strings.LastIndexByte(lower, '/'); idx >= 0 {
+		base = lower[idx+1:]
+	}
+	if base == "" {
+		return false
+	}
+	switch base {
+	case ".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials", "credentials.json":
+		return true
+	}
+	if strings.HasPrefix(base, ".env.") {
+		switch base {
+		case ".env.example", ".env.sample", ".env.template":
+			return false
+		default:
+			return true
+		}
+	}
+	if strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") {
+		return true
+	}
+	return false
 }
 
 // processOutboundEnvelope executes the strict 4-step outbound protocol pipeline for
@@ -520,7 +592,8 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 	}
 
 	// Step 2 & Step 3 (result path): strip invisible/Bidi, truncate to max_response_bytes,
-	// and fence untrusted payload text fields when required.
+	// fence untrusted display text fields only (leaving structuredContent 100% intact),
+	// and write _meta.wardcage taint metadata when structuredContent is present.
 	var resultURIs []string
 	if len(bytes.TrimSpace(in.Envelope.Result)) > 0 {
 		resultURIs = extractResultURIs(in.Envelope.Result)
@@ -534,44 +607,49 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 		}
 	}
 
+	profile := "strict"
+	if in.Config != nil {
+		profile = in.Config.EffectiveProfile()
+	}
+	isPublicDocsSrv := isPublicDocsServer(in.ServerID) && !in.Server.UntrustedSourceSet && !hasTagFold(effectiveTags, "untrusted_read")
+	autoExternal := (profile == "guarded" || profile == "observe") && !in.Server.UntrustedSourceSet && config.IsKnownUntrustedExternalServer(in.ServerID)
+	effectiveUntrustedExternal := !isPublicDocsSrv && (in.Server.UntrustedSource || autoExternal)
+	relaxPromptsGet := profile == "guarded" || profile == "observe" || len(in.Server.AllowPrompts) > 0
+
 	shouldFence := false
 	fenceToolName := effectiveToolName
 	switch method {
 	case "tools/call":
-		shouldFence = in.Server.UntrustedSource || hasTagFold(effectiveTags, "untrusted_read")
+		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || hasTagFold(effectiveTags, "untrusted_read") || hasTagFold(effectiveTags, "public_docs")
 		if fenceToolName == "" {
 			fenceToolName = "tools/call"
 		}
 	case "resources/read":
-		shouldFence = in.Server.UntrustedSource || isExternalURI(in.Meta.resourceURI) || hasExternalPayloadURI
+		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || isExternalURI(in.Meta.resourceURI) || hasExternalPayloadURI
 		if fenceToolName == "" {
 			fenceToolName = "resources/read"
 		}
 	case "prompts/get":
-		shouldFence = true
+		if relaxPromptsGet {
+			shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || len(in.Meta.promptTaints) > 0 || hasExternalPayloadURI
+		} else {
+			shouldFence = true
+		}
 		if fenceToolName == "" {
 			fenceToolName = "prompts/get"
 		}
 	case "tasks/get", "tasks/result":
-		shouldFence = in.Server.UntrustedSource || hasTagFold(effectiveTags, "untrusted_read") || hasExternalPayloadURI
+		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || hasTagFold(effectiveTags, "untrusted_read") || hasTagFold(effectiveTags, "public_docs") || hasExternalPayloadURI
 		if fenceToolName == "" {
 			fenceToolName = method
 		}
 	}
 
-	if len(bytes.TrimSpace(in.Envelope.Result)) > 0 {
-		if perr := sanitizeTruncateAndFenceResult(in.Envelope, in.ServerID, fenceToolName, shouldFence, maxRespBytes); perr != nil {
-			return perr
-		}
-	}
+	var addFlags uint32
+	var addTaints []string
+	var reason string
 
-	// Step 4: Phase A Synchronous TAINT_SET ACK before emitting bytes to Agent stdout / HTTP response.
-	resultingTaintFlags := in.Meta.taintFlags
 	if len(bytes.TrimSpace(in.Envelope.Result)) > 0 {
-		var addFlags uint32
-		var addTaints []string
-		var reason string
-
 		addUnique := func(label string) {
 			trimmed := strings.TrimSpace(label)
 			if trimmed == "" {
@@ -583,11 +661,13 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 				}
 			}
 			addTaints = append(addTaints, trimmed)
-			switch trimmed {
+			switch strings.ToUpper(trimmed) {
 			case "TAINT_UNTRUSTED_EXTERNAL":
 				addFlags |= taint.TaintUntrustedExternal
 			case "TAINT_SENSITIVE_READ":
 				addFlags |= taint.TaintSensitiveRead
+			case "TAINT_PUBLIC_DOCS":
+				addFlags |= taint.TaintPublicDocs
 			}
 		}
 
@@ -599,6 +679,11 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 				addUnique("TAINT_UNTRUSTED_EXTERNAL")
 				if reason == "" {
 					reason = fmt.Sprintf("external resource read uri=%s", uri)
+				}
+			} else if isSensitiveLocalPathOrURI(uri) {
+				addUnique("TAINT_SENSITIVE_READ")
+				if reason == "" {
+					reason = fmt.Sprintf("sensitive resource read uri=%s", uri)
 				}
 			}
 			if ar, ok := matchAllowResource(uri, in.Server.AllowResources); ok && len(ar.TaintOnRead) > 0 {
@@ -613,11 +698,14 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 
 		switch method {
 		case "tools/call":
-			if in.Server.UntrustedSource || hasTagFold(effectiveTags, "untrusted_read") {
+			if isPublicDocsSrv || hasTagFold(effectiveTags, "public_docs") {
+				addUnique("TAINT_PUBLIC_DOCS")
+				reason = fmt.Sprintf("public docs tools/call server=%s tool=%s", in.ServerID, fenceToolName)
+			} else if effectiveUntrustedExternal || hasTagFold(effectiveTags, "untrusted_read") {
 				addUnique("TAINT_UNTRUSTED_EXTERNAL")
 				reason = fmt.Sprintf("untrusted tools/call server=%s tool=%s", in.ServerID, fenceToolName)
 			}
-			if hasTagFold(effectiveTags, "sensitive_read") {
+			if hasTagFold(effectiveTags, "sensitive_read") || in.Meta.sensitiveRead {
 				addUnique("TAINT_SENSITIVE_READ")
 				if reason == "" {
 					reason = fmt.Sprintf("sensitive_read tools/call server=%s tool=%s", in.ServerID, fenceToolName)
@@ -628,24 +716,56 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 			for _, u := range resultURIs {
 				checkResourceTaint(u)
 			}
-			if in.Server.UntrustedSource {
+			if isPublicDocsSrv {
+				addUnique("TAINT_PUBLIC_DOCS")
+				if reason == "" {
+					reason = fmt.Sprintf("public docs resources/read server=%s", in.ServerID)
+				}
+			} else if effectiveUntrustedExternal {
 				addUnique("TAINT_UNTRUSTED_EXTERNAL")
 				if reason == "" {
 					reason = fmt.Sprintf("untrusted_source resources/read server=%s", in.ServerID)
 				}
 			}
 		case "prompts/get":
-			addUnique("TAINT_UNTRUSTED_EXTERNAL")
-			for _, label := range in.Meta.promptTaints {
-				addUnique(label)
+			if !relaxPromptsGet {
+				addUnique("TAINT_UNTRUSTED_EXTERNAL")
+				for _, label := range in.Meta.promptTaints {
+					addUnique(label)
+				}
+				reason = fmt.Sprintf("untrusted prompts/get server=%s", in.ServerID)
+			} else {
+				if effectiveUntrustedExternal || hasExternalPayloadURI {
+					addUnique("TAINT_UNTRUSTED_EXTERNAL")
+				} else if isPublicDocsSrv {
+					addUnique("TAINT_PUBLIC_DOCS")
+				}
+				if len(in.Meta.promptTaints) > 0 {
+					hasExplicitTier := false
+					for _, label := range in.Meta.promptTaints {
+						addUnique(label)
+						upper := strings.ToUpper(strings.TrimSpace(label))
+						if upper == "TAINT_UNTRUSTED_EXTERNAL" || upper == "TAINT_SENSITIVE_READ" || upper == "TAINT_PUBLIC_DOCS" {
+							hasExplicitTier = true
+						}
+					}
+					if !hasExplicitTier && !isPublicDocsSrv {
+						addUnique("TAINT_UNTRUSTED_EXTERNAL")
+					}
+				}
+				if addFlags != 0 || len(addTaints) > 0 {
+					reason = fmt.Sprintf("untrusted prompts/get server=%s", in.ServerID)
+				}
 			}
-			reason = fmt.Sprintf("untrusted prompts/get server=%s", in.ServerID)
 		case "tasks/get", "tasks/result":
-			if in.Server.UntrustedSource || hasTagFold(effectiveTags, "untrusted_read") {
+			if isPublicDocsSrv || hasTagFold(effectiveTags, "public_docs") {
+				addUnique("TAINT_PUBLIC_DOCS")
+				reason = fmt.Sprintf("public docs %s server=%s tool=%s", method, in.ServerID, fenceToolName)
+			} else if effectiveUntrustedExternal || hasTagFold(effectiveTags, "untrusted_read") {
 				addUnique("TAINT_UNTRUSTED_EXTERNAL")
 				reason = fmt.Sprintf("untrusted %s server=%s tool=%s", method, in.ServerID, fenceToolName)
 			}
-			if hasTagFold(effectiveTags, "sensitive_read") {
+			if hasTagFold(effectiveTags, "sensitive_read") || in.Meta.sensitiveRead {
 				addUnique("TAINT_SENSITIVE_READ")
 				if reason == "" {
 					reason = fmt.Sprintf("sensitive_read %s server=%s tool=%s", method, in.ServerID, fenceToolName)
@@ -656,6 +776,28 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 			}
 		}
 
+		var wardcageMeta map[string]any
+		if shouldFence || addFlags != 0 || len(addTaints) > 0 {
+			metaLabels := mergeTaintLabels(addTaints, addFlags)
+			if metaLabels == nil {
+				metaLabels = []string{}
+			}
+			wardcageMeta = map[string]any{
+				"tainted":      true,
+				"taint_labels": metaLabels,
+				"server_id":    in.ServerID,
+				"tool":         fenceToolName,
+			}
+		}
+
+		if perr := sanitizeTruncateAndFenceResult(in.Envelope, in.ServerID, fenceToolName, shouldFence, maxRespBytes, wardcageMeta); perr != nil {
+			return perr
+		}
+	}
+
+	// Step 4: Phase A Synchronous TAINT_SET ACK before emitting bytes to Agent stdout / HTTP response.
+	resultingTaintFlags := in.Meta.taintFlags
+	if len(bytes.TrimSpace(in.Envelope.Result)) > 0 {
 		if addFlags != 0 || len(addTaints) > 0 {
 			if in.TaintClient == nil {
 				if in.StrictDaemon && !in.Standalone {
@@ -676,12 +818,17 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 				} else {
 					resultingTaintFlags |= updated.TaintFlags
 					if in.LocalTaintCache != nil {
+						var expiresAtMs int64
+						if in.Config != nil && in.Config.Security.TaintPolicy.TTLSec > 0 {
+							expiresAtMs = time.Now().UnixMilli() + int64(in.Config.Security.TaintPolicy.TTLSec)*1000
+						}
 						in.LocalTaintCache.ApplyUpdate(taint.Snapshot{
 							SessionID:    updated.SessionID,
 							TaintFlags:   updated.TaintFlags,
 							ActiveTaints: append([]string(nil), updated.ActiveTaints...),
 							TaintEpoch:   updated.TaintEpoch,
 							TaintReason:  updated.TaintReason,
+							ExpiresAtMs:  expiresAtMs,
 						})
 					}
 				}
@@ -747,6 +894,46 @@ func encodeJSONCompact(val any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
+func mergeTaintLabels(labels []string, flags uint32) []string {
+	seen := make(map[string]struct{}, len(labels)+3)
+	out := make([]string, 0, len(labels)+3)
+	for _, lbl := range labels {
+		trimmed := strings.TrimSpace(lbl)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; !ok {
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	for _, lbl := range taint.FormatTaintLabels(flags) {
+		if _, ok := seen[lbl]; !ok {
+			seen[lbl] = struct{}{}
+			out = append(out, lbl)
+		}
+	}
+	return out
+}
+
+func stripInvisibleInResultValue(val any) any {
+	obj, ok := val.(map[string]any)
+	if !ok || obj == nil {
+		return stripInvisibleInValue(val)
+	}
+	for k, child := range obj {
+		if k == "structuredContent" || k == "_meta" {
+			continue
+		}
+		cleanK := taint.StripInvisibleAndBidi(k)
+		strippedChild := stripInvisibleInValue(child)
+		if cleanK != k {
+			delete(obj, k)
+		}
+		obj[cleanK] = strippedChild
+	}
+	return obj
+}
 func stripInvisibleInValue(val any) any {
 	switch v := val.(type) {
 	case string:
@@ -819,7 +1006,7 @@ func sanitizeAndTruncateError(env *protocol.JSONRPCEnvelope, maxBytes int) error
 	return nil
 }
 
-func sanitizeTruncateAndFenceResult(env *protocol.JSONRPCEnvelope, serverID, toolName string, shouldFence bool, maxBytes int) error {
+func sanitizeTruncateAndFenceResult(env *protocol.JSONRPCEnvelope, serverID, toolName string, shouldFence bool, maxBytes int, wardcageMeta map[string]any) error {
 	trimmed := bytes.TrimSpace(env.Result)
 	if len(trimmed) == 0 {
 		return nil
@@ -832,7 +1019,21 @@ func sanitizeTruncateAndFenceResult(env *protocol.JSONRPCEnvelope, serverID, too
 	if err != nil {
 		return nil
 	}
-	val = stripInvisibleInValue(val)
+	val = stripInvisibleInResultValue(val)
+
+	if obj, ok := val.(map[string]any); ok && obj != nil && wardcageMeta != nil {
+		if _, hasSC := obj["structuredContent"]; hasSC {
+			metaMap, isMap := obj["_meta"].(map[string]any)
+			if obj["_meta"] == nil {
+				metaMap = make(map[string]any)
+				obj["_meta"] = metaMap
+				isMap = true
+			}
+			if isMap && metaMap != nil {
+				metaMap["wardcage"] = wardcageMeta
+			}
+		}
+	}
 
 	var payloadLeaves []stringLeaf
 	collectPayloadTextLeaves(val, &payloadLeaves)
@@ -887,6 +1088,12 @@ func sanitizeTruncateAndFenceResult(env *protocol.JSONRPCEnvelope, serverID, too
 				if reEncoded, eerr := encodeJSONCompact(val); eerr == nil {
 					encoded = reEncoded
 				}
+			}
+		}
+		if len(encoded) > maxBytes {
+			return &protocol.ProtocolError{
+				Code:    -32000,
+				Message: fmt.Sprintf("response payload exceeds max_response_bytes (%d) and structuredContent cannot be truncated", maxBytes),
 			}
 		}
 	}
@@ -1128,17 +1335,6 @@ func collectPayloadTextLeaves(val any, out *[]stringLeaf) {
 			}
 		}
 	}
-	if sc, exists := obj["structuredContent"]; exists {
-		if _, isStr := sc.(string); isStr {
-			*out = append(*out, stringLeaf{
-				path: `["structuredContent"]`,
-				get:  func() string { s, _ := obj["structuredContent"].(string); return s },
-				set:  func(v string) { obj["structuredContent"] = v },
-			})
-		} else {
-			collectAllStringLeavesWithPath(sc, `["structuredContent"]`, out)
-		}
-	}
 }
 
 func collectAllStringLeaves(val any, out *[]stringLeaf) {
@@ -1196,7 +1392,7 @@ func collectNonStructuralStringLeaves(val any, prefix string, excluded map[strin
 		sort.Strings(keys)
 		for _, k := range keys {
 			switch k {
-			case "type", "role", "uri", "mimeType", "taskId", "status", "protocolVersion":
+			case "type", "role", "uri", "mimeType", "taskId", "status", "protocolVersion", "structuredContent", "_meta":
 				continue
 			}
 			child := v[k]

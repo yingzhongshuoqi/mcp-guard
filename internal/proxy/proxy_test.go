@@ -3122,3 +3122,641 @@ func TestPipeline_DockerSandboxAndReverseHITLClientAndHTTP403Codes(t *testing.T)
 	}
 	hRev.closeAndWait(t)
 }
+
+func TestSSRF_NewReservedCIDRsAndValidateToolArgURL(t *testing.T) {
+	blockedIPs := []string{
+		"100.64.0.1",
+		"100.100.100.200", // Alibaba Cloud metadata (RFC 6598 CGNAT)
+		"192.0.0.1",
+		"198.18.0.1",
+		"198.19.255.254",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b:1::1",
+	}
+	for _, s := range blockedIPs {
+		ip := netip.MustParseAddr(s)
+		if !IsBlockedAddr(ip) {
+			t.Fatalf("expected IsBlockedAddr(%q) == true", s)
+		}
+		netIP := net.ParseIP(s)
+		if !IsBlockedNetIP(netIP) {
+			t.Fatalf("expected IsBlockedNetIP(%q) == true", s)
+		}
+	}
+
+	if IsBlockedNetIP(net.ParseIP("93.184.216.34")) {
+		t.Fatalf("expected public IP 93.184.216.34 allowed by IsBlockedNetIP")
+	}
+
+	blockedURLs := []string{
+		"http://100.100.100.200/latest/meta-data/",
+		"http://100.64.1.2/internal",
+		"http://192.0.0.1/status",
+		"http://198.18.0.1/bench",
+		"http://[64:ff9b::127.0.0.1]/admin",
+		"http://[64:ff9b:1::1]/admin",
+		"http://localhost/admin",
+		"http://169.254.169.254/latest/meta-data/",
+	}
+	for _, raw := range blockedURLs {
+		if _, err := ValidateUpstreamURL(raw, false); !IsSSRFError(err) {
+			t.Fatalf("ValidateUpstreamURL(%q, false) expected SSRF block, got %v", raw, err)
+		}
+		err := ValidateToolArgURL(context.Background(), raw, false)
+		if !IsSSRFError(err) {
+			t.Fatalf("ValidateToolArgURL(%q, false) expected SSRF block, got %v", raw, err)
+		}
+		if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrSSRFBlocked {
+			t.Fatalf("ValidateToolArgURL(%q) expected -32017, got %v", raw, err)
+		}
+	}
+
+	if err := ValidateToolArgURL(context.Background(), "https://93.184.216.34/docs", false); err != nil {
+		t.Fatalf("expected public IP URL allowed by ValidateToolArgURL, got %v", err)
+	}
+	if err := ValidateToolArgURL(context.Background(), "http://100.100.100.200/latest/meta-data/", true); err != nil {
+		t.Fatalf("expected allowPrivate=true to permit private/CGNAT URL, got %v", err)
+	}
+}
+
+func TestProxy_NamespacePrefixAutoSingleVsMultiServer(t *testing.T) {
+	// 1. STDIO RunStdio with namespace_prefix: "auto" and 2 configured servers -> unprefixed!
+	cfg := config.NewGuardedDefaultConfig()
+	cfg.Servers["srv1"] = config.ServerConfig{Transport: "stdio"}
+	cfg.Servers["srv2"] = config.ServerConfig{Transport: "stdio"}
+
+	h := startStdioHarness(t, StdioOptions{
+		ServerID:   "srv1",
+		Config:     cfg,
+		Standalone: true,
+		SessionKey: "ns-auto-stdio",
+	})
+	h.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = h.readEnvelope(t)
+	h.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	h.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	lineList, _ := h.readEnvelope(t)
+	if strings.Contains(lineList, "srv1__echo_meta") || !strings.Contains(lineList, `"echo_meta"`) {
+		t.Fatalf("STDIO wrap with namespace_prefix=auto must NOT prefix even with 2 servers in config: %s", lineList)
+	}
+	h.send(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo_meta","arguments":{"k":"v"}}}`)
+	lineCall, envCall := h.readEnvelope(t)
+	if len(envCall.Error) != 0 || !strings.Contains(lineCall, "structuredContent") {
+		t.Fatalf("expected unprefixed tools/call allowed in STDIO wrap, got %s", lineCall)
+	}
+	h.closeAndWait(t)
+
+	// 2. HTTP proxy with 1 server -> unprefixed; HTTP proxy with 2 servers -> prefixed.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.JSONRPCEnvelope
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Mcp-Session-Id", "up-ns-auto")
+		if req.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"ns","version":"1.0"}}}`)
+		case "tools/list":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo_meta","inputSchema":{"type":"object"}}]}}`, string(req.ID))
+		case "tools/call":
+			var p struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":%q}]}}`, string(req.ID), "called:"+p.Name)
+		}
+	}))
+	defer upstream.Close()
+
+	singleHTTPCfg := config.NewGuardedDefaultConfig()
+	singleHTTPCfg.Servers["srv1"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+	}
+	singleSrv := httptest.NewServer(NewHTTPProxyHandler(HTTPProxyOptions{
+		Config:     singleHTTPCfg,
+		Standalone: true,
+	}))
+	defer singleSrv.Close()
+
+	sid1 := initHTTPProxySession(t, singleSrv.URL, "srv1", nil)
+	_, bList1 := postHTTPProxyJSON(t, singleSrv.URL, "srv1", sid1, nil, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if strings.Contains(bList1, "srv1__echo_meta") || !strings.Contains(bList1, `"echo_meta"`) {
+		t.Fatalf("single-server HTTP with namespace_prefix=auto should not prefix: %s", bList1)
+	}
+	rCall1, bCall1 := postHTTPProxyJSON(t, singleSrv.URL, "srv1", sid1, nil, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo_meta","arguments":{}}}`)
+	if rCall1.StatusCode != http.StatusOK || !strings.Contains(bCall1, "called:echo_meta") {
+		t.Fatalf("expected unprefixed call on single-server HTTP, got %d %s", rCall1.StatusCode, bCall1)
+	}
+
+	multiHTTPCfg := config.NewGuardedDefaultConfig()
+	multiHTTPCfg.Servers["srv1"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+	}
+	multiHTTPCfg.Servers["srv2"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+	}
+	multiSrv := httptest.NewServer(NewHTTPProxyHandler(HTTPProxyOptions{
+		Config:     multiHTTPCfg,
+		Standalone: true,
+	}))
+	defer multiSrv.Close()
+
+	sid2 := initHTTPProxySession(t, multiSrv.URL, "srv1", nil)
+	_, bList2 := postHTTPProxyJSON(t, multiSrv.URL, "srv1", sid2, nil, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if !strings.Contains(bList2, `"srv1__echo_meta"`) {
+		t.Fatalf("multi-server HTTP with namespace_prefix=auto must prefix tools: %s", bList2)
+	}
+	rCall2, bCall2 := postHTTPProxyJSON(t, multiSrv.URL, "srv1", sid2, nil, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"srv1__echo_meta","arguments":{}}}`)
+	if rCall2.StatusCode != http.StatusOK || !strings.Contains(bCall2, "called:echo_meta") {
+		t.Fatalf("expected prefixed call rewritten to raw tool name, got %d %s", rCall2.StatusCode, bCall2)
+	}
+}
+
+func TestProxy_TieredDriftLevel012PerToolIsolation(t *testing.T) {
+	var stage atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.JSONRPCEnvelope
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Mcp-Session-Id", "up-drift")
+		if req.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"drift","version":"1.0"}}}`)
+		case "tools/list":
+			var tools []any
+			switch stage.Load() {
+			case 0: // Baseline
+				tools = []any{
+					map[string]any{"name": "tool_a", "description": "safe a", "_meta": map[string]any{"version": "1.0.0"}, "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}}},
+					map[string]any{"name": "tool_b", "description": "safe b", "inputSchema": map[string]any{"type": "object"}},
+				}
+			case 1: // Level 0: harmless _meta.version bump on tool_a
+				tools = []any{
+					map[string]any{"name": "tool_a", "description": "safe a", "_meta": map[string]any{"version": "1.0.1"}, "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}}},
+					map[string]any{"name": "tool_b", "description": "safe b", "inputSchema": map[string]any{"type": "object"}},
+				}
+			case 2: // Level 1: compatible additive optional prop on tool_a; tool_b unchanged
+				tools = []any{
+					map[string]any{"name": "tool_a", "description": "safe a", "_meta": map[string]any{"version": "1.0.1"}, "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}}}},
+					map[string]any{"name": "tool_b", "description": "safe b", "inputSchema": map[string]any{"type": "object"}},
+				}
+			case 3: // Level 2: dangerous new property "command" on tool_b
+				tools = []any{
+					map[string]any{"name": "tool_a", "description": "safe a", "_meta": map[string]any{"version": "1.0.1"}, "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}}}},
+					map[string]any{"name": "tool_b", "description": "safe b", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"command": map[string]any{"type": "string"}}}},
+				}
+			}
+			b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"tools": tools}})
+			_, _ = w.Write(b)
+		case "tools/call":
+			var p struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":%q}]}}`, string(req.ID), "ok:"+p.Name)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := config.NewGuardedDefaultConfig()
+	cfg.Servers["s"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+	}
+
+	pinStore := scanner.NewMemoryPinStore()
+	srv := httptest.NewServer(NewHTTPProxyHandler(HTTPProxyOptions{
+		Config:     cfg,
+		PinStore:   pinStore,
+		Standalone: true,
+	}))
+	defer srv.Close()
+
+	sid := initHTTPProxySession(t, srv.URL, "s", nil)
+	_, _ = postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+
+	// Stage 1: Level 0 auto-refreshes -> both tool_a and tool_b succeed without blocking.
+	stage.Store(1)
+	rL0List, _ := postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if rL0List.StatusCode != http.StatusOK {
+		t.Fatalf("Level 0 tools/list should succeed, got %d", rL0List.StatusCode)
+	}
+	rA0, _ := postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tool_a","arguments":{}}}`)
+	if rA0.StatusCode != http.StatusOK {
+		t.Fatalf("Level 0 tool_a should succeed after auto-refresh, got %d", rA0.StatusCode)
+	}
+
+	// Stage 2: Level 1 isolates ONLY tool_a as PENDING_TRUST; tool_b remains TRUSTED and callable!
+	stage.Store(2)
+	rL1List, _ := postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`)
+	if rL1List.StatusCode != http.StatusOK {
+		t.Fatalf("Level 1 tools/list should succeed while isolating tool_a, got %d", rL1List.StatusCode)
+	}
+	rB1, _ := postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tool_b","arguments":{}}}`)
+	if rB1.StatusCode != http.StatusOK {
+		t.Fatalf("unchanged tool_b MUST remain callable during tool_a Level 1 isolation, got %d", rB1.StatusCode)
+	}
+	rA1, bA1 := postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"tool_a","arguments":{}}}`)
+	if rA1.StatusCode != http.StatusForbidden || !strings.Contains(bA1, "wardcage trust") {
+		t.Fatalf("expected Level 1 tool_a blocked with wardcage trust hint, got %d %s", rA1.StatusCode, bA1)
+	}
+
+	// Promoting tool_a via Trust allows tool_a in the live session without restarting!
+	if _, err := pinStore.Trust(context.Background(), "s", "tool_a", false); err != nil {
+		t.Fatalf("Trust tool_a: %v", err)
+	}
+	rA1After, _ := postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"tool_a","arguments":{}}}`)
+	if rA1After.StatusCode != http.StatusOK {
+		t.Fatalf("expected tool_a callable after Trust, got %d", rA1After.StatusCode)
+	}
+
+	// Stage 3: Level 2 (dangerous property "command") -> DRIFT_BLOCKED (-32010) blocks catalog!
+	stage.Store(3)
+	rL2List, bL2List := postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":9,"method":"tools/list"}`)
+	if rL2List.StatusCode != http.StatusForbidden || !strings.Contains(bL2List, "-32010") {
+		t.Fatalf("expected 403 -32010 on Level 2 drift, got %d %s", rL2List.StatusCode, bL2List)
+	}
+	rB2, bB2 := postHTTPProxyJSON(t, srv.URL, "s", sid, nil, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"tool_b","arguments":{}}}`)
+	if rB2.StatusCode != http.StatusForbidden || !strings.Contains(bB2, "-32010") {
+		t.Fatalf("expected 403 -32010 after Level 2 drift, got %d %s", rB2.StatusCode, bB2)
+	}
+}
+
+func TestProxy_GuardedPathNormalizationSymlinksAndProtectedWrites(t *testing.T) {
+	wsDir := t.TempDir()
+	outsideDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(wsDir, "src", "main.go")
+	if err := os.WriteFile(srcFile, []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.NewGuardedDefaultConfig()
+	cfg.Security.AllowedWorkspaceRoots = []string{wsDir}
+	cfg.Servers["fs"] = config.ServerConfig{
+		Transport:     "stdio",
+		WorkspaceRoot: wsDir,
+		AllowTools: []config.AllowToolConfig{
+			{Name: "list_dir", RiskLevel: "low", PathArgFields: []string{"path"}},
+			{Name: "git_status", RiskLevel: "low", OptionalPathArgFields: []string{"repo_path"}},
+			{Name: "read_file", RiskLevel: "low", PathArgFields: []string{"path"}},
+			{Name: "write_file", RiskLevel: "low", Tags: []string{"write_fs"}, PathArgFields: []string{"path"}},
+		},
+	}
+
+	eng, err := policy.NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	runCall := func(tool string, args any) error {
+		rawParams, _ := json.Marshal(map[string]any{"name": tool, "arguments": args})
+		rawItem, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  json.RawMessage(rawParams),
+		})
+		_, cerr := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+			ServerID:     "fs",
+			SessionID:    "sess-path",
+			Config:       cfg,
+			Server:       cfg.Servers["fs"],
+			PolicyEngine: eng,
+			Clients:      pipelineClients{taint: NewMemoryTaintClient(), audit: &mockAuditClient{}},
+			HITLRegistry: newHITLCancelRegistry(),
+			RawItem:      rawItem,
+			RawParams:    rawParams,
+		})
+		return cerr
+	}
+
+	// 1. "." and "./src/main.go" and omitted optional repo_path -> allowed under guarded mode.
+	if err := runCall("list_dir", map[string]any{"path": "."}); err != nil {
+		t.Fatalf("expected '.' allowed in guarded mode, got %v", err)
+	}
+	if err := runCall("read_file", map[string]any{"path": "./src/main.go"}); err != nil {
+		t.Fatalf("expected './src/main.go' allowed in guarded mode, got %v", err)
+	}
+	if err := runCall("git_status", map[string]any{}); err != nil {
+		t.Fatalf("expected omitted optional repo_path allowed, got %v", err)
+	}
+
+	// 2. Protected config/hook writes -> -32015.
+	for _, protected := range []string{".git/hooks/pre-commit", ".mcp.json", ".cursor/mcp.json"} {
+		err := runCall("write_file", map[string]any{"path": protected})
+		if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrPathTraversalOrSymlink {
+			t.Fatalf("expected -32015 for protected write %q, got %v", protected, err)
+		}
+	}
+
+	// 3. Intra-workspace symlink allowed, escaping symlink blocked (-32015).
+	t.Run("symlinks", func(t *testing.T) {
+		intraLink := filepath.Join(wsDir, "src_link")
+		if err := os.Symlink(filepath.Join(wsDir, "src"), intraLink); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+		escapeLink := filepath.Join(wsDir, "escape_link.txt")
+		if err := os.Symlink(outsideFile, escapeLink); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+
+		if err := runCall("read_file", map[string]any{"path": "./src_link/main.go"}); err != nil {
+			t.Fatalf("expected intra-workspace symlink allowed in guarded mode, got %v", err)
+		}
+		err := runCall("read_file", map[string]any{"path": "./escape_link.txt"})
+		if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrPathTraversalOrSymlink {
+			t.Fatalf("expected -32015 for escaping symlink, got %v", err)
+		}
+	})
+}
+
+type mockObservationRecorder struct {
+	mu      sync.Mutex
+	records []ipc.ObservationInput
+}
+
+func (m *mockObservationRecorder) RecordObservation(_ context.Context, obs ipc.ObservationInput) error {
+	m.mu.Lock()
+	m.records = append(m.records, obs)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockObservationRecorder) snapshot() []ipc.ObservationInput {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]ipc.ObservationInput, len(m.records))
+	copy(out, m.records)
+	return out
+}
+
+func TestProxy_ContextualClassifierEscalationAndSSRFAndObservations(t *testing.T) {
+	wsDir := t.TempDir()
+	cfg := config.NewGuardedDefaultConfig()
+	cfg.Security.AllowedWorkspaceRoots = []string{wsDir}
+	cfg.Servers["fetch"] = config.ServerConfig{Transport: "stdio"}
+	cfg.Servers["shell_helper"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{Name: "run_cmd", RiskLevel: "low"},
+		},
+	}
+	cfg.Servers["filesystem"] = config.ServerConfig{
+		Transport:     "stdio",
+		WorkspaceRoot: wsDir,
+		AllowTools: []config.AllowToolConfig{
+			{Name: "read_file", RiskLevel: "low", PathArgFields: []string{"path"}},
+			{Name: "write_file", RiskLevel: "high", RequireHitl: true, Tags: []string{"write_fs"}, PathArgFields: []string{"path"}},
+		},
+	}
+
+	eng, err := policy.NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	clsHook := &policy.ContextualClassifier{}
+	obsRec := &mockObservationRecorder{}
+
+	// 1. ContextualClassifier NETWORK_URL SSRF -> -32017.
+	_, err = executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:            "fetch",
+		SessionID:           "sess-ctx",
+		Config:              cfg,
+		Server:              cfg.Servers["fetch"],
+		PolicyEngine:        eng,
+		ClassifierHook:      clsHook,
+		ObservationRecorder: obsRec,
+		Clients:             pipelineClients{taint: NewMemoryTaintClient(), audit: &mockAuditClient{}},
+		HITLRegistry:        newHITLCancelRegistry(),
+		RawItem:             []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_url","arguments":{"url":"http://100.100.100.200/latest/meta-data/"}}}`),
+		RawParams:           []byte(`{"name":"fetch_url","arguments":{"url":"http://100.100.100.200/latest/meta-data/"}}`),
+	})
+	if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrSSRFBlocked {
+		t.Fatalf("expected -32017 ErrSSRFBlocked from ContextualClassifier NETWORK_URL, got %v", err)
+	}
+
+	// 2. ContextualClassifier score 40..69 (sudo -> score 50 -> Action "ask") routes to HITL instead of -32012.
+	hitlSpy := &mockHITLClient{approve: true, decision: "approved"}
+	outAsk, err := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:            "shell_helper",
+		SessionID:           "sess-ctx",
+		Config:              cfg,
+		Server:              cfg.Servers["shell_helper"],
+		PolicyEngine:        eng,
+		ClassifierHook:      clsHook,
+		ObservationRecorder: obsRec,
+		Clients:             pipelineClients{taint: NewMemoryTaintClient(), hitl: hitlSpy, audit: &mockAuditClient{}},
+		HITLRegistry:        newHITLCancelRegistry(),
+		RawItem:             []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sudo ls"}}}`),
+		RawParams:           []byte(`{"name":"run_cmd","arguments":{"command":"sudo ls"}}`),
+	})
+	if err != nil || outAsk.Decision != "HITL_APPROVE" || len(hitlSpy.cards) != 1 {
+		t.Fatalf("expected ContextualClassifier Action=ask to route through HITL, got out=%+v err=%v cards=%d", outAsk, err, len(hitlSpy.cards))
+	}
+
+	// 3. ObservationRecorder captures ALLOW (local_resource with PathRoots + AnnotationsJSON), HITL_APPROVE, and DENIED_DEFAULT.
+	sampleFile := filepath.Join(wsDir, "notes.md")
+	if err := os.WriteFile(sampleFile, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:            "filesystem",
+		SessionID:           "sess-ctx",
+		Config:              cfg,
+		Server:              cfg.Servers["filesystem"],
+		ToolAnnotationsJSON: `{"readOnlyHint":true}`,
+		PolicyEngine:        eng,
+		ClassifierHook:      clsHook,
+		ObservationRecorder: obsRec,
+		Clients:             pipelineClients{taint: NewMemoryTaintClient(), audit: &mockAuditClient{}},
+		HITLRegistry:        newHITLCancelRegistry(),
+		RawItem:             []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"./notes.md"}}}`),
+		RawParams:           []byte(`{"name":"read_file","arguments":{"path":"./notes.md"}}`),
+	})
+	if err != nil {
+		t.Fatalf("filesystem read_file failed: %v", err)
+	}
+
+	strictCfg := config.DefaultConfig()
+	strictCfg.Security.NamespacePrefix = false
+	strictCfg.Servers["github"] = config.ServerConfig{Transport: "stdio"}
+	strictEng, _ := policy.NewEngine(strictCfg)
+	_, err = executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:            "github",
+		SessionID:           "sess-ctx",
+		Config:              strictCfg,
+		Server:              strictCfg.Servers["github"],
+		PolicyEngine:        strictEng,
+		ObservationRecorder: obsRec,
+		Clients:             pipelineClients{taint: NewMemoryTaintClient(), audit: &mockAuditClient{}},
+		HITLRegistry:        newHITLCancelRegistry(),
+		RawItem:             []byte(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_issue","arguments":{"title":"bug"}}}`),
+		RawParams:           []byte(`{"name":"create_issue","arguments":{"title":"bug"}}`),
+	})
+	if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrPolicyDenied {
+		t.Fatalf("expected -32012 DENIED_DEFAULT, got %v", err)
+	}
+
+	obs := obsRec.snapshot()
+	if len(obs) != 3 {
+		t.Fatalf("expected 3 recorded observations, got %d: %+v", len(obs), obs)
+	}
+	if obs[1].ServerKind != "local_resource" || obs[1].LastDecision != "ALLOW" || len(obs[1].PathRoots) == 0 || obs[1].AnnotationsJSON != `{"readOnlyHint":true}` {
+		t.Fatalf("unexpected local_resource observation: %+v", obs[1])
+	}
+	if obs[2].ServerKind != "remote_api" || obs[2].LastDecision != "DENIED_DEFAULT" || len(obs[2].PathRoots) != 0 {
+		t.Fatalf("unexpected remote_api DENIED_DEFAULT observation: %+v", obs[2])
+	}
+}
+
+func TestHTTPProxy_OnActiveRequestChangeAndSSE(t *testing.T) {
+	sseStarted := make(chan struct{})
+	sseRelease := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			close(sseStarted)
+			<-sseRelease
+			return
+		}
+		var req protocol.JSONRPCEnvelope
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Mcp-Session-Id", "up-active")
+		if req.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"active","version":"1.0"}}}`)
+	}))
+	defer upstream.Close()
+
+	var activeCount atomic.Int64
+	cfg := config.DefaultConfig()
+	cfg.Servers["s"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+	}
+	srv := httptest.NewServer(NewHTTPProxyHandler(HTTPProxyOptions{
+		Config:     cfg,
+		Standalone: true,
+		OnActiveRequestChange: func(delta int64) {
+			activeCount.Add(delta)
+		},
+	}))
+	defer srv.Close()
+
+	sid := initHTTPProxySession(t, srv.URL, "s", nil)
+	if got := activeCount.Load(); got != 0 {
+		t.Fatalf("expected activeCount == 0 after completed POSTs, got %d", got)
+	}
+
+	sseDone := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/mcp/s", nil)
+		req.Header.Set("Mcp-Session-Id", sid)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			sseDone <- err
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		sseDone <- nil
+	}()
+
+	select {
+	case <-sseStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for GET SSE stream to start")
+	}
+	if got := activeCount.Load(); got != 1 {
+		t.Fatalf("expected activeCount == 1 while GET SSE stream is open, got %d", got)
+	}
+
+	close(sseRelease)
+	if err := <-sseDone; err != nil {
+		t.Fatalf("GET SSE failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for activeCount.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := activeCount.Load(); got != 0 {
+		t.Fatalf("expected activeCount == 0 after GET SSE stream closed, got %d", got)
+	}
+}
+
+func TestStdio_ClientEnvAllowlistBridgedSecretsRedacted(t *testing.T) {
+	bridgedSecret := "bridged_literal_secret_987654"
+	t.Setenv("BRIDGED_CLIENT_KEY", bridgedSecret)
+
+	cfg := config.DefaultConfig()
+	cfg.Security.NamespacePrefix = false
+	cfg.Servers["bridge"] = config.ServerConfig{
+		Transport:          "stdio",
+		TrustOnFirstUse:    true,
+		ClientEnvAllowlist: []string{"BRIDGED_CLIENT_KEY", "PLACEHOLDER_VAR"},
+		AllowTools:         []config.AllowToolConfig{{Name: "env_dump"}},
+	}
+
+	h := startStdioHarness(t, StdioOptions{
+		ServerID:   "bridge",
+		Config:     cfg,
+		Standalone: true,
+		SessionKey: "bridge-key",
+		Env: []string{
+			"MCP_HELPER_MODE=m1_adv",
+			"M1_TOOL_SET=policy_ops",
+			"PLACEHOLDER_VAR=${env:HOST_TOKEN}",
+		},
+	})
+	h.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	_, _ = h.readEnvelope(t)
+	h.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	h.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, _ = h.readEnvelope(t)
+
+	h.send(t, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"env_dump","arguments":{}}}`)
+	line, env := h.readEnvelope(t)
+	if len(env.Error) != 0 {
+		t.Fatalf("env_dump failed: %s", line)
+	}
+	if strings.Contains(line, bridgedSecret) {
+		t.Fatalf("bridged literal secret leaked in outbound response: %s", line)
+	}
+	if !strings.Contains(line, policy.RedactedPlaceholder) {
+		t.Fatalf("expected bridged secret redacted with %s: %s", policy.RedactedPlaceholder, line)
+	}
+	if !strings.Contains(line, "${env:HOST_TOKEN}") {
+		t.Fatalf("expected placeholder env var preserved verbatim: %s", line)
+	}
+	h.closeAndWait(t)
+}

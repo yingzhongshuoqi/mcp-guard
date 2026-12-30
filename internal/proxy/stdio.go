@@ -57,6 +57,7 @@ type StdioOptions struct {
 	LocalTaintCache         *taint.LocalTaintCache
 	OnSecretLeak            func(policy.SecretLeakEvent)
 	PassthroughEnvAllowlist []string
+	IsolateAppData          bool
 }
 
 type inflightEntry struct {
@@ -128,11 +129,20 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	if sessionKey == "" {
 		sessionKey, _ = protocol.GetenvCompat("WARDCAGE_SESSION_KEY", "MCP_GUARD_SESSION_KEY")
 	}
-	workspaceRoot := opts.WorkspaceRoot
-	if workspaceRoot == "" {
-		workspaceRoot, _ = os.Getwd()
+	srv := cfg.Servers[opts.ServerID]
+	pinServerID := opts.ServerID
+	if pinServerID == "" {
+		pinServerID = "_default"
 	}
-	sessionID, err := DeriveCurrentSessionID(sessionKey, workspaceRoot)
+
+	sessionWorkspaceRoot := opts.WorkspaceRoot
+	if sessionWorkspaceRoot == "" && strings.TrimSpace(srv.WorkspaceRoot) != "" {
+		sessionWorkspaceRoot = strings.TrimSpace(srv.WorkspaceRoot)
+	}
+	if sessionWorkspaceRoot == "" {
+		sessionWorkspaceRoot, _ = os.Getwd()
+	}
+	sessionID, err := DeriveCurrentSessionID(sessionKey, sessionWorkspaceRoot)
 	if err != nil {
 		return fmt.Errorf("derive session id: %w", err)
 	}
@@ -150,10 +160,12 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		}
 	}
 
-	srv := cfg.Servers[opts.ServerID]
-	pinServerID := opts.ServerID
-	if pinServerID == "" {
-		pinServerID = "_default"
+	classifierHook := opts.ClassifierHook
+	if classifierHook == nil && cfg.Security.ClassifierHook.Enabled {
+		classifierHook, err = policy.NewClassifierHook(cfg.Security.ClassifierHook)
+		if err != nil {
+			return fmt.Errorf("init classifier hook: %w", err)
+		}
 	}
 
 	var stdoutMu sync.Mutex
@@ -228,6 +240,15 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	if localTaintCache == nil && !opts.Standalone && opts.TaintClient == nil && auditIPCClient != nil {
 		localTaintCache = taint.NewLocalTaintCache()
 	}
+	if cfg.Security.TaintPolicy.TTLSec > 0 {
+		taintTTL := time.Duration(cfg.Security.TaintPolicy.TTLSec) * time.Second
+		if localTaintCache != nil {
+			localTaintCache.SetTTL(taintTTL)
+		}
+		if mt, ok := clients.taint.(*memoryTaintClient); ok {
+			mt.SetTTL(taintTTL)
+		}
+	}
 	taskTracker := newTaskMetaTracker()
 
 	childEnv, secretValues, err := policy.BuildChildEnv(policy.EnvOptions{
@@ -236,6 +257,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		StateDir:             stateDir,
 		ExplicitEnv:          opts.Env,
 		PassthroughAllowlist: opts.PassthroughEnvAllowlist,
+		IsolateAppData:       opts.IsolateAppData,
 	})
 	if err != nil {
 		return fmt.Errorf("build child env: %w", err)
@@ -269,6 +291,8 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	hitlReg := newHITLCancelRegistry()
 	var catalogMu sync.Mutex
 	var cachedPins []scanner.PinVerifyInput
+	toolPinStatuses := make(map[string]string)
+	toolAnnotations := make(map[string]string)
 	var revalMu sync.Mutex
 	var revalSeq atomic.Uint64
 	var postCatalogFreed atomic.Bool
@@ -589,10 +613,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							sm.SetNegotiatedVersion(initRes.ProtocolVersion)
 						}
 					case "tools/list":
-						rewritten, pins, verr := validateAndProcessToolsListWithEpoch(
+						vres, verr := validateAndProcessToolsListFull(
 							ctx, opts.ServerID, pinServerID, env.Result,
 							cfg, srv, pinStore, policyEngine, nsMapper, sm, validator,
-							true, entry.epoch, true,
+							false, true, entry.epoch, true,
 						)
 						if verr != nil {
 							code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
@@ -609,9 +633,11 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							}
 						} else {
 							catalogMu.Lock()
-							cachedPins = pins
+							cachedPins = vres.pins
+							toolPinStatuses = vres.pinStatuses
+							toolAnnotations = vres.toolAnnotations
 							catalogMu.Unlock()
-							env.Result = rewritten
+							env.Result = vres.rewritten
 							if postCatalogFreed.CompareAndSwap(false, true) {
 								runtime.GC()
 								debug.FreeOSMemory()
@@ -834,16 +860,18 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "upstream returned error during tools/list revalidation"}
 			}
 
-			_, pins, verr := validateAndProcessToolsListWithEpoch(
+			vres, verr := validateAndProcessToolsListFull(
 				callCtx, opts.ServerID, pinServerID, respEnv.Result,
 				cfg, srv, pinStore, policyEngine, nsMapper, sm, validator,
-				true, expectedEpoch, false,
+				false, true, expectedEpoch, false,
 			)
 			if verr != nil {
 				return verr
 			}
 			catalogMu.Lock()
-			cachedPins = pins
+			cachedPins = vres.pins
+			toolPinStatuses = vres.pinStatuses
+			toolAnnotations = vres.toolAnnotations
 			catalogMu.Unlock()
 			if postCatalogFreed.CompareAndSwap(false, true) {
 				runtime.GC()
@@ -988,29 +1016,53 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				if len(pinsCopy) == 0 {
 					return nil
 				}
-				return recheckCachedPins(cctx, pinServerID, srv, pinStore, sm, pinsCopy)
+				updatedStatuses, rerr := recheckCachedPinsWithMode(cctx, pinServerID, cfg, srv, pinStore, sm, pinsCopy)
+				if rerr != nil {
+					return rerr
+				}
+				if updatedStatuses != nil {
+					catalogMu.Lock()
+					toolPinStatuses = updatedStatuses
+					catalogMu.Unlock()
+				}
+				return nil
+			}
+			pinStatusFn := func(name string) string {
+				catalogMu.Lock()
+				defer catalogMu.Unlock()
+				return toolPinStatuses[name]
+			}
+			annFn := func(name string) string {
+				catalogMu.Lock()
+				defer catalogMu.Unlock()
+				return toolAnnotations[name]
 			}
 			res, perr := executeToolsCallPipeline(ctx, toolsCallPipelineInput{
-				ServerID:        opts.ServerID,
-				SessionID:       sessionID,
-				Config:          cfg,
-				Server:          srv,
-				SM:              sm,
-				NSMapper:        nsMapper,
-				PolicyEngine:    policyEngine,
-				Clients:         clients,
-				HITLApprover:    opts.HITLApprover,
-				HITLRegistry:    hitlReg,
-				ClassifierHook:  opts.ClassifierHook,
-				LocalTaintCache: localTaintCache,
-				StrictDaemon:    strictDaemon,
-				Standalone:      opts.Standalone,
-				RequestID:       env.ID,
-				StartTime:       startTime,
-				RawItem:         rawItem,
-				RawParams:       env.Params,
-				RevalidateFn:    revalidateCatalogStdio,
-				RecheckPinsFn:   recheckFn,
+				ServerID:          opts.ServerID,
+				SessionID:         sessionID,
+				Config:            cfg,
+				Server:            srv,
+				IsMultiServer:     false,
+				WorkspaceRoot:     opts.WorkspaceRoot,
+				ServerArgs:        opts.Args,
+				ToolPinStatusFn:   pinStatusFn,
+				ToolAnnotationsFn: annFn,
+				SM:                sm,
+				NSMapper:          nsMapper,
+				PolicyEngine:      policyEngine,
+				Clients:           clients,
+				HITLApprover:      opts.HITLApprover,
+				HITLRegistry:      hitlReg,
+				ClassifierHook:    classifierHook,
+				LocalTaintCache:   localTaintCache,
+				StrictDaemon:      strictDaemon,
+				Standalone:        opts.Standalone,
+				RequestID:         env.ID,
+				StartTime:         startTime,
+				RawItem:           rawItem,
+				RawParams:         env.Params,
+				RevalidateFn:      revalidateCatalogStdio,
+				RecheckPinsFn:     recheckFn,
 			})
 			if perr != nil {
 				if !env.IsNotification() {
@@ -1026,6 +1078,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			meta.decision = res.Decision
 			meta.argsSHA256 = res.ArgsSHA256
 			meta.taintFlags = res.TaintFlags
+			meta.sensitiveRead = res.SensitiveRead
 			meta.classifierTimedOut = res.ClassifierTimedOut
 			meta.preAudited = res.PreAudited
 
@@ -1786,6 +1839,13 @@ func validateAndProcessToolsList(
 	)
 }
 
+type toolsListValidationResult struct {
+	rewritten       json.RawMessage
+	pins            []scanner.PinVerifyInput
+	pinStatuses     map[string]string
+	toolAnnotations map[string]string
+}
+
 func validateAndProcessToolsListWithEpoch(
 	ctx context.Context,
 	serverID string,
@@ -1802,6 +1862,34 @@ func validateAndProcessToolsListWithEpoch(
 	expectedEpoch uint64,
 	allowClearDrift bool,
 ) (json.RawMessage, []scanner.PinVerifyInput, error) {
+	vres, err := validateAndProcessToolsListFull(
+		ctx, serverID, pinServerID, rawResult,
+		cfg, srv, pinStore, policyEngine, nsMapper, sm, customValidator,
+		false, checkEpoch, expectedEpoch, allowClearDrift,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return vres.rewritten, vres.pins, nil
+}
+
+func validateAndProcessToolsListFull(
+	ctx context.Context,
+	serverID string,
+	pinServerID string,
+	rawResult json.RawMessage,
+	cfg *config.Config,
+	srv config.ServerConfig,
+	pinStore scanner.PinStore,
+	policyEngine *policy.Engine,
+	nsMapper *scanner.NamespaceMapper,
+	sm *protocol.SessionStateMachine,
+	customValidator protocol.ToolCatalogValidator,
+	isMultiServer bool,
+	checkEpoch bool,
+	expectedEpoch uint64,
+	allowClearDrift bool,
+) (toolsListValidationResult, error) {
 	setCatalogState := func(next protocol.ToolCatalogState) {
 		if !checkEpoch {
 			sm.SetToolCatalogState(next)
@@ -1817,7 +1905,7 @@ func validateAndProcessToolsListWithEpoch(
 
 	if customValidator != nil {
 		if err := customValidator.ValidateToolsList(ctx, serverID, rawResult); err != nil {
-			return nil, nil, err
+			return toolsListValidationResult{}, err
 		}
 	}
 
@@ -1827,40 +1915,61 @@ func validateAndProcessToolsListWithEpoch(
 		if code == 0 {
 			code = protocol.ErrToolPoisoningDetected
 		}
-		return nil, nil, &protocol.ProtocolError{
+		return toolsListValidationResult{}, &protocol.ProtocolError{
 			Code:    code,
 			Message: fmt.Sprintf("%s: %s (at %s)", findings[0].RuleID, findings[0].Description, findings[0].JSONPath),
 		}
 	}
 
 	// 2. ASCII whitelist, case-collision check, and namespace rewrite (<server_id>__<tool_name>).
-	prefixEnabled := cfg != nil && cfg.Security.NamespacePrefix && serverID != ""
+	prefixEnabled := cfg != nil && cfg.Security.ShouldPrefixNamespace(isMultiServer) && serverID != ""
 	if nsMapper == nil {
 		nsMapper = scanner.NewNamespaceMapper()
 	}
 	rewritten, err := nsMapper.RewriteToolsList(serverID, rawResult, prefixEnabled)
 	if err != nil {
-		return nil, nil, err
+		return toolsListValidationResult{}, err
 	}
 
 	// 3. JCS canonicalization & pin_hash verification against PinStore.
 	extracted, err := scanner.ExtractToolsListPins(pinServerID, rawResult)
 	if err != nil {
-		return nil, nil, &protocol.ProtocolError{
+		return toolsListValidationResult{}, &protocol.ProtocolError{
 			Code:    protocol.ErrInvalidRequest,
 			Message: err.Error(),
 		}
 	}
 
 	pinInputs := make([]scanner.PinVerifyInput, len(extracted))
+	toolAnnotations := make(map[string]string, len(extracted))
 	for i, ex := range extracted {
 		pinInputs[i] = ex.PinInput
+		if trimmedAnn := strings.TrimSpace(string(ex.Annotations)); trimmedAnn != "" && trimmedAnn != "null" {
+			toolAnnotations[ex.RawName] = trimmedAnn
+		}
 	}
 
+	pinStatuses := make(map[string]string, len(extracted))
+	profile := "strict"
+	tofu := srv.TrustOnFirstUse
+	if cfg != nil {
+		profile = cfg.EffectiveProfile()
+		tofu = cfg.EffectiveTrustOnFirstUse(srv)
+	}
+	tieredProfile := profile == "guarded" || profile == "observe"
+
 	if pinStore != nil {
-		results, verr := pinStore.VerifyBatch(ctx, pinServerID, srv.TrustOnFirstUse, pinInputs)
+		var (
+			results []scanner.PinVerifyResult
+			verr    error
+		)
+		if pStore, ok := pinStore.(scanner.ProfilePinStore); ok {
+			results, verr = pStore.VerifyBatchWithMode(ctx, pinServerID, tofu, profile, pinInputs)
+		} else {
+			results, verr = pinStore.VerifyBatch(ctx, pinServerID, tofu, pinInputs)
+		}
 		if verr != nil {
-			return nil, nil, &protocol.ProtocolError{
+			return toolsListValidationResult{}, &protocol.ProtocolError{
 				Code:    protocol.ErrControlPlaneUnavailable,
 				Message: fmt.Sprintf("pin store verify failed: %v", verr),
 			}
@@ -1869,6 +1978,7 @@ func validateAndProcessToolsListWithEpoch(
 		var anyDrifted, anyPending bool
 		var driftedNames []string
 		for _, rec := range results {
+			pinStatuses[rec.ToolName] = rec.Status
 			if rec.Drifted || rec.Status == scanner.PinStatusDriftBlocked {
 				anyDrifted = true
 				driftedNames = append(driftedNames, rec.ToolName)
@@ -1878,7 +1988,7 @@ func validateAndProcessToolsListWithEpoch(
 		}
 		if anyDrifted {
 			sm.SetToolCatalogState(protocol.ToolCatalogDriftBlocked)
-			return nil, nil, &protocol.ProtocolError{
+			return toolsListValidationResult{}, &protocol.ProtocolError{
 				Code:    protocol.ErrRugPullDetected,
 				Message: fmt.Sprintf("tool catalog drift detected (DRIFT_BLOCKED): %s", strings.Join(driftedNames, ", ")),
 			}
@@ -1887,13 +1997,13 @@ func validateAndProcessToolsListWithEpoch(
 		if policyEngine != nil {
 			for _, ex := range extracted {
 				if serr := policyEngine.RegisterToolSchema(serverID, ex.RawName, ex.InputSchema); serr != nil {
-					return nil, nil, &protocol.ProtocolError{
+					return toolsListValidationResult{}, &protocol.ProtocolError{
 						Code:    protocol.ErrPolicyDenied,
 						Message: serr.Error(),
 					}
 				}
 				if aerr := policyEngine.RegisterToolAnnotations(serverID, ex.RawName, ex.Annotations); aerr != nil {
-					return nil, nil, &protocol.ProtocolError{
+					return toolsListValidationResult{}, &protocol.ProtocolError{
 						Code:    protocol.ErrPolicyDenied,
 						Message: aerr.Error(),
 					}
@@ -1901,24 +2011,29 @@ func validateAndProcessToolsListWithEpoch(
 			}
 		}
 
-		if anyPending {
+		if anyPending && !tieredProfile {
 			setCatalogState(protocol.ToolCatalogUnverified)
 		} else {
 			setCatalogState(protocol.ToolCatalogPinVerified)
 		}
-		return rewritten, pinInputs, nil
+		return toolsListValidationResult{
+			rewritten:       rewritten,
+			pins:            pinInputs,
+			pinStatuses:     pinStatuses,
+			toolAnnotations: toolAnnotations,
+		}, nil
 	}
 
 	if policyEngine != nil {
 		for _, ex := range extracted {
 			if serr := policyEngine.RegisterToolSchema(serverID, ex.RawName, ex.InputSchema); serr != nil {
-				return nil, nil, &protocol.ProtocolError{
+				return toolsListValidationResult{}, &protocol.ProtocolError{
 					Code:    protocol.ErrPolicyDenied,
 					Message: serr.Error(),
 				}
 			}
 			if aerr := policyEngine.RegisterToolAnnotations(serverID, ex.RawName, ex.Annotations); aerr != nil {
-				return nil, nil, &protocol.ProtocolError{
+				return toolsListValidationResult{}, &protocol.ProtocolError{
 					Code:    protocol.ErrPolicyDenied,
 					Message: aerr.Error(),
 				}
@@ -1926,7 +2041,12 @@ func validateAndProcessToolsListWithEpoch(
 		}
 	}
 	setCatalogState(protocol.ToolCatalogPinVerified)
-	return rewritten, pinInputs, nil
+	return toolsListValidationResult{
+		rewritten:       rewritten,
+		pins:            pinInputs,
+		pinStatuses:     pinStatuses,
+		toolAnnotations: toolAnnotations,
+	}, nil
 }
 
 func validateListScanResult(serverID, method string, rawResult json.RawMessage) error {
@@ -1960,18 +2080,49 @@ func recheckCachedPins(
 	sm *protocol.SessionStateMachine,
 	cachedPins []scanner.PinVerifyInput,
 ) error {
+	_, err := recheckCachedPinsWithMode(ctx, pinServerID, nil, srv, pinStore, sm, cachedPins)
+	return err
+}
+
+func recheckCachedPinsWithMode(
+	ctx context.Context,
+	pinServerID string,
+	cfg *config.Config,
+	srv config.ServerConfig,
+	pinStore scanner.PinStore,
+	sm *protocol.SessionStateMachine,
+	cachedPins []scanner.PinVerifyInput,
+) (map[string]string, error) {
 	if pinStore == nil || len(cachedPins) == 0 {
-		return nil
+		return nil, nil
 	}
-	results, err := pinStore.VerifyBatch(ctx, pinServerID, srv.TrustOnFirstUse, cachedPins)
+	profile := "strict"
+	tofu := srv.TrustOnFirstUse
+	if cfg != nil {
+		profile = cfg.EffectiveProfile()
+		tofu = cfg.EffectiveTrustOnFirstUse(srv)
+	}
+	tieredProfile := profile == "guarded" || profile == "observe"
+
+	var (
+		results []scanner.PinVerifyResult
+		err     error
+	)
+	if pStore, ok := pinStore.(scanner.ProfilePinStore); ok {
+		results, err = pStore.VerifyBatchWithMode(ctx, pinServerID, tofu, profile, cachedPins)
+	} else {
+		results, err = pinStore.VerifyBatch(ctx, pinServerID, tofu, cachedPins)
+	}
 	if err != nil {
-		return &protocol.ProtocolError{
+		return nil, &protocol.ProtocolError{
 			Code:    protocol.ErrControlPlaneUnavailable,
 			Message: fmt.Sprintf("pin store verify failed: %v", err),
 		}
 	}
+	statuses := make(map[string]string, len(results))
 	var anyDrifted, anyPending bool
 	for _, rec := range results {
+		statuses[rec.ToolName] = rec.Status
 		if rec.Drifted || rec.Status == scanner.PinStatusDriftBlocked {
 			anyDrifted = true
 		} else if rec.Status == scanner.PinStatusPendingTrust {
@@ -1980,12 +2131,12 @@ func recheckCachedPins(
 	}
 	if anyDrifted {
 		sm.SetToolCatalogState(protocol.ToolCatalogDriftBlocked)
-		return nil
+		return statuses, nil
 	}
-	if !anyPending {
+	if !anyPending || tieredProfile {
 		sm.SetToolCatalogState(protocol.ToolCatalogPinVerified)
 	}
-	return nil
+	return statuses, nil
 }
 
 func rewriteToolCallParamsName(rawItem []byte, rawToolName string) ([]byte, error) {

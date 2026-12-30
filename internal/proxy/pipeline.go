@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -45,12 +46,18 @@ type DockerClient interface {
 	ExecDockerSandbox(ctx context.Context, sessionID, serverID string, req ipc.DockerExecRequest) (*ipc.DockerExecResult, error)
 }
 
+// ObservationRecorder records runtime tool call observations for policy learning.
+type ObservationRecorder interface {
+	RecordObservation(ctx context.Context, obs ipc.ObservationInput) error
+}
+
 type pipelineClients struct {
-	taint  TaintClient
-	lease  LeaseClient
-	hitl   HITLClient
-	docker DockerClient
-	audit  AuditClient
+	taint       TaintClient
+	lease       LeaseClient
+	hitl        HITLClient
+	docker      DockerClient
+	audit       AuditClient
+	observation ObservationRecorder
 }
 
 func resolvePipelineClients(
@@ -101,6 +108,9 @@ func resolvePipelineClientsWithStateDir(
 		}
 		if c.audit == nil {
 			c.audit = NewIPCAuditClient(ipcClient)
+		}
+		if c.observation == nil {
+			c.observation = NewIPCObservationRecorder(ipcClient)
 		}
 	}
 
@@ -161,6 +171,40 @@ func NewIPCDockerClient(client *ipc.Client) DockerClient {
 		return nil
 	}
 	return &ipcDockerClient{client: client}
+}
+
+// NewIPCObservationRecorder adapts an *ipc.Client to a non-blocking, bounded ObservationRecorder.
+func NewIPCObservationRecorder(client *ipc.Client) ObservationRecorder {
+	if client == nil {
+		return nil
+	}
+	return &ipcObservationRecorder{
+		client: client,
+		sem:    make(chan struct{}, 8),
+	}
+}
+
+type ipcObservationRecorder struct {
+	client *ipc.Client
+	sem    chan struct{}
+}
+
+func (r *ipcObservationRecorder) RecordObservation(_ context.Context, obs ipc.ObservationInput) error {
+	if r == nil || r.client == nil {
+		return nil
+	}
+	select {
+	case r.sem <- struct{}{}:
+		go func(input ipc.ObservationInput) {
+			defer func() { <-r.sem }()
+			obsCtx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			_ = r.client.RecordObservation(obsCtx, input)
+		}(obs)
+	default:
+		// Best-effort drop when observation queue is saturated so proxy latency stays unaffected.
+	}
+	return nil
 }
 
 type ipcTaintClient struct {
@@ -232,6 +276,9 @@ func (c *ipcHITLClient) RequestHITL(ctx context.Context, card policy.HITLCard, t
 			Message: "kill switch active",
 		}
 	}
+	if resp != nil && strings.EqualFold(resp.Decision, "no_subscriber") {
+		return false, "no_subscriber", err
+	}
 	if err != nil {
 		var remErr *ipc.RemoteError
 		if errors.As(err, &remErr) && strings.Contains(strings.ToLower(remErr.Message), "kill") {
@@ -256,6 +303,7 @@ func (c *ipcDockerClient) ExecDockerSandbox(ctx context.Context, sessionID, serv
 // memoryTaintClient provides thread-safe per-session taint tracking for --standalone mode.
 type memoryTaintClient struct {
 	mu       sync.Mutex
+	ttl      time.Duration
 	sessions map[string]policy.TaintState
 }
 
@@ -266,6 +314,15 @@ func NewMemoryTaintClient() TaintClient {
 	}
 }
 
+func (m *memoryTaintClient) SetTTL(ttl time.Duration) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.ttl = ttl
+	m.mu.Unlock()
+}
+
 func (m *memoryTaintClient) GetSessionTaint(_ context.Context, sessionID string) (policy.TaintState, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -274,6 +331,12 @@ func (m *memoryTaintClient) GetSessionTaint(_ context.Context, sessionID string)
 	if !ok {
 		return policy.TaintState{SessionID: sessionID}, nil
 	}
+	if st.IsExpiredAt(time.Now().UnixMilli()) {
+		return policy.TaintState{
+			SessionID:  sessionID,
+			TaintEpoch: st.TaintEpoch,
+		}, nil
+	}
 	return cloneTaintState(st), nil
 }
 
@@ -281,15 +344,23 @@ func (m *memoryTaintClient) SetSessionTaint(_ context.Context, sessionID string,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	nowMs := time.Now().UnixMilli()
 	st := m.sessions[sessionID]
 	st.SessionID = sessionID
 	if clear {
 		st.TaintFlags = 0
 		st.ActiveTaints = nil
 		st.TaintReason = ""
+		st.ExpiresAtMs = 0
 		st.TaintEpoch++
 		m.sessions[sessionID] = st
 		return cloneTaintState(st), nil
+	}
+	if st.IsExpiredAt(nowMs) {
+		st.TaintFlags = 0
+		st.ActiveTaints = nil
+		st.TaintReason = ""
+		st.ExpiresAtMs = 0
 	}
 
 	st.TaintFlags |= addFlags
@@ -301,6 +372,9 @@ func (m *memoryTaintClient) SetSessionTaint(_ context.Context, sessionID string,
 	st.ActiveTaints = merged
 	if strings.TrimSpace(reason) != "" {
 		st.TaintReason = policy.SanitizeCardString(reason)
+	}
+	if m.ttl > 0 && (st.TaintFlags != 0 || len(st.ActiveTaints) > 0) {
+		st.ExpiresAtMs = nowMs + m.ttl.Milliseconds()
 	}
 	st.TaintEpoch++
 	m.sessions[sessionID] = st
@@ -570,27 +644,35 @@ func clonePathMap(in map[string][]string) map[string][]string {
 }
 
 type toolsCallPipelineInput struct {
-	ServerID        string
-	SessionID       string
-	Config          *config.Config
-	Server          config.ServerConfig
-	SM              *protocol.SessionStateMachine
-	NSMapper        *scanner.NamespaceMapper
-	PolicyEngine    *policy.Engine
-	Clients         pipelineClients
-	HITLApprover    policy.HITLApprover
-	HITLRegistry    *hitlCancelRegistry
-	ClassifierHook  policy.ClassifierHook
-	LocalTaintCache *taint.LocalTaintCache
-	IsKilled        func() bool
-	StrictDaemon    bool
-	Standalone      bool
-	RequestID       json.RawMessage
-	StartTime       time.Time
-	RawItem         []byte
-	RawParams       json.RawMessage
-	RevalidateFn    func(context.Context) error
-	RecheckPinsFn   func(context.Context) error
+	ServerID            string
+	SessionID           string
+	Config              *config.Config
+	Server              config.ServerConfig
+	IsMultiServer       bool
+	WorkspaceRoot       string
+	ServerArgs          []string
+	ToolPinStatuses     map[string]string
+	ToolPinStatusFn     func(toolName string) string
+	ToolAnnotationsJSON string
+	ToolAnnotationsFn   func(toolName string) string
+	ObservationRecorder ObservationRecorder
+	SM                  *protocol.SessionStateMachine
+	NSMapper            *scanner.NamespaceMapper
+	PolicyEngine        *policy.Engine
+	Clients             pipelineClients
+	HITLApprover        policy.HITLApprover
+	HITLRegistry        *hitlCancelRegistry
+	ClassifierHook      policy.ClassifierHook
+	LocalTaintCache     *taint.LocalTaintCache
+	IsKilled            func() bool
+	StrictDaemon        bool
+	Standalone          bool
+	RequestID           json.RawMessage
+	StartTime           time.Time
+	RawItem             []byte
+	RawParams           json.RawMessage
+	RevalidateFn        func(context.Context) error
+	RecheckPinsFn       func(context.Context) error
 }
 
 type toolsCallPipelineOutput struct {
@@ -602,6 +684,7 @@ type toolsCallPipelineOutput struct {
 	Decision           string
 	ArgsSHA256         string
 	TaintFlags         uint32
+	SensitiveRead      bool
 	ClassifierTimedOut bool
 	PreAudited         bool
 }
@@ -763,7 +846,7 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 
 	rawToolName := callParams.Name
 	resolvedToolName = rawToolName
-	if in.Config != nil && in.Config.Security.NamespacePrefix && in.ServerID != "" {
+	if in.Config != nil && in.Config.Security.ShouldPrefixNamespace(in.IsMultiServer) && in.ServerID != "" {
 		if in.NSMapper == nil {
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
@@ -781,6 +864,40 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		resolvedToolName = rawToolName
 	}
 
+	// Per-tool pin isolation (Level 1 PENDING_TRUST / DRIFT_BLOCKED under guarded/observe).
+	if in.SM != nil && in.SM.ToolCatalogState() == protocol.ToolCatalogPinVerified {
+		lookupPinStatus := func(name string) string {
+			if in.ToolPinStatusFn != nil {
+				if s := in.ToolPinStatusFn(name); s != "" {
+					return s
+				}
+			}
+			if len(in.ToolPinStatuses) > 0 {
+				return in.ToolPinStatuses[name]
+			}
+			return ""
+		}
+		pinStatus := lookupPinStatus(rawToolName)
+		if pinStatus == scanner.PinStatusPendingTrust && in.RecheckPinsFn != nil {
+			if rerr := in.RecheckPinsFn(ctx); rerr != nil {
+				return toolsCallPipelineOutput{}, auditFail(rerr)
+			}
+			pinStatus = lookupPinStatus(rawToolName)
+		}
+		switch pinStatus {
+		case scanner.PinStatusDriftBlocked:
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrRugPullDetected,
+				Message: fmt.Sprintf("tool %q on server %q is DRIFT_BLOCKED; run 'wardcage trust --server-id %s --tool %s --force' after reviewing schema diff", rawToolName, in.ServerID, in.ServerID, rawToolName),
+			})
+		case scanner.PinStatusPendingTrust:
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: fmt.Sprintf("tool %q on server %q is PENDING_TRUST after compatible schema change; run 'wardcage trust --server-id %s --tool %s' to approve", rawToolName, in.ServerID, in.ServerID, rawToolName),
+			})
+		}
+	}
+
 	// Step 3: Phase B Two-Phase Taint Check Hook (-32016 / requireFreshHITL).
 	var taintCfg config.TaintPolicyConfig
 	if in.Config != nil {
@@ -790,6 +907,10 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 	if in.Config != nil && in.Config.Security.DefaultAction != "" {
 		defaultAction = in.Config.Security.DefaultAction
 	}
+	effectiveProfile := "strict"
+	if in.Config != nil {
+		effectiveProfile = in.Config.EffectiveProfile()
+	}
 
 	preCfg, listed := findAllowToolConfig(in.Server.AllowTools, rawToolName)
 	if listed {
@@ -798,17 +919,19 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 	}
 
 	needSyncTaint := (listed && requiresSyncTaintCheck(preCfg.RiskLevel, preCfg.Tags, taintCfg)) ||
-		(!listed && defaultAction == config.DefaultActionAllow)
+		(!listed && (effectiveProfile == "guarded" || effectiveProfile == "observe" || defaultAction == config.DefaultActionAllow))
 
 	var taintState policy.TaintState
+	nowMs := time.Now().UnixMilli()
 	if !needSyncTaint && in.LocalTaintCache != nil {
-		if snap, ok := in.LocalTaintCache.Get(in.SessionID); ok {
+		if snap, ok := in.LocalTaintCache.GetAt(in.SessionID, nowMs); ok {
 			taintState = policy.TaintState{
 				SessionID:    snap.SessionID,
 				TaintFlags:   snap.TaintFlags,
 				ActiveTaints: append([]string(nil), snap.ActiveTaints...),
 				TaintEpoch:   snap.TaintEpoch,
 				TaintReason:  snap.TaintReason,
+				ExpiresAtMs:  snap.ExpiresAtMs,
 			}
 		} else {
 			taintState = policy.TaintState{SessionID: in.SessionID}
@@ -825,16 +948,71 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			}
 			taintState = policy.TaintState{SessionID: in.SessionID}
 		} else if in.LocalTaintCache != nil {
-			in.LocalTaintCache.ApplyUpdate(taint.Snapshot{
-				SessionID:    taintState.SessionID,
-				TaintFlags:   taintState.TaintFlags,
-				ActiveTaints: append([]string(nil), taintState.ActiveTaints...),
-				TaintEpoch:   taintState.TaintEpoch,
-				TaintReason:  taintState.TaintReason,
-			})
+			if taintState.ExpiresAtMs == 0 {
+				if snap, ok := in.LocalTaintCache.Get(in.SessionID); ok && snap.TaintEpoch == taintState.TaintEpoch && snap.ExpiresAtMs > 0 {
+					taintState.ExpiresAtMs = snap.ExpiresAtMs
+				}
+			}
+			if taintState.IsTaintedAt(nowMs) {
+				in.LocalTaintCache.ApplyUpdate(taint.Snapshot{
+					SessionID:    taintState.SessionID,
+					TaintFlags:   taintState.TaintFlags,
+					ActiveTaints: append([]string(nil), taintState.ActiveTaints...),
+					TaintEpoch:   taintState.TaintEpoch,
+					TaintReason:  taintState.TaintReason,
+					ExpiresAtMs:  taintState.ExpiresAtMs,
+				})
+			}
 		}
 	}
+	if taintState.IsExpiredAt(nowMs) {
+		taintState.TaintFlags = 0
+		taintState.ActiveTaints = nil
+		taintState.TaintReason = ""
+	}
 	currentTaintFlags = taintState.TaintFlags
+
+	obsRecorder := in.ObservationRecorder
+	if obsRecorder == nil {
+		obsRecorder = in.Clients.observation
+	}
+	emitObservation := func(obsDecision, risk string, tags []string, resPaths map[string][]string, effRoots []string, wsRoot string) {
+		if obsRecorder == nil || in.Standalone || in.ServerID == "" {
+			return
+		}
+		serverKind := "remote_api"
+		if config.IsLocalResourceServer(in.ServerID, in.Server) {
+			serverKind = "local_resource"
+		}
+		argKeys := extractSortedArgKeys(callParams.Arguments)
+		argShape := "none"
+		if len(argKeys) > 0 {
+			argShape = strings.Join(argKeys, ",")
+		}
+		var pathRoots []string
+		if serverKind == "local_resource" {
+			pathRoots = deriveObservedPathRoots(resPaths, effRoots, wsRoot)
+		}
+		annJSON := strings.TrimSpace(in.ToolAnnotationsJSON)
+		if annJSON == "" && in.ToolAnnotationsFn != nil {
+			annJSON = strings.TrimSpace(in.ToolAnnotationsFn(rawToolName))
+		}
+		if annJSON == "" || !json.Valid([]byte(annJSON)) {
+			annJSON = "{}"
+		}
+		_ = obsRecorder.RecordObservation(ctx, ipc.ObservationInput{
+			ServerID:        in.ServerID,
+			ToolName:        rawToolName,
+			ArgShape:        argShape,
+			ServerKind:      serverKind,
+			LastDecision:    obsDecision,
+			InferredRisk:    normalizeAuditRiskLevel(risk),
+			InferredTags:    append([]string(nil), tags...),
+			ArgKeys:         argKeys,
+			PathRoots:       pathRoots,
+			AnnotationsJSON: annJSON,
+		})
+	}
 
 	var requireFreshHITL bool
 	if listed {
@@ -858,6 +1036,9 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		var err error
 		evalRes, err = in.PolicyEngine.EvaluateToolCall(ctx, in.ServerID, rawToolName, callParams.Arguments)
 		if err != nil {
+			if pe, ok := protocol.AsProtocolError(err); ok && pe.Code == protocol.ErrPolicyDenied && strings.Contains(pe.Message, "is not in allow_tools") {
+				emitObservation("DENIED_DEFAULT", resolvedRiskLevel, resolvedTags, nil, nil, "")
+			}
 			return toolsCallPipelineOutput{}, auditFail(err)
 		}
 	} else {
@@ -882,19 +1063,28 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 	if in.Config != nil {
 		allowedRoots = in.Config.Security.AllowedWorkspaceRoots
 	}
+	isGuardedOrObserve := effectiveProfile == "guarded" || effectiveProfile == "observe"
+	workspaceRoot := resolveEffectiveWorkspaceRoot(in.Config, in.Server, in.WorkspaceRoot, in.ServerArgs)
+	effectiveRoots := allowedRoots
+	if len(effectiveRoots) == 0 && workspaceRoot != "" && isGuardedOrObserve {
+		effectiveRoots = []string{workspaceRoot}
+	}
+
+	isWriteOp := isWriteToolOp(evalRes, rawToolName)
+	allowIntraSymlinks := in.Config != nil && in.Config.EffectiveAllowIntraWorkspaceSymlinks()
+	var sensitiveReadDetected bool
 
 	var resolvedPaths map[string][]string
-	if len(evalRes.PathArgFields) > 0 {
-		if len(allowedRoots) == 0 {
+	if len(evalRes.PathArgFields) > 0 || len(evalRes.OptionalPathArgFields) > 0 {
+		extractedPaths, perr := policy.ExtractPathFieldsWithOptional(evalRes.PathArgFields, evalRes.OptionalPathArgFields, callParams.Arguments)
+		if perr != nil {
+			return toolsCallPipelineOutput{}, auditFail(perr)
+		}
+		if (len(evalRes.PathArgFields) > 0 || len(extractedPaths) > 0) && len(effectiveRoots) == 0 {
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPathTraversalOrSymlink,
 				Message: "no allowed_workspace_roots configured for path-scoped tool",
 			})
-		}
-
-		extractedPaths, perr := policy.ExtractPathFields(evalRes.PathArgFields, callParams.Arguments)
-		if perr != nil {
-			return toolsCallPipelineOutput{}, auditFail(perr)
 		}
 
 		fieldNames := make([]string, 0, len(extractedPaths))
@@ -908,13 +1098,35 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			rawPaths := extractedPaths[field]
 			checked := make([]string, 0, len(rawPaths))
 			for _, rawPath := range rawPaths {
-				// NEVER percent-decode local tools/call paths: ValidateLocalPath preserves literal filenames.
-				cleanPath, _, verr := sandbox.ValidateLocalPath(allowedRoots, rawPath)
-				if verr != nil {
-					code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
-					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+				var (
+					cleanPath string
+					physPath  string
+					verr      error
+					perr      error
+				)
+				if isGuardedOrObserve {
+					if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawPath)), "file://") {
+						cleanPath, _, verr = sandbox.ValidateFileURI(effectiveRoots, rawPath)
+					} else {
+						cleanPath, verr = sandbox.NormalizeWorkspaceRelativePath(effectiveRoots, workspaceRoot, rawPath)
+					}
+					if verr != nil {
+						code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
+						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+					}
+					physPath, perr = sandbox.PreForwardCheckWithOptions(effectiveRoots, cleanPath, sandbox.PathCheckOptions{
+						AllowIntraWorkspaceSymlinks: allowIntraSymlinks,
+						BlockSensitiveWrites:       isWriteOp,
+					})
+				} else {
+					// NEVER percent-decode local tools/call paths: ValidateLocalPath preserves literal filenames.
+					cleanPath, _, verr = sandbox.ValidateLocalPath(effectiveRoots, rawPath)
+					if verr != nil {
+						code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
+						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+					}
+					physPath, perr = sandbox.PreForwardCheck(effectiveRoots, rawPath)
 				}
-				physPath, perr := sandbox.PreForwardCheck(allowedRoots, rawPath)
 				if perr != nil {
 					code, msg := extractProtoErr(perr, protocol.ErrPathTraversalOrSymlink)
 					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
@@ -927,36 +1139,114 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 						})
 					}
 				}
+				if !isWriteOp && isSensitiveLocalPathOrURI(physPath) {
+					sensitiveReadDetected = true
+				}
 				checked = append(checked, physPath)
 			}
 			resolvedPaths[field] = checked
+		}
+	} else if isGuardedOrObserve && config.IsLocalResourceServer(in.ServerID, in.Server) {
+		extractedCommon, perr := extractCommonLocalPathFields(callParams.Arguments)
+		if perr != nil {
+			return toolsCallPipelineOutput{}, auditFail(perr)
+		}
+		if len(extractedCommon) > 0 {
+			fieldNames := make([]string, 0, len(extractedCommon))
+			for field := range extractedCommon {
+				fieldNames = append(fieldNames, field)
+			}
+			sort.Strings(fieldNames)
+			resolvedPaths = make(map[string][]string, len(extractedCommon))
+			for _, field := range fieldNames {
+				rawPaths := extractedCommon[field]
+				checked := make([]string, 0, len(rawPaths))
+				for _, rawPath := range rawPaths {
+					if serr := sandbox.CheckSensitiveHostPath(rawPath); serr != nil {
+						code, msg := extractProtoErr(serr, protocol.ErrPathTraversalOrSymlink)
+						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+					}
+					if isWriteOp {
+						if werr := sandbox.CheckSensitiveWriteTarget(rawPath); werr != nil {
+							code, msg := extractProtoErr(werr, protocol.ErrPathTraversalOrSymlink)
+							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+						}
+					}
+					if len(effectiveRoots) > 0 {
+						var cleanPath string
+						var verr error
+						if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawPath)), "file://") {
+							cleanPath, _, verr = sandbox.ValidateFileURI(effectiveRoots, rawPath)
+						} else {
+							cleanPath, verr = sandbox.NormalizeWorkspaceRelativePath(effectiveRoots, workspaceRoot, rawPath)
+						}
+						if verr != nil {
+							code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
+							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+						}
+						physPath, perr := sandbox.PreForwardCheckWithOptions(effectiveRoots, cleanPath, sandbox.PathCheckOptions{
+							AllowIntraWorkspaceSymlinks: allowIntraSymlinks,
+							BlockSensitiveWrites:       isWriteOp,
+						})
+						if perr != nil {
+							code, msg := extractProtoErr(perr, protocol.ErrPathTraversalOrSymlink)
+							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+						}
+						if !isWriteOp && isSensitiveLocalPathOrURI(physPath) {
+							sensitiveReadDetected = true
+						}
+						checked = append(checked, physPath)
+					} else {
+						if !isWriteOp && isSensitiveLocalPathOrURI(rawPath) {
+							sensitiveReadDetected = true
+						}
+						checked = append(checked, rawPath)
+					}
+				}
+				resolvedPaths[field] = checked
+			}
 		}
 	}
 
 	var forceHITL bool
 	decision := "ALLOW"
 	if in.Config != nil && in.Config.Security.ClassifierHook.Enabled && in.ClassifierHook != nil {
-		outcome := policy.EvaluateClassifier(ctx, in.ClassifierHook, in.Config.Security.ClassifierHook.TimeoutMs, policy.ClassifyInput{
-			ServerID:  in.ServerID,
-			SessionID: in.SessionID,
-			ToolName:  rawToolName,
-			RiskLevel: resolvedRiskLevel,
-			Tags:      append([]string(nil), resolvedTags...),
-			Arguments: callParams.Arguments,
-		})
+		var toolCfgPtr *config.AllowToolConfig
+		if in.PolicyEngine != nil {
+			if tc, ok := in.PolicyEngine.AllowToolConfig(in.ServerID, rawToolName); ok {
+				toolCfgPtr = &tc
+			}
+		}
+		outcome := policy.EvaluateClassifierWithTool(ctx, in.ClassifierHook, in.Config.Security.ClassifierHook.TimeoutMs, policy.ClassifyInput{
+			ServerID:      in.ServerID,
+			SessionID:     in.SessionID,
+			ToolName:      rawToolName,
+			RiskLevel:     resolvedRiskLevel,
+			Tags:          append([]string(nil), resolvedTags...),
+			Arguments:     callParams.Arguments,
+			FieldRoles:    evalRes.FieldRoles,
+			SuppressRules: append([]string(nil), evalRes.SuppressRules...),
+		}, toolCfgPtr)
 		if !outcome.Allowed && !outcome.EscalateToHITL {
 			msg := "policy denied by classifier"
+			code := protocol.ErrPolicyDenied
 			if strings.TrimSpace(outcome.Reason) != "" {
 				msg = fmt.Sprintf("policy denied by classifier: %s", outcome.Reason)
+				lowerReason := strings.ToLower(outcome.Reason)
+				if strings.Contains(lowerReason, "ssrf blocked") || strings.Contains(lowerReason, "network_url") {
+					code = protocol.ErrSSRFBlocked
+				}
 			}
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
-				Code:    protocol.ErrPolicyDenied,
+				Code:    code,
 				Message: msg,
 			})
 		}
 		if outcome.EscalateToHITL {
 			forceHITL = true
-			classifierTimedOut = true
+			if outcome.TimedOut {
+				classifierTimedOut = true
+			}
 		} else if outcome.AuditDecision == "CLASSIFIER_TIMEOUT" {
 			classifierTimedOut = true
 			decision = "CLASSIFIER_TIMEOUT"
@@ -1093,6 +1383,12 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			if pe, ok := protocol.AsProtocolError(herr); ok && pe.Code == protocol.ErrKillSwitchActive {
 				return toolsCallPipelineOutput{}, auditFail(pe)
 			}
+			if isNoSubscriberHITL(hitlDecision, herr) {
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+					Code:    protocol.ErrHITLTimeoutOrRejected,
+					Message: formatNoSubscriberHITLMessage(card.ApprovalID, herr),
+				})
+			}
 			if herr != nil {
 				if in.StrictDaemon && !in.Standalone && errors.Is(herr, ipc.ErrUnavailable) {
 					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
@@ -1200,6 +1496,7 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				}
 				return toolsCallPipelineOutput{}, err
 			}
+			emitObservation(decision, resolvedRiskLevel, resolvedTags, resolvedPaths, effectiveRoots, workspaceRoot)
 			return toolsCallPipelineOutput{
 				SyntheticResult:    synth,
 				ToolName:           rawToolName,
@@ -1208,6 +1505,7 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				Decision:           decision,
 				ArgsSHA256:         argsSHA256,
 				TaintFlags:         taintState.TaintFlags,
+				SensitiveRead:      sensitiveReadDetected,
 				ClassifierTimedOut: classifierTimedOut,
 				PreAudited:         preAudited,
 			}, nil
@@ -1225,6 +1523,7 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		}
 		forwardRaw = rewritten
 	}
+	emitObservation(decision, resolvedRiskLevel, resolvedTags, resolvedPaths, effectiveRoots, workspaceRoot)
 	return toolsCallPipelineOutput{
 		ForwardRaw:         forwardRaw,
 		ToolName:           rawToolName,
@@ -1233,9 +1532,231 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		Decision:           decision,
 		ArgsSHA256:         argsSHA256,
 		TaintFlags:         taintState.TaintFlags,
+		SensitiveRead:      sensitiveReadDetected,
 		ClassifierTimedOut: classifierTimedOut,
 		PreAudited:         preAudited,
 	}, nil
+}
+
+func isNoSubscriberHITL(decision string, err error) bool {
+	if strings.EqualFold(strings.TrimSpace(decision), "no_subscriber") {
+		return true
+	}
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "no_subscriber") || strings.Contains(lower, "wardcage ui --open") {
+			return true
+		}
+	}
+	return false
+}
+
+func formatNoSubscriberHITLMessage(approvalID string, err error) string {
+	if err != nil && strings.Contains(err.Error(), "wardcage ui --open") {
+		return err.Error()
+	}
+	if strings.TrimSpace(approvalID) != "" {
+		return fmt.Sprintf("HITL requires human approval (no console subscriber connected): run 'wardcage ui --open' and retry (approval_id=%s)", approvalID)
+	}
+	return "HITL requires human approval (no console subscriber connected): run 'wardcage ui --open' and retry"
+}
+
+func isWriteToolOp(evalRes *policy.EvalResult, rawToolName string) bool {
+	if evalRes != nil {
+		for _, tag := range evalRes.Tags {
+			switch canonicalRiskTag(tag) {
+			case "write_fs", "git_write", "external_write":
+				return true
+			}
+		}
+	}
+	lower := strings.ToLower(rawToolName)
+	for _, tok := range []string{"write", "edit", "patch", "delete", "remove", "mkdir", "rename", "move", "copy", "chmod", "chown", "create", "put", "append"} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveEffectiveWorkspaceRoot(cfg *config.Config, srv config.ServerConfig, explicitWorkspace string, serverArgs []string) string {
+	if ws := strings.TrimSpace(srv.WorkspaceRoot); ws != "" {
+		return filepath.Clean(ws)
+	}
+	if ws := strings.TrimSpace(explicitWorkspace); ws != "" {
+		return filepath.Clean(ws)
+	}
+	if cfg != nil && cfg.Security.AutoWorkspaceFromArgs && len(serverArgs) > 0 {
+		for _, arg := range serverArgs {
+			trimmed := strings.TrimSpace(arg)
+			if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+				continue
+			}
+			if !filepath.IsAbs(trimmed) {
+				continue
+			}
+			if fi, err := os.Stat(trimmed); err == nil && fi.IsDir() {
+				return filepath.Clean(trimmed)
+			}
+		}
+	}
+	if cfg != nil && len(cfg.Security.AllowedWorkspaceRoots) == 1 {
+		if root := strings.TrimSpace(cfg.Security.AllowedWorkspaceRoots[0]); root != "" {
+			return filepath.Clean(root)
+		}
+	}
+	return ""
+}
+
+var commonLocalPathKeys = map[string]bool{
+	"path":      true,
+	"file_path": true,
+	"filepath":  true,
+	"file":      true,
+	"dir":       true,
+	"directory": true,
+	"target":    true,
+	"uri":       true,
+	"repo_path": true,
+}
+
+func isNonFileURIScheme(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "file://") || strings.HasPrefix(lower, "file:") {
+		return false
+	}
+	if idx := strings.Index(lower, "://"); idx > 0 {
+		scheme := lower[:idx]
+		valid := true
+		for i := 0; i < len(scheme); i++ {
+			c := scheme[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return true
+		}
+	}
+	return strings.HasPrefix(lower, "mailto:") ||
+		strings.HasPrefix(lower, "urn:") ||
+		strings.HasPrefix(lower, "data:")
+}
+
+func extractCommonLocalPathFields(rawArgs json.RawMessage) (map[string][]string, error) {
+	trimmed := bytes.TrimSpace(rawArgs)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var argsMap map[string]any
+	if err := json.Unmarshal(trimmed, &argsMap); err != nil || len(argsMap) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string)
+	for k, v := range argsMap {
+		if v == nil || !commonLocalPathKeys[strings.ToLower(strings.TrimSpace(k))] {
+			continue
+		}
+		isURI := strings.EqualFold(strings.TrimSpace(k), "uri")
+		switch tv := v.(type) {
+		case string:
+			if strings.TrimSpace(tv) == "" {
+				return nil, &protocol.ProtocolError{
+					Code:    protocol.ErrPathTraversalOrSymlink,
+					Message: fmt.Sprintf("path argument %q cannot be empty", k),
+				}
+			}
+			if isURI && isNonFileURIScheme(tv) {
+				continue
+			}
+			out[k] = []string{tv}
+		case []any:
+			var vals []string
+			for idx, elem := range tv {
+				s, isStr := elem.(string)
+				if !isStr {
+					continue
+				}
+				if strings.TrimSpace(s) == "" {
+					return nil, &protocol.ProtocolError{
+						Code:    protocol.ErrPathTraversalOrSymlink,
+						Message: fmt.Sprintf("path argument %q[%d] cannot be empty", k, idx),
+					}
+				}
+				if isURI && isNonFileURIScheme(s) {
+					continue
+				}
+				vals = append(vals, s)
+			}
+			if len(vals) > 0 {
+				out[k] = vals
+			}
+		}
+	}
+	return out, nil
+}
+
+func extractSortedArgKeys(rawArgs json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(rawArgs)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var argsMap map[string]any
+	if err := json.Unmarshal(trimmed, &argsMap); err != nil || len(argsMap) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(argsMap))
+	for k := range argsMap {
+		if trimmedKey := strings.TrimSpace(k); trimmedKey != "" {
+			keys = append(keys, trimmedKey)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func deriveObservedPathRoots(resolvedPaths map[string][]string, effectiveRoots []string, workspaceRoot string) []string {
+	if len(resolvedPaths) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	addRoot := func(r string) {
+		clean := filepath.Clean(strings.TrimSpace(r))
+		if clean == "" || clean == "." {
+			return
+		}
+		if _, ok := seen[clean]; !ok {
+			seen[clean] = struct{}{}
+			out = append(out, clean)
+		}
+	}
+	for _, paths := range resolvedPaths {
+		for _, p := range paths {
+			matched := false
+			for _, root := range effectiveRoots {
+				if strings.TrimSpace(root) == "" {
+					continue
+				}
+				if err := policy.CheckSegmentBoundary(root, p); err == nil {
+					addRoot(root)
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				if workspaceRoot != "" && policy.CheckSegmentBoundary(workspaceRoot, p) == nil {
+					addRoot(workspaceRoot)
+				} else {
+					addRoot(filepath.Dir(p))
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func findAllowToolConfig(tools []config.AllowToolConfig, name string) (config.AllowToolConfig, bool) {
@@ -1487,7 +2008,7 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 	resolvedRiskLevel := "low"
 	var currentTaintFlags uint32
 	if in.LocalTaintCache != nil {
-		if snap, ok := in.LocalTaintCache.Get(in.SessionID); ok {
+		if snap, ok := in.LocalTaintCache.GetAt(in.SessionID, time.Now().UnixMilli()); ok {
 			currentTaintFlags = snap.TaintFlags
 		}
 	}
@@ -1569,9 +2090,18 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 			code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
 			return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
 		}
-		if _, err := sandbox.PreForwardCheck(allowedRoots, cleanPath); err != nil {
-			code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
-			return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+		if in.Config != nil && (in.Config.EffectiveProfile() == "guarded" || in.Config.EffectiveProfile() == "observe") {
+			if _, err := sandbox.PreForwardCheckWithOptions(allowedRoots, cleanPath, sandbox.PathCheckOptions{
+				AllowIntraWorkspaceSymlinks: in.Config.EffectiveAllowIntraWorkspaceSymlinks(),
+			}); err != nil {
+				code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
+				return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+			}
+		} else {
+			if _, err := sandbox.PreForwardCheck(allowedRoots, cleanPath); err != nil {
+				code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
+				return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+			}
 		}
 	}
 
@@ -1691,7 +2221,7 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 	resolvedRiskLevel := "low"
 	var currentTaintFlags uint32
 	if in.LocalTaintCache != nil {
-		if snap, ok := in.LocalTaintCache.Get(in.SessionID); ok {
+		if snap, ok := in.LocalTaintCache.GetAt(in.SessionID, time.Now().UnixMilli()); ok {
 			currentTaintFlags = snap.TaintFlags
 		}
 	}
@@ -1901,14 +2431,28 @@ func fetchLiveSessionTaint(
 		}
 		return policy.TaintState{SessionID: sessionID}, nil
 	}
+	nowMs := time.Now().UnixMilli()
 	if localCache != nil {
-		localCache.ApplyUpdate(taint.Snapshot{
-			SessionID:    taintState.SessionID,
-			TaintFlags:   taintState.TaintFlags,
-			ActiveTaints: append([]string(nil), taintState.ActiveTaints...),
-			TaintEpoch:   taintState.TaintEpoch,
-			TaintReason:  taintState.TaintReason,
-		})
+		if taintState.ExpiresAtMs == 0 {
+			if snap, ok := localCache.Get(sessionID); ok && snap.TaintEpoch == taintState.TaintEpoch && snap.ExpiresAtMs > 0 {
+				taintState.ExpiresAtMs = snap.ExpiresAtMs
+			}
+		}
+		if taintState.IsTaintedAt(nowMs) {
+			localCache.ApplyUpdate(taint.Snapshot{
+				SessionID:    taintState.SessionID,
+				TaintFlags:   taintState.TaintFlags,
+				ActiveTaints: append([]string(nil), taintState.ActiveTaints...),
+				TaintEpoch:   taintState.TaintEpoch,
+				TaintReason:  taintState.TaintReason,
+				ExpiresAtMs:  taintState.ExpiresAtMs,
+			})
+		}
+	}
+	if taintState.IsExpiredAt(nowMs) {
+		taintState.TaintFlags = 0
+		taintState.ActiveTaints = nil
+		taintState.TaintReason = ""
 	}
 	return taintState, nil
 }
@@ -2020,6 +2564,12 @@ func runNonToolHITLApproval(ctx context.Context, in nonToolHITLInput) error {
 	}
 	if pe, ok := protocol.AsProtocolError(herr); ok && pe.Code == protocol.ErrKillSwitchActive {
 		return pe
+	}
+	if isNoSubscriberHITL(hitlDecision, herr) {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrHITLTimeoutOrRejected,
+			Message: formatNoSubscriberHITLMessage(card.ApprovalID, herr),
+		}
 	}
 	if herr != nil {
 		if in.StrictDaemon && !in.Standalone && errors.Is(herr, ipc.ErrUnavailable) {

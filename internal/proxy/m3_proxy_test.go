@@ -1274,6 +1274,7 @@ func TestM3Proxy_FailClosedMinus32019AuditGate_AndSingleLogRule(t *testing.T) {
 }
 
 func TestM3Proxy_TruncationEscapeExpansionAndFallbackFencePreservation(t *testing.T) {
+	t.Setenv("WARDCAGE_STATE_DIR", t.TempDir())
 	// 1. Control-char / JSON-escape expansion must NEVER bypass truncation when per-leaf budget hits 0.
 	cfg := config.DefaultConfig()
 	cfg.Security.MaxResponseBytes = 512
@@ -1339,9 +1340,11 @@ func TestM3Proxy_TruncationEscapeExpansionAndFallbackFencePreservation(t *testin
 		})
 	}
 
-	// 2. Multi-field response triggering fallbackLeaves must NEVER strip [/MCP_UNTRUSTED_DATA] from fenced payload leaves.
+	// 2a. Multi-field response triggering fallbackLeaves must keep structuredContent 100% lossless,
+	// write _meta.wardcage taint metadata, and preserve [/MCP_UNTRUSTED_DATA] on fenced content leaves.
 	cfg2 := config.DefaultConfig()
-	cfg2.Security.MaxResponseBytes = 400
+	cfg2.Security.MaxResponseBytes = 1400
+	expectedSummary := strings.Repeat("B", 800)
 	envMulti := &protocol.JSONRPCEnvelope{
 		JSONRPC: "2.0",
 		ID:      json.RawMessage(`2`),
@@ -1350,7 +1353,11 @@ func TestM3Proxy_TruncationEscapeExpansionAndFallbackFencePreservation(t *testin
 				map[string]any{"type": "text", "text": strings.Repeat("A", 800)},
 			},
 			"structuredContent": map[string]any{
-				"summary": strings.Repeat("B", 800),
+				"summary": expectedSummary,
+				"emoji":   "ok \u26a0\ufe0f \U0001f468\u200d\U0001f4bb",
+			},
+			"_meta": map[string]any{
+				"traceId": "trace-keep-me",
 			},
 			"extraNote": strings.Repeat("C", 1500),
 		}),
@@ -1372,8 +1379,8 @@ func TestM3Proxy_TruncationEscapeExpansionAndFallbackFencePreservation(t *testin
 	}); err != nil {
 		t.Fatalf("multi-field processOutboundEnvelope: %v", err)
 	}
-	if len(envMulti.Result) > 400 {
-		t.Fatalf("expected multi-field result <= 400 bytes, got %d: %s", len(envMulti.Result), string(envMulti.Result))
+	if len(envMulti.Result) > 1400 {
+		t.Fatalf("expected multi-field result <= 1400 bytes, got %d: %s", len(envMulti.Result), string(envMulti.Result))
 	}
 	var parsedMulti struct {
 		Content []struct {
@@ -1381,7 +1388,17 @@ func TestM3Proxy_TruncationEscapeExpansionAndFallbackFencePreservation(t *testin
 		} `json:"content"`
 		StructuredContent struct {
 			Summary string `json:"summary"`
+			Emoji   string `json:"emoji"`
 		} `json:"structuredContent"`
+		Meta struct {
+			TraceID  string `json:"traceId"`
+			WardCage struct {
+				Tainted     bool     `json:"tainted"`
+				TaintLabels []string `json:"taint_labels"`
+				ServerID    string   `json:"server_id"`
+				Tool        string   `json:"tool"`
+			} `json:"wardcage"`
+		} `json:"_meta"`
 		ExtraNote string `json:"extraNote"`
 	}
 	if err := json.Unmarshal(envMulti.Result, &parsedMulti); err != nil {
@@ -1390,11 +1407,64 @@ func TestM3Proxy_TruncationEscapeExpansionAndFallbackFencePreservation(t *testin
 	if !strings.HasSuffix(parsedMulti.Content[0].Text, "\n"+taint.UntrustedCloseTag) {
 		t.Fatalf("fallbackLeaves stripped closing fence from content[0].text: %q", parsedMulti.Content[0].Text)
 	}
-	if !strings.HasSuffix(parsedMulti.StructuredContent.Summary, "\n"+taint.UntrustedCloseTag) {
-		t.Fatalf("fallbackLeaves stripped closing fence from structuredContent.summary: %q", parsedMulti.StructuredContent.Summary)
+	if parsedMulti.StructuredContent.Summary != expectedSummary {
+		t.Fatalf("structuredContent.summary was mutated! got len=%d want len=%d", len(parsedMulti.StructuredContent.Summary), len(expectedSummary))
+	}
+	if parsedMulti.StructuredContent.Emoji != "ok \u26a0\ufe0f \U0001f468\u200d\U0001f4bb" {
+		t.Fatalf("structuredContent.emoji VS16/ZWJ was stripped: %q", parsedMulti.StructuredContent.Emoji)
+	}
+	if parsedMulti.Meta.TraceID != "trace-keep-me" {
+		t.Fatalf("existing _meta.traceId lost: %q", parsedMulti.Meta.TraceID)
+	}
+	if !parsedMulti.Meta.WardCage.Tainted ||
+		parsedMulti.Meta.WardCage.ServerID != "multi" ||
+		parsedMulti.Meta.WardCage.Tool != "fetch_issue" ||
+		len(parsedMulti.Meta.WardCage.TaintLabels) != 1 ||
+		parsedMulti.Meta.WardCage.TaintLabels[0] != "TAINT_UNTRUSTED_EXTERNAL" {
+		t.Fatalf("unexpected meta wardcage taint metadata: %+v", parsedMulti.Meta.WardCage)
 	}
 	if !strings.Contains(parsedMulti.ExtraNote, taint.TruncatedMarker) {
 		t.Fatalf("expected extraNote truncated by fallbackLeaves, got %q", parsedMulti.ExtraNote)
+	}
+
+	// 2b. If immutable structuredContent alone causes serialized response to exceed max_response_bytes,
+	// fail closed with JSON-RPC -32000 without mutating structuredContent.
+	cfgSmall := config.DefaultConfig()
+	cfgSmall.Security.MaxResponseBytes = 400
+	origOversizeResult := mustMarshalJSON(t, map[string]any{
+		"content": []any{
+			map[string]any{"type": "text", "text": "short"},
+		},
+		"structuredContent": map[string]any{
+			"summary": expectedSummary,
+		},
+	})
+	envOversize := &protocol.JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`3`),
+		Result:  append(json.RawMessage(nil), origOversizeResult...),
+	}
+	oerr := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:        "multi",
+		SessionID:       "sess-multi-oversize",
+		Config:          cfgSmall,
+		Server:          srv,
+		Redactor:        policy.NewRedactor(nil, nil),
+		TaintClient:     newCountingTaintClient(),
+		LocalTaintCache: taint.NewLocalTaintCache(),
+		AuditClient:     &mockAuditClient{},
+		Envelope:        envOversize,
+		Meta: outboundCallMeta{
+			method:   "tools/call",
+			toolName: "fetch_issue",
+		},
+	})
+	pe, ok := protocol.AsProtocolError(oerr)
+	if !ok || pe.Code != -32000 {
+		t.Fatalf("expected fail-closed -32000 when structuredContent exceeds max_response_bytes, got %v", oerr)
+	}
+	if !bytes.Equal(envOversize.Result, origOversizeResult) {
+		t.Fatalf("expected envOversize.Result untouched on -32000 fail-closed")
 	}
 }
 
@@ -1450,4 +1520,356 @@ func mustMarshalJSON(t *testing.T, v any) json.RawMessage {
 		t.Fatalf("json.Marshal: %v", err)
 	}
 	return b
+}
+
+func TestM3Proxy_PositiveIsExternalURI(t *testing.T) {
+	external := []string{
+		"http://example.com/a",
+		"HTTPS://api.github.com/repos",
+		"ftp://files.example.com/archive.tar.gz",
+		"ws://stream.example.com/ws",
+		"wss://stream.example.com/wss",
+	}
+	for _, u := range external {
+		if !isExternalURI(u) {
+			t.Fatalf("expected isExternalURI(%q) == true", u)
+		}
+	}
+
+	nonExternal := []string{
+		"",
+		"   ",
+		"file:///workspace/README.md",
+		"postgres://localhost:5432/app",
+		"memory://notes/1",
+		"git://github.com/org/repo.git",
+		"resource://local/schema",
+		"mailto:user@example.com",
+		"urn:isbn:0451450523",
+		"data:text/plain;base64,SGVsbG8=",
+	}
+	for _, u := range nonExternal {
+		if isExternalURI(u) {
+			t.Fatalf("expected isExternalURI(%q) == false", u)
+		}
+	}
+}
+
+func TestM3Proxy_GatedPromptsGetRelaxation(t *testing.T) {
+	promptResult := mustMarshalJSON(t, map[string]any{
+		"description": "local summary prompt",
+		"messages": []any{
+			map[string]any{
+				"role":    "user",
+				"content": map[string]any{"type": "text", "text": "summarize local docs"},
+			},
+		},
+	})
+
+	// 1. Guarded profile with trusted local server -> prompts/get NOT fenced & NOT tainted.
+	guardedCfg := config.NewGuardedDefaultConfig()
+	taintGuarded := newCountingTaintClient()
+	envGuarded := &protocol.JSONRPCEnvelope{JSONRPC: "2.0", ID: json.RawMessage(`1`), Result: append(json.RawMessage(nil), promptResult...)}
+	if err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:        "local_notes",
+		SessionID:       "sess-p-guarded",
+		Config:          guardedCfg,
+		Server:          config.ServerConfig{Transport: "stdio"},
+		Redactor:        policy.NewRedactor(nil, nil),
+		TaintClient:     taintGuarded,
+		LocalTaintCache: taint.NewLocalTaintCache(),
+		AuditClient:     &mockAuditClient{},
+		Envelope:        envGuarded,
+		Meta:            outboundCallMeta{method: "prompts/get", toolName: "prompts/get"},
+	}); err != nil {
+		t.Fatalf("guarded prompts/get failed: %v", err)
+	}
+	if strings.Contains(string(envGuarded.Result), "[MCP_UNTRUSTED_DATA") {
+		t.Fatalf("guarded trusted prompts/get should not be fenced: %s", string(envGuarded.Result))
+	}
+	if st, _ := taintGuarded.GetSessionTaint(context.Background(), "sess-p-guarded"); st.TaintFlags != 0 {
+		t.Fatalf("guarded trusted prompts/get should not taint session, got %+v", st)
+	}
+
+	// 2. Strict profile with explicit AllowPrompts and no TaintOnRead -> NOT fenced & NOT tainted.
+	strictAllowCfg := config.DefaultConfig()
+	taintAllow := newCountingTaintClient()
+	envAllow := &protocol.JSONRPCEnvelope{JSONRPC: "2.0", ID: json.RawMessage(`2`), Result: append(json.RawMessage(nil), promptResult...)}
+	if err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:        "local_notes",
+		SessionID:       "sess-p-allow",
+		Config:          strictAllowCfg,
+		Server:          config.ServerConfig{Transport: "stdio", AllowPrompts: []config.AllowPromptConfig{{Name: "summarize"}}},
+		Redactor:        policy.NewRedactor(nil, nil),
+		TaintClient:     taintAllow,
+		LocalTaintCache: taint.NewLocalTaintCache(),
+		AuditClient:     &mockAuditClient{},
+		Envelope:        envAllow,
+		Meta:            outboundCallMeta{method: "prompts/get", toolName: "prompts/get"},
+	}); err != nil {
+		t.Fatalf("strict AllowPrompts prompts/get failed: %v", err)
+	}
+	if strings.Contains(string(envAllow.Result), "[MCP_UNTRUSTED_DATA") {
+		t.Fatalf("strict explicit AllowPrompts without taint should not be fenced: %s", string(envAllow.Result))
+	}
+	if st, _ := taintAllow.GetSessionTaint(context.Background(), "sess-p-allow"); st.TaintFlags != 0 {
+		t.Fatalf("strict explicit AllowPrompts without taint should not taint, got %+v", st)
+	}
+
+	// 3. Legacy strict profile without AllowPrompts -> fenced + TAINT_UNTRUSTED_EXTERNAL.
+	strictLegacyCfg := config.DefaultConfig()
+	taintLegacy := newCountingTaintClient()
+	envLegacy := &protocol.JSONRPCEnvelope{JSONRPC: "2.0", ID: json.RawMessage(`3`), Result: append(json.RawMessage(nil), promptResult...)}
+	if err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:        "local_notes",
+		SessionID:       "sess-p-legacy",
+		Config:          strictLegacyCfg,
+		Server:          config.ServerConfig{Transport: "stdio"},
+		Redactor:        policy.NewRedactor(nil, nil),
+		TaintClient:     taintLegacy,
+		LocalTaintCache: taint.NewLocalTaintCache(),
+		AuditClient:     &mockAuditClient{},
+		Envelope:        envLegacy,
+		Meta:            outboundCallMeta{method: "prompts/get", toolName: "prompts/get"},
+	}); err != nil {
+		t.Fatalf("legacy strict prompts/get failed: %v", err)
+	}
+	if !strings.Contains(string(envLegacy.Result), "[MCP_UNTRUSTED_DATA") {
+		t.Fatalf("legacy strict prompts/get must remain fenced: %s", string(envLegacy.Result))
+	}
+	if st, _ := taintLegacy.GetSessionTaint(context.Background(), "sess-p-legacy"); st.TaintFlags&taint.TaintUntrustedExternal == 0 {
+		t.Fatalf("legacy strict prompts/get must set TAINT_UNTRUSTED_EXTERNAL, got %+v", st)
+	}
+}
+
+func TestM3Proxy_ThreeTierTaintAndTTL(t *testing.T) {
+	// 1. context7 -> TAINT_PUBLIC_DOCS + light fence; does NOT block write_fs / git_write!
+	cfg := config.NewGuardedDefaultConfig()
+	cfg.Security.TaintPolicy = config.TaintPolicyConfig{
+		BlockTagsWhenTainted:       []string{"shell_exec"},
+		RequireHitlTagsWhenTainted: []string{"write_fs", "git_write", "network_egress"},
+		TTLSec:                     1,
+	}
+	cfg.Servers["context7"] = config.ServerConfig{Transport: "stdio"}
+	cfg.Servers["git"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{Name: "git_commit", RiskLevel: "low", Tags: []string{"git_write"}},
+		},
+	}
+	cfg.Servers["github"] = config.ServerConfig{Transport: "stdio"}
+	cfg.Servers["fs"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{Name: "read_file", RiskLevel: "low", PathArgFields: []string{"path"}},
+		},
+	}
+	cfg.Servers["fetch"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{Name: "fetch_post", RiskLevel: "low", Tags: []string{"network_egress"}},
+		},
+	}
+
+	wsDir := t.TempDir()
+	cfg.Security.AllowedWorkspaceRoots = []string{wsDir}
+	envFile := filepath.Join(wsDir, ".env")
+	if err := os.WriteFile(envFile, []byte("SECRET=123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := policy.NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	memTaint := NewMemoryTaintClient()
+	memTaint.(*memoryTaintClient).SetTTL(100 * time.Millisecond)
+	cache := taint.NewLocalTaintCache()
+	cache.SetTTL(100 * time.Millisecond)
+
+	envDocs := &protocol.JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Result:  mustMarshalJSON(t, map[string]any{"content": []any{map[string]any{"type": "text", "text": "SDK docs"}}}),
+	}
+	if err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:        "context7",
+		SessionID:       "sess-tier",
+		Config:          cfg,
+		Server:          cfg.Servers["context7"],
+		Redactor:        policy.NewRedactor(nil, nil),
+		TaintClient:     memTaint,
+		LocalTaintCache: cache,
+		AuditClient:     &mockAuditClient{},
+		Envelope:        envDocs,
+		Meta:            outboundCallMeta{method: "tools/call", toolName: "get-library-docs"},
+	}); err != nil {
+		t.Fatalf("context7 outbound: %v", err)
+	}
+	if !strings.Contains(string(envDocs.Result), "[MCP_UNTRUSTED_DATA") {
+		t.Fatalf("expected light fence on context7 docs: %s", string(envDocs.Result))
+	}
+	stDocs, _ := memTaint.GetSessionTaint(context.Background(), "sess-tier")
+	if stDocs.TaintFlags != policy.TaintPublicDocs {
+		t.Fatalf("expected TAINT_PUBLIC_DOCS only, got %+v", stDocs)
+	}
+
+	// git_commit succeeds without HITL while only TAINT_PUBLIC_DOCS is active.
+	_, err = executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:        "git",
+		SessionID:       "sess-tier",
+		Config:          cfg,
+		Server:          cfg.Servers["git"],
+		PolicyEngine:    eng,
+		Clients:         pipelineClients{taint: memTaint, audit: &mockAuditClient{}},
+		HITLRegistry:    newHITLCancelRegistry(),
+		LocalTaintCache: cache,
+		RawItem:         []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"git_commit","arguments":{}}}`),
+		RawParams:       []byte(`{"name":"git_commit","arguments":{}}`),
+	})
+	if err != nil {
+		t.Fatalf("git_commit should not be blocked/escalated by TAINT_PUBLIC_DOCS, got %v", err)
+	}
+
+	// 2. github auto-infers TAINT_UNTRUSTED_EXTERNAL under guarded mode.
+	envGH := &protocol.JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`3`),
+		Result:  mustMarshalJSON(t, map[string]any{"content": []any{map[string]any{"type": "text", "text": "issue body"}}}),
+	}
+	if err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:        "github",
+		SessionID:       "sess-gh",
+		Config:          cfg,
+		Server:          cfg.Servers["github"],
+		Redactor:        policy.NewRedactor(nil, nil),
+		TaintClient:     memTaint,
+		LocalTaintCache: cache,
+		AuditClient:     &mockAuditClient{},
+		Envelope:        envGH,
+		Meta:            outboundCallMeta{method: "tools/call", toolName: "get_issue"},
+	}); err != nil {
+		t.Fatalf("github outbound: %v", err)
+	}
+	if stGH, _ := memTaint.GetSessionTaint(context.Background(), "sess-gh"); stGH.TaintFlags&taint.TaintUntrustedExternal == 0 {
+		t.Fatalf("expected auto-inferred TAINT_UNTRUSTED_EXTERNAL for github, got %+v", stGH)
+	}
+
+	// 3. Reading .env sets TAINT_SENSITIVE_READ -> blocks network_egress (-32016) until TTL expires.
+	outRead, err := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:        "fs",
+		SessionID:       "sess-sens",
+		Config:          cfg,
+		Server:          cfg.Servers["fs"],
+		PolicyEngine:    eng,
+		Clients:         pipelineClients{taint: memTaint, audit: &mockAuditClient{}},
+		HITLRegistry:    newHITLCancelRegistry(),
+		LocalTaintCache: cache,
+		RawItem:         mustMarshalJSON(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": envFile}}}),
+		RawParams:       mustMarshalJSON(t, map[string]any{"name": "read_file", "arguments": map[string]any{"path": envFile}}),
+	})
+	if err != nil || !outRead.SensitiveRead {
+		t.Fatalf("expected SensitiveRead=true on .env read, got out=%+v err=%v", outRead, err)
+	}
+	envSens := &protocol.JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`4`),
+		Result:  mustMarshalJSON(t, map[string]any{"content": []any{map[string]any{"type": "text", "text": "SECRET=123"}}}),
+	}
+	if err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:        "fs",
+		SessionID:       "sess-sens",
+		Config:          cfg,
+		Server:          cfg.Servers["fs"],
+		Redactor:        policy.NewRedactor(nil, nil),
+		TaintClient:     memTaint,
+		LocalTaintCache: cache,
+		AuditClient:     &mockAuditClient{},
+		Envelope:        envSens,
+		Meta: outboundCallMeta{
+			method:        "tools/call",
+			toolName:      outRead.ToolName,
+			sensitiveRead: outRead.SensitiveRead,
+		},
+	}); err != nil {
+		t.Fatalf("fs .env outbound: %v", err)
+	}
+
+	_, err = executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:        "fetch",
+		SessionID:       "sess-sens",
+		Config:          cfg,
+		Server:          cfg.Servers["fetch"],
+		PolicyEngine:    eng,
+		Clients:         pipelineClients{taint: memTaint, audit: &mockAuditClient{}},
+		HITLRegistry:    newHITLCancelRegistry(),
+		LocalTaintCache: cache,
+		RawItem:         []byte(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fetch_post","arguments":{}}}`),
+		RawParams:       []byte(`{"name":"fetch_post","arguments":{}}`),
+	})
+	if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrTaintFlowBlocked {
+		t.Fatalf("expected -32016 ErrTaintFlowBlocked after .env read, got %v", err)
+	}
+
+	// After TTL (100ms) expires, taint clears and network_egress is no longer blocked.
+	time.Sleep(150 * time.Millisecond)
+	_, err = executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:        "fetch",
+		SessionID:       "sess-sens",
+		Config:          cfg,
+		Server:          cfg.Servers["fetch"],
+		PolicyEngine:    eng,
+		Clients:         pipelineClients{taint: memTaint, audit: &mockAuditClient{}},
+		HITLRegistry:    newHITLCancelRegistry(),
+		LocalTaintCache: cache,
+		RawItem:         []byte(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fetch_post","arguments":{}}}`),
+		RawParams:       []byte(`{"name":"fetch_post","arguments":{}}`),
+	})
+	if err != nil {
+		t.Fatalf("expected taint expired after TTL, got %v", err)
+	}
+}
+
+func TestM3Proxy_NoSubscriberHITLMapsToMinus32013(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Security.NamespacePrefix = false
+	cfg.Servers["s"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{Name: "deploy", RiskLevel: "high", RequireHitl: true},
+		},
+	}
+	eng, err := policy.NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	noSubHITL := &mockCaptureHITLClient{
+		approved: false,
+		decision: "no_subscriber",
+		err:      errors.New("HITL requires human approval (no console subscriber connected): run 'wardcage ui --open' and retry (approval_id=hitl_abc)"),
+	}
+
+	_, err = executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:     "s",
+		SessionID:    "sess-nosub",
+		Config:       cfg,
+		Server:       cfg.Servers["s"],
+		PolicyEngine: eng,
+		Clients: pipelineClients{
+			taint: newCountingTaintClient(),
+			hitl:  noSubHITL,
+			audit: &mockAuditClient{},
+		},
+		HITLRegistry: newHITLCancelRegistry(),
+		RawItem:      []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`),
+		RawParams:    []byte(`{"name":"deploy","arguments":{}}`),
+	})
+	pe, ok := protocol.AsProtocolError(err)
+	if !ok || pe.Code != protocol.ErrHITLTimeoutOrRejected {
+		t.Fatalf("expected -32013 on no_subscriber, got %v", err)
+	}
+	if !strings.Contains(pe.Message, "wardcage ui --open") {
+		t.Fatalf("expected actionable 'wardcage ui --open' message preserved, got %q", pe.Message)
+	}
 }
