@@ -428,3 +428,9 @@ go test -v -count=1 -run "TestM4_Concurrency100_And_LoadModes" ./test
 $env:CGO_ENABLED="0"; $env:MCP_GUARD_FULL_LOAD="1"
 go test -v -count=1 -run "TestM4_Concurrency100_And_LoadModes" ./test
 ```
+
+---
+
+## 8. 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源发布。
