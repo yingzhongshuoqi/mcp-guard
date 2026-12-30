@@ -1,9 +1,17 @@
 package config
 
 import (
+	"context"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -590,5 +598,284 @@ servers:
 	wantFallback := filepath.Join(fakeHome, ".wardcage", "ledger.db")
 	if got != wantFallback {
 		t.Fatalf("got %q, want %q", got, wantFallback)
+	}
+}
+
+type stubResolver struct {
+	addrs []netip.Addr
+	err   error
+}
+
+func (r stubResolver) LookupNetIP(_ context.Context, _, _ string) ([]netip.Addr, error) {
+	return r.addrs, r.err
+}
+
+func TestPhase2B_ProtocolSSRFValidation(t *testing.T) {
+	blockedIPs := []string{
+		"0.0.0.0",
+		"0.1.2.3",
+		"127.0.0.1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"169.254.169.254",
+		"100.64.0.1",
+		"100.100.100.200",
+		"100.127.255.254",
+		"192.0.0.1",
+		"198.18.0.1",
+		"198.19.255.254",
+		"224.0.0.1",
+		"::1",
+		"::",
+		"fe80::1",
+		"fc00::1",
+		"::ffff:127.0.0.1",
+		"::ffff:100.100.100.200",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b::7f00:1",
+		"64:ff9b::100.100.100.200",
+		"64:ff9b:1::1",
+	}
+	for _, raw := range blockedIPs {
+		addr := netip.MustParseAddr(raw)
+		if !protocol.IsBlockedSSRFIP(addr) {
+			t.Fatalf("expected IsBlockedSSRFIP(%q) == true", raw)
+		}
+		if ip := net.ParseIP(raw); ip != nil && !protocol.IsBlockedSSRFNetIP(ip) {
+			t.Fatalf("expected IsBlockedSSRFNetIP(%q) == true", raw)
+		}
+	}
+
+	allowedIPs := []string{
+		"93.184.216.34",
+		"1.1.1.1",
+		"100.63.255.254",
+		"100.128.0.1",
+		"198.17.255.254",
+		"198.20.0.1",
+		"2606:2800:220:1:248:1893:25c8:1946",
+	}
+	for _, raw := range allowedIPs {
+		addr := netip.MustParseAddr(raw)
+		if protocol.IsBlockedSSRFIP(addr) {
+			t.Fatalf("expected IsBlockedSSRFIP(%q) == false", raw)
+		}
+	}
+
+	blockedURLs := []string{
+		"http://localhost/admin",
+		"http://LOCALHOST./admin",
+		"https://sub.localhost/api",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://198.18.0.1/",
+		"http://192.0.0.1/",
+		"http://[64:ff9b::127.0.0.1]/",
+		"http://[64:ff9b:1::1]/",
+		"http://[::ffff:100.64.0.1]/",
+		"http://2130706433/",
+		"http://0x7f000001/",
+		"http://0177.0.0.1/",
+		"http://127.1/",
+		"ftp://93.184.216.34/file",
+	}
+	ctx := context.Background()
+	for _, u := range blockedURLs {
+		if _, err := protocol.ValidateSSRFURL(ctx, u, false); !protocol.IsSSRFError(err) {
+			t.Fatalf("expected SSRF error for %q, got %v", u, err)
+		}
+	}
+
+	// DNS resolution blocking (mocked resolver) without touching live network.
+	if _, err := protocol.ValidateSSRFURL(ctx, "https://rebind.example.com/hook", false, stubResolver{
+		addrs: []netip.Addr{netip.MustParseAddr("100.64.0.5")},
+	}); !protocol.IsSSRFError(err) {
+		t.Fatalf("expected SSRF error when DNS resolves to CGNAT, got %v", err)
+	}
+	if _, err := protocol.ValidateSSRFURL(ctx, "https://public.example.com./v1", false, stubResolver{
+		addrs: []netip.Addr{netip.MustParseAddr("93.184.216.34")},
+	}); err != nil {
+		t.Fatalf("expected public DNS resolution to succeed, got %v", err)
+	}
+	if _, err := protocol.ValidateSSRFURL(ctx, "http://127.0.0.1:8080/mcp", true); err != nil {
+		t.Fatalf("expected allowPrivate=true to permit loopback, got %v", err)
+	}
+}
+
+func TestPhase2B_GuardedProfileNamespaceAutoAndServerHelpers(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. NewGuardedDefaultConfig validates cleanly and round-trips namespace_prefix: auto.
+	gcfg := NewGuardedDefaultConfig()
+	if err := gcfg.Validate(); err != nil {
+		t.Fatalf("NewGuardedDefaultConfig.Validate: %v", err)
+	}
+	if gcfg.EffectiveProfile() != "guarded" {
+		t.Fatalf("EffectiveProfile = %q, want guarded", gcfg.EffectiveProfile())
+	}
+	if gcfg.Security.ShouldPrefixNamespace(false) {
+		t.Fatal("guarded single-server should not prefix namespace")
+	}
+	if !gcfg.Security.ShouldPrefixNamespace(true) {
+		t.Fatal("guarded multi-server should prefix namespace")
+	}
+	if !gcfg.EffectiveTrustOnFirstUse(ServerConfig{}) {
+		t.Fatal("guarded should default TOFU to true")
+	}
+	if !gcfg.EffectiveAllowIntraWorkspaceSymlinks() {
+		t.Fatal("guarded should default allow_intra_workspace_symlinks to true")
+	}
+	if !gcfg.Security.ClassifierHook.Enabled || gcfg.Security.ClassifierHook.Mode != "contextual" {
+		t.Fatalf("unexpected guarded classifier hook: %+v", gcfg.Security.ClassifierHook)
+	}
+
+	marshaled, err := yaml.Marshal(gcfg)
+	if err != nil {
+		t.Fatalf("yaml.Marshal guarded config: %v", err)
+	}
+	if !strings.Contains(string(marshaled), "namespace_prefix: auto") {
+		t.Fatalf("expected namespace_prefix: auto in marshaled YAML:\n%s", marshaled)
+	}
+
+	// 2. Load YAML with profile: guarded applies defaults and respects explicit overrides.
+	guardedPath := filepath.Join(dir, "guarded.yaml")
+	guardedYAML := `version: 1
+daemon:
+  idle_timeout_sec: 900
+  auto_open_ui_on_hitl: false
+  hitl_no_sub_fail_fast_ms: 1000
+security:
+  profile: guarded
+  taint_policy:
+    ttl_sec: 300
+servers:
+  github:
+    transport: streamable-http
+    upstream_url: "https://api.githubcopilot.com/mcp/"
+  internal-gh-mirror:
+    transport: streamable-http
+    upstream_url: "https://git.corp.local/mcp"
+    untrusted_source: false
+  filesystem:
+    transport: stdio
+    workspace_root: "/workspace/app"
+    trust_on_first_use: false
+    client_env_allowlist: ["NODE_EXTRA_CA_CERTS"]
+    allow_tools:
+      - name: "read_file"
+        risk_level: "low"
+        field_roles:
+          path: "GENERIC"
+        suppress_rules: ["BACKTICK_CMD"]
+        optional_path_arg_fields: ["cwd"]
+`
+	if err := os.WriteFile(guardedPath, []byte(guardedYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(guardedPath)
+	if err != nil {
+		t.Fatalf("Load guarded.yaml: %v", err)
+	}
+	if loaded.Security.DefaultAction != DefaultActionAllow {
+		t.Fatalf("expected DefaultAction=allow under guarded, got %q", loaded.Security.DefaultAction)
+	}
+	if !loaded.Security.AutoWorkspaceFromArgs {
+		t.Fatal("expected AutoWorkspaceFromArgs=true under guarded")
+	}
+	if loaded.Security.NamespacePrefixMode != "auto" || loaded.Security.ShouldPrefixNamespace(false) || !loaded.Security.ShouldPrefixNamespace(true) {
+		t.Fatalf("unexpected namespace_prefix auto resolution: %+v", loaded.Security)
+	}
+	if loaded.Security.ClassifierHook.Mode != "contextual" || !loaded.Security.ClassifierHook.Enabled {
+		t.Fatalf("expected contextual classifier hook default, got %+v", loaded.Security.ClassifierHook)
+	}
+	if loaded.Security.TaintPolicy.TTLSec != 300 || loaded.Daemon.IdleTimeoutSec != 900 || loaded.Daemon.HitlNoSubFailFastMs != 1000 {
+		t.Fatalf("unexpected phase2b numeric fields: %+v / %+v", loaded.Daemon, loaded.Security.TaintPolicy)
+	}
+	if loaded.Daemon.AutoOpenUIOnHITL == nil || *loaded.Daemon.AutoOpenUIOnHITL {
+		t.Fatalf("expected auto_open_ui_on_hitl=false, got %v", loaded.Daemon.AutoOpenUIOnHITL)
+	}
+
+	// Known untrusted external server auto-sets untrusted_source=true unless explicitly set false.
+	if !loaded.Servers["github"].UntrustedSource {
+		t.Fatal("expected github server to auto-enable untrusted_source under guarded")
+	}
+	if loaded.Servers["internal-gh-mirror"].UntrustedSource || !loaded.Servers["internal-gh-mirror"].UntrustedSourceSet {
+		t.Fatalf("expected explicit untrusted_source: false to be preserved, got %+v", loaded.Servers["internal-gh-mirror"])
+	}
+	if loaded.EffectiveTrustOnFirstUse(loaded.Servers["filesystem"]) {
+		t.Fatal("expected explicit server trust_on_first_use: false to override guarded global default")
+	}
+	if !loaded.EffectiveTrustOnFirstUse(loaded.Servers["github"]) {
+		t.Fatal("expected omitted server trust_on_first_use to inherit guarded true")
+	}
+	fsTool := loaded.Servers["filesystem"].AllowTools[0]
+	if fsTool.FieldRoles["path"] != "GENERIC" || len(fsTool.SuppressRules) != 1 || len(fsTool.OptionalPathArgFields) != 1 {
+		t.Fatalf("unexpected AllowToolConfig Phase 2B fields: %+v", fsTool)
+	}
+	if loaded.Servers["filesystem"].WorkspaceRoot != "/workspace/app" || len(loaded.Servers["filesystem"].ClientEnvAllowlist) != 1 {
+		t.Fatalf("unexpected ServerConfig Phase 2B fields: %+v", loaded.Servers["filesystem"])
+	}
+
+	// 3. Namespace mode variants & validation errors.
+	for _, tc := range []struct {
+		yamlVal   string
+		single    bool
+		multi     bool
+	}{
+		{`auto`, false, true},
+		{`true`, true, true},
+		{`"always"`, true, true},
+		{`false`, false, false},
+		{`"never"`, false, false},
+	} {
+		p := filepath.Join(dir, "ns_"+strings.Trim(tc.yamlVal, `"`)+".yaml")
+		content := "version: 1\nsecurity:\n  namespace_prefix: " + tc.yamlVal + "\n"
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load %s: %v", tc.yamlVal, err)
+		}
+		if c.Security.ShouldPrefixNamespace(false) != tc.single || c.Security.ShouldPrefixNamespace(true) != tc.multi {
+			t.Fatalf("namespace_prefix %s: got (%v, %v), want (%v, %v)",
+				tc.yamlVal, c.Security.ShouldPrefixNamespace(false), c.Security.ShouldPrefixNamespace(true), tc.single, tc.multi)
+		}
+	}
+
+	for _, bad := range []string{
+		"version: 1\nsecurity:\n  profile: permissive\n",
+		"version: 1\nsecurity:\n  namespace_prefix: maybe\n",
+		"version: 1\nsecurity:\n  namespace_prefix: [1, 2]\n",
+		"version: 1\nsecurity:\n  taint_policy:\n    ttl_sec: -1\n",
+		"version: 1\ndaemon:\n  idle_timeout_sec: -1\n",
+		"version: 1\ndaemon:\n  hitl_no_sub_fail_fast_ms: -5\n",
+	} {
+		p := filepath.Join(dir, "bad_p2b.yaml")
+		if err := os.WriteFile(p, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Fatalf("expected validation error for:\n%s", bad)
+		}
+	}
+
+	// 4. IsKnownUntrustedExternalServer & IsLocalResourceServer.
+	for _, ext := range []string{"github", "gitlab-enterprise", "mcp-fetch", "playwright", "brave-search", "context7", "notion"} {
+		if !IsKnownUntrustedExternalServer(ext) {
+			t.Fatalf("expected IsKnownUntrustedExternalServer(%q) == true", ext)
+		}
+		if IsLocalResourceServer(ext, ServerConfig{Transport: "stdio"}) {
+			t.Fatalf("expected IsLocalResourceServer(%q) == false", ext)
+		}
+	}
+	if IsKnownUntrustedExternalServer("research-notes") {
+		t.Fatal("research-notes must not falsely match 'search'")
+	}
+	if !IsLocalResourceServer("filesystem", ServerConfig{Transport: "stdio"}) {
+		t.Fatal("expected filesystem stdio server to be local resource")
+	}
+	if IsLocalResourceServer("filesystem", ServerConfig{Transport: "streamable-http", UpstreamURL: "https://example.com"}) {
+		t.Fatal("streamable-http server must not be classified as local resource")
 	}
 }

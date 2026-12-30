@@ -33,6 +33,27 @@ security:
 `,
 		},
 		{
+			name: "contextual_explicit_valid",
+			yaml: `version: 1
+security:
+  classifier_hook:
+    enabled: true
+    mode: contextual
+    timeout_ms: 150
+`,
+		},
+		{
+			name: "contextual_with_endpoint_rejected",
+			yaml: `version: 1
+security:
+  classifier_hook:
+    enabled: true
+    mode: contextual
+    endpoint: "https://classifier.example.com/classify"
+`,
+			wantErr: "cannot be combined",
+		},
+		{
 			name: "webhook_with_endpoint_valid",
 			yaml: `version: 1
 security:

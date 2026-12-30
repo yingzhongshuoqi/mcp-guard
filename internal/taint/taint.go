@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -11,6 +12,7 @@ import (
 const (
 	TaintUntrustedExternal uint32 = 1 << 0
 	TaintSensitiveRead     uint32 = 1 << 1
+	TaintPublicDocs        uint32 = 1 << 2
 	DefaultMaxResponseBytes       = 1048576 // 1 MiB
 	TruncatedMarker               = "[TRUNCATED_BY_WARDCAGE]"
 	UntrustedOpenPrefix           = "[MCP_UNTRUSTED_DATA "
@@ -18,13 +20,98 @@ const (
 	EscapedCloseTag               = `[\u002fMCP_UNTRUSTED_DATA]`
 )
 
-// Snapshot captures a session's taint flags, labels, and monotonic epoch.
+// FormatTaintLabels returns canonical taint label strings for the given bitmask.
+func FormatTaintLabels(flags uint32) []string {
+	var labels []string
+	if flags&TaintUntrustedExternal != 0 {
+		labels = append(labels, "TAINT_UNTRUSTED_EXTERNAL")
+	}
+	if flags&TaintSensitiveRead != 0 {
+		labels = append(labels, "TAINT_SENSITIVE_READ")
+	}
+	if flags&TaintPublicDocs != 0 {
+		labels = append(labels, "TAINT_PUBLIC_DOCS")
+	}
+	return labels
+}
+
+// HasTaint reports whether flags contains all bits in target (when target != 0).
+func HasTaint(flags uint32, target uint32) bool {
+	if target == 0 {
+		return false
+	}
+	return flags&target == target
+}
+
+// HasAnyBlockingTaint reports whether flags contains any high-impact taint
+// (TAINT_UNTRUSTED_EXTERNAL or TAINT_SENSITIVE_READ) rather than only TAINT_PUBLIC_DOCS.
+func HasAnyBlockingTaint(flags uint32) bool {
+	return flags&(TaintUntrustedExternal|TaintSensitiveRead) != 0
+}
+
+// Snapshot captures a session's taint flags, labels, monotonic epoch, and optional expiry.
 type Snapshot struct {
 	SessionID    string   `json:"session_id"`
 	TaintFlags   uint32   `json:"taint_flags"`
 	ActiveTaints []string `json:"active_taints"`
 	TaintEpoch   int64    `json:"taint_epoch"`
 	TaintReason  string   `json:"taint_reason,omitempty"`
+	ExpiresAtMs  int64    `json:"expires_at_ms,omitempty"`
+}
+
+// IsExpiredAt reports whether the snapshot has a non-zero ExpiresAtMs that has elapsed at nowMs.
+func (s Snapshot) IsExpiredAt(nowMs int64) bool {
+	return s.ExpiresAtMs > 0 && nowMs >= s.ExpiresAtMs
+}
+
+// IsTaintedAt reports whether the snapshot has active taint at nowMs.
+func (s Snapshot) IsTaintedAt(nowMs int64) bool {
+	if s.IsExpiredAt(nowMs) {
+		return false
+	}
+	return s.TaintFlags != 0 || len(s.ActiveTaints) > 0
+}
+
+// HasTaint reports whether the snapshot's bitmask or labels match target.
+func (s Snapshot) HasTaint(target uint32) bool {
+	if HasTaint(s.TaintFlags, target) {
+		return true
+	}
+	for _, label := range s.ActiveTaints {
+		switch strings.ToUpper(strings.TrimSpace(label)) {
+		case "TAINT_UNTRUSTED_EXTERNAL":
+			if target&TaintUntrustedExternal != 0 {
+				return true
+			}
+		case "TAINT_SENSITIVE_READ":
+			if target&TaintSensitiveRead != 0 {
+				return true
+			}
+		case "TAINT_PUBLIC_DOCS":
+			if target&TaintPublicDocs != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasAnyBlockingTaintAt reports whether the snapshot carries non-expired
+// TAINT_UNTRUSTED_EXTERNAL or TAINT_SENSITIVE_READ taint at nowMs.
+func (s Snapshot) HasAnyBlockingTaintAt(nowMs int64) bool {
+	if s.IsExpiredAt(nowMs) {
+		return false
+	}
+	if HasAnyBlockingTaint(s.TaintFlags) {
+		return true
+	}
+	for _, label := range s.ActiveTaints {
+		u := strings.ToUpper(strings.TrimSpace(label))
+		if u == "TAINT_UNTRUSTED_EXTERNAL" || u == "TAINT_SENSITIVE_READ" {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneSnapshot(st Snapshot) Snapshot {
@@ -39,6 +126,7 @@ func cloneSnapshot(st Snapshot) Snapshot {
 // monotonic TaintEpoch invariant so stale out-of-order updates are rejected.
 type LocalTaintCache struct {
 	mu       sync.RWMutex
+	ttl      time.Duration
 	sessions map[string]Snapshot
 }
 
@@ -47,6 +135,17 @@ func NewLocalTaintCache() *LocalTaintCache {
 	return &LocalTaintCache{
 		sessions: make(map[string]Snapshot),
 	}
+}
+
+// SetTTL configures a default TTL applied to subsequent tainted updates that do
+// not already specify ExpiresAtMs.
+func (c *LocalTaintCache) SetTTL(ttl time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.ttl = ttl
+	c.mu.Unlock()
 }
 
 // Get returns a deep-cloned Snapshot for sessionID if present.
@@ -63,6 +162,40 @@ func (c *LocalTaintCache) Get(sessionID string) (Snapshot, bool) {
 	return cloneSnapshot(st), true
 }
 
+// GetAt returns a deep-cloned Snapshot for sessionID if present and not expired at nowMs.
+func (c *LocalTaintCache) GetAt(sessionID string, nowMs int64) (Snapshot, bool) {
+	if c == nil || sessionID == "" {
+		return Snapshot{}, false
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	c.mu.RLock()
+	st, ok := c.sessions[sessionID]
+	c.mu.RUnlock()
+	if !ok || st.IsExpiredAt(nowMs) {
+		return Snapshot{}, false
+	}
+	return cloneSnapshot(st), true
+}
+
+// IsTaintedAt reports whether sessionID has non-expired taint at nowMs.
+func (c *LocalTaintCache) IsTaintedAt(sessionID string, nowMs int64) bool {
+	if c == nil || sessionID == "" {
+		return false
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	c.mu.RLock()
+	st, ok := c.sessions[sessionID]
+	c.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return st.IsTaintedAt(nowMs)
+}
+
 // ApplyUpdate applies st only when st.SessionID is non-empty and either the
 // session is not yet cached or st.TaintEpoch > existing.TaintEpoch.
 func (c *LocalTaintCache) ApplyUpdate(st Snapshot) bool {
@@ -75,7 +208,11 @@ func (c *LocalTaintCache) ApplyUpdate(st Snapshot) bool {
 	if exists && st.TaintEpoch <= existing.TaintEpoch {
 		return false
 	}
-	c.sessions[st.SessionID] = cloneSnapshot(st)
+	cloned := cloneSnapshot(st)
+	if cloned.ExpiresAtMs == 0 && c.ttl > 0 && (cloned.TaintFlags != 0 || len(cloned.ActiveTaints) > 0) {
+		cloned.ExpiresAtMs = time.Now().UnixMilli() + c.ttl.Milliseconds()
+	}
+	c.sessions[st.SessionID] = cloned
 	return true
 }
 

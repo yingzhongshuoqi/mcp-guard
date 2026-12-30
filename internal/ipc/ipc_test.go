@@ -41,6 +41,9 @@ func runTestHelperDaemon(args []string) int {
 		return 2
 	}
 
+	argsRecordPath := filepath.Join(stateDir, "helper_args.log")
+	_ = os.WriteFile(argsRecordPath, []byte(strings.Join(args, "\n")+"\n"), 0o600)
+
 	// Track how many times the helper daemon process actually started listening.
 	countPath := filepath.Join(stateDir, "helper_starts.log")
 	if f, err := os.OpenFile(countPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
@@ -228,6 +231,61 @@ func (s *mockIPCServer) handleConn(c Conn) {
 					_ = s.ln.Close()
 				}()
 			}
+
+		case OpDaemonStop:
+			_ = writeJSONLine(c, Response{
+				ID:        req.ID,
+				OK:        true,
+				DaemonPID: os.Getpid(),
+			})
+
+		case OpDaemonResume:
+			s.mu.Lock()
+			s.killed = false
+			s.mu.Unlock()
+			_ = writeJSONLine(c, Response{
+				ID:     req.ID,
+				OK:     true,
+				Killed: false,
+			})
+
+		case OpVerifyToolPin:
+			pins := make([]PinRecord, len(req.Pins))
+			for i, p := range req.Pins {
+				pins[i] = PinRecord{
+					ServerID:       req.ServerID,
+					ToolName:       p.ToolName,
+					PinHash:        p.PinHash,
+					SchemaSnapshot: p.SchemaSnapshot,
+					Status:         "TRUSTED",
+					AutoRefreshed:  req.Profile == "guarded",
+				}
+			}
+			_ = writeJSONLine(c, Response{
+				ID:         req.ID,
+				OK:         true,
+				PinResults: pins,
+			})
+
+		case OpRecordObservation:
+			_ = writeJSONLine(c, Response{ID: req.ID, OK: true})
+
+		case OpListObservations:
+			_ = writeJSONLine(c, Response{
+				ID: req.ID,
+				OK: true,
+				Observations: []ObservationRecord{
+					{
+						ServerID:     req.ServerID,
+						ToolName:     "read_file",
+						ArgShape:     "path",
+						ServerKind:   "local_resource",
+						HitCount:     3,
+						LastDecision: "ALLOW",
+						InferredRisk: "low",
+					},
+				},
+			})
 
 		default:
 			_ = writeJSONLine(c, Response{
@@ -581,6 +639,14 @@ func TestEnsureDaemonSingletonRace(t *testing.T) {
 	// Verify daemon.log was created inside stateDir.
 	if _, err := os.Stat(filepath.Join(stateDir, daemonLogFileName)); err != nil {
 		t.Fatalf("expected daemon.log in stateDir: %v", err)
+	}
+	// Verify default --idle-timeout 15m was passed to spawned daemon.
+	argsData, err := os.ReadFile(filepath.Join(stateDir, "helper_args.log"))
+	if err != nil {
+		t.Fatalf("read helper_args.log: %v", err)
+	}
+	if !strings.Contains(string(argsData), "--idle-timeout\n15m\n") {
+		t.Fatalf("expected --idle-timeout 15m in spawned daemon args, got:\n%s", argsData)
 	}
 
 	// Cleanly shut down the spawned helper daemon before t.TempDir() cleanup.
@@ -1517,5 +1583,108 @@ func TestEnsureDaemonRefusesTestBinaryFallback(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(stateDir, daemonLogFileName)); !os.IsNotExist(statErr) {
 		t.Fatalf("expected daemon.log not to be created on refusal, statErr=%v", statErr)
+	}
+}
+
+func TestPhase2B_RuntimeInfoAndLifecycleRPCs(t *testing.T) {
+	stateDir := t.TempDir()
+	info := RuntimeInfo{
+		PID:         12345,
+		HTTPAddr:    "127.0.0.1:8788",
+		IPCAddr:     `\\.\pipe\wardcage-test`,
+		Version:     "0.3.0",
+		IdleTimeout: "15m",
+		StartedAt:   "2026-12-30T15:00:00Z",
+	}
+	if err := WriteRuntimeInfo(stateDir, info); err != nil {
+		t.Fatalf("WriteRuntimeInfo: %v", err)
+	}
+	raw, err := os.ReadFile(RuntimeInfoPath(stateDir))
+	if err != nil {
+		t.Fatalf("ReadFile runtime.json: %v", err)
+	}
+	if strings.Contains(strings.ToLower(string(raw)), "token") || strings.Contains(string(raw), "launch_url") {
+		t.Fatalf("runtime.json must NEVER contain token or launch_url: %s", raw)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(RuntimeInfoPath(stateDir))
+		if err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("runtime.json perm = %v (err=%v), want 0600", st.Mode().Perm(), err)
+		}
+	}
+
+	gotInfo, err := ReadRuntimeInfo(stateDir)
+	if err != nil {
+		t.Fatalf("ReadRuntimeInfo: %v", err)
+	}
+	if gotInfo != info {
+		t.Fatalf("ReadRuntimeInfo = %+v, want %+v", gotInfo, info)
+	}
+
+	// Mismatched expectedPID must not delete another daemon's runtime.json.
+	if err := RemoveRuntimeInfo(stateDir, 99999); err != nil {
+		t.Fatalf("RemoveRuntimeInfo mismatched pid: %v", err)
+	}
+	if _, err := os.Stat(RuntimeInfoPath(stateDir)); err != nil {
+		t.Fatalf("expected runtime.json to remain on PID mismatch: %v", err)
+	}
+	if err := RemoveRuntimeInfo(stateDir, 12345); err != nil {
+		t.Fatalf("RemoveRuntimeInfo matching pid: %v", err)
+	}
+	if _, err := os.Stat(RuntimeInfoPath(stateDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected runtime.json removed on matching PID, statErr=%v", err)
+	}
+
+	// Verify new IPC client RPCs round-trip cleanly.
+	ln, err := Listen(stateDir)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	srv := newMockIPCServer(ln)
+	go srv.serve()
+	defer srv.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.KillAll(ctx); err != nil {
+		t.Fatalf("KillAll: %v", err)
+	}
+	resResp, err := client.DaemonResume(ctx)
+	if err != nil || resResp.Killed {
+		t.Fatalf("DaemonResume: resp=%+v err=%v", resResp, err)
+	}
+	stopResp, err := client.DaemonStop(ctx)
+	if err != nil || !stopResp.OK {
+		t.Fatalf("DaemonStop: resp=%+v err=%v", stopResp, err)
+	}
+
+	pins, err := client.VerifyToolPinsWithMode(ctx, "fs", true, "guarded", []PinVerifyInput{
+		{ToolName: "read_file", PinHash: "h1", SchemaSnapshot: "{}"},
+	})
+	if err != nil || len(pins) != 1 || !pins[0].AutoRefreshed {
+		t.Fatalf("VerifyToolPinsWithMode: pins=%+v err=%v", pins, err)
+	}
+
+	if err := client.RecordObservation(ctx, ObservationInput{
+		ServerID:     "fs",
+		ToolName:     "read_file",
+		ArgShape:     "path",
+		ServerKind:   "local_resource",
+		LastDecision: "ALLOW",
+		InferredRisk: "low",
+		ArgKeys:      []string{"path"},
+		PathRoots:    []string{"/workspace"},
+	}); err != nil {
+		t.Fatalf("RecordObservation: %v", err)
+	}
+	obs, err := client.ListObservations(ctx, "fs", 0)
+	if err != nil || len(obs) != 1 || obs[0].ToolName != "read_file" {
+		t.Fatalf("ListObservations: obs=%+v err=%v", obs, err)
 	}
 }

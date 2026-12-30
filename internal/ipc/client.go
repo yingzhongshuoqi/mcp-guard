@@ -241,12 +241,29 @@ func (c *Client) KillAll(ctx context.Context) (*Response, error) {
 	return c.call(ctx, Request{Op: OpKillAll})
 }
 
+// DaemonStop requests graceful daemon shutdown without engaging the kill switch.
+func (c *Client) DaemonStop(ctx context.Context) (*Response, error) {
+	return c.call(ctx, Request{Op: OpDaemonStop})
+}
+
+// DaemonResume clears the daemon kill-switch state over IPC.
+func (c *Client) DaemonResume(ctx context.Context) (*Response, error) {
+	return c.call(ctx, Request{Op: OpDaemonResume})
+}
+
 // VerifyToolPins atomically verifies and persists tool pin hashes via the daemon.
 func (c *Client) VerifyToolPins(ctx context.Context, serverID string, trustOnFirstUse bool, items []PinVerifyInput) ([]PinRecord, error) {
+	return c.VerifyToolPinsWithMode(ctx, serverID, trustOnFirstUse, "", items)
+}
+
+// VerifyToolPinsWithMode atomically verifies and persists tool pin hashes via the daemon
+// using the given posture profile (e.g. "guarded", "observe", "strict", or "").
+func (c *Client) VerifyToolPinsWithMode(ctx context.Context, serverID string, trustOnFirstUse bool, profile string, items []PinVerifyInput) ([]PinRecord, error) {
 	resp, err := c.call(ctx, Request{
 		Op:              OpVerifyToolPin,
 		ServerID:        serverID,
 		TrustOnFirstUse: trustOnFirstUse,
+		Profile:         profile,
 		Pins:            items,
 	})
 	if err != nil {
@@ -392,6 +409,28 @@ func (c *Client) RecordAudit(ctx context.Context, rec AuditRecord, sync bool) (*
 		Audit:     &rec,
 		AuditSync: sync,
 	})
+}
+
+// RecordObservation persists a policy observation record via the daemon over IPC.
+func (c *Client) RecordObservation(ctx context.Context, obs ObservationInput) error {
+	_, err := c.call(ctx, Request{
+		Op:          OpRecordObservation,
+		Observation: &obs,
+	})
+	return err
+}
+
+// ListObservations retrieves persisted policy observations via the daemon over IPC.
+func (c *Client) ListObservations(ctx context.Context, serverID string, sinceUnixMs int64) ([]ObservationRecord, error) {
+	resp, err := c.call(ctx, Request{
+		Op:          OpListObservations,
+		ServerID:    serverID,
+		SinceUnixMs: sinceUnixMs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Observations, nil
 }
 
 // Subscribe opens a dedicated event subscription channel to receive kill broadcasts

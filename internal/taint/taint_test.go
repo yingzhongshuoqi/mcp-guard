@@ -2,9 +2,11 @@ package taint
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -225,5 +227,69 @@ func TestFenceUntrustedDataAndEscapeClosingTags(t *testing.T) {
 				t.Fatalf("expected %q in inner body, got %q", EscapedCloseTag, inner)
 			}
 		})
+	}
+}
+
+func TestPhase2B_ThreeTierTaintAndTTL(t *testing.T) {
+	if TaintUntrustedExternal != 1<<0 || TaintSensitiveRead != 1<<1 || TaintPublicDocs != 1<<2 {
+		t.Fatalf("unexpected taint bitmasks: ext=%d sens=%d docs=%d", TaintUntrustedExternal, TaintSensitiveRead, TaintPublicDocs)
+	}
+
+	labels := FormatTaintLabels(TaintUntrustedExternal | TaintPublicDocs)
+	wantLabels := []string{"TAINT_UNTRUSTED_EXTERNAL", "TAINT_PUBLIC_DOCS"}
+	if !slices.Equal(labels, wantLabels) {
+		t.Fatalf("FormatTaintLabels = %v, want %v", labels, wantLabels)
+	}
+
+	if !HasTaint(TaintUntrustedExternal|TaintPublicDocs, TaintPublicDocs) {
+		t.Fatal("HasTaint should match TaintPublicDocs")
+	}
+	if HasTaint(TaintPublicDocs, TaintUntrustedExternal) {
+		t.Fatal("HasTaint should not match unset bit")
+	}
+	if HasAnyBlockingTaint(TaintPublicDocs) {
+		t.Fatal("TAINT_PUBLIC_DOCS alone must not be a blocking taint")
+	}
+	if !HasAnyBlockingTaint(TaintSensitiveRead) || !HasAnyBlockingTaint(TaintUntrustedExternal) {
+		t.Fatal("TAINT_SENSITIVE_READ and TAINT_UNTRUSTED_EXTERNAL must be blocking taints")
+	}
+
+	nowMs := time.Now().UnixMilli()
+	snap := Snapshot{
+		SessionID:    "s-ttl",
+		TaintFlags:   TaintPublicDocs,
+		ActiveTaints: []string{"TAINT_PUBLIC_DOCS"},
+		TaintEpoch:   1,
+		ExpiresAtMs:  nowMs + 5000,
+	}
+	if !snap.IsTaintedAt(nowMs) || snap.HasAnyBlockingTaintAt(nowMs) {
+		t.Fatalf("unexpected pre-expiry state: tainted=%v blocking=%v", snap.IsTaintedAt(nowMs), snap.HasAnyBlockingTaintAt(nowMs))
+	}
+	if snap.IsTaintedAt(nowMs + 5000) {
+		t.Fatal("expected snapshot to expire at ExpiresAtMs")
+	}
+
+	cache := NewLocalTaintCache()
+	cache.SetTTL(2 * time.Second)
+	if !cache.ApplyUpdate(Snapshot{
+		SessionID:    "s-cache-ttl",
+		TaintFlags:   TaintUntrustedExternal,
+		ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
+		TaintEpoch:   1,
+	}) {
+		t.Fatal("expected ApplyUpdate to succeed")
+	}
+	stored, ok := cache.Get("s-cache-ttl")
+	if !ok || stored.ExpiresAtMs <= 0 {
+		t.Fatalf("expected ExpiresAtMs to be auto-populated by SetTTL, got %+v", stored)
+	}
+	if !cache.IsTaintedAt("s-cache-ttl", stored.ExpiresAtMs-1) {
+		t.Fatal("expected cache tainted before ExpiresAtMs")
+	}
+	if cache.IsTaintedAt("s-cache-ttl", stored.ExpiresAtMs) {
+		t.Fatal("expected cache untainted at ExpiresAtMs")
+	}
+	if _, ok := cache.GetAt("s-cache-ttl", stored.ExpiresAtMs); ok {
+		t.Fatal("expected GetAt miss after expiry")
 	}
 }

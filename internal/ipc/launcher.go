@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	DefaultEnsureTimeout = 2000 * time.Millisecond
-	lockFileName         = "control.lock"
-	daemonLogFileName    = "daemon.log"
+	DefaultEnsureTimeout   = 2000 * time.Millisecond
+	DefaultAutoIdleTimeout = "15m"
+	lockFileName           = "control.lock"
+	daemonLogFileName      = "daemon.log"
 )
 
 // EnsureOptions configures singleton daemon discovery and auto-launch behavior.
@@ -83,6 +84,9 @@ func EnsureDaemon(ctx context.Context, opts EnsureOptions) (*Client, error) {
 	}
 	if opts.WriteTokenFile {
 		args = append(args, "--write-token-file")
+	}
+	if !hasFlagArg(opts.DaemonArgs, "--idle-timeout") {
+		args = append(args, "--idle-timeout", DefaultAutoIdleTimeout)
 	}
 	if len(opts.DaemonArgs) > 0 {
 		args = append(args, opts.DaemonArgs...)
@@ -165,6 +169,16 @@ func EnsureDaemon(ctx context.Context, opts EnsureOptions) (*Client, error) {
 		lastErr = ErrTimeout
 	}
 	return nil, fmt.Errorf("%w: daemon did not become ready within %s: %v", ErrUnavailable, timeout, lastErr)
+}
+
+func hasFlagArg(args []string, flag string) bool {
+	for _, arg := range args {
+		trimmed := strings.TrimSpace(arg)
+		if trimmed == flag || strings.HasPrefix(trimmed, flag+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 func isGoTestBinary(exe string) bool {

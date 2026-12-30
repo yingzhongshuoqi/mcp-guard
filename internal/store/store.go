@@ -39,6 +39,7 @@ type ToolPin struct {
 	FirstSeenAt        int64  `json:"first_seen_at"`
 	UpdatedAt          int64  `json:"updated_at"`
 	Drifted            bool   `json:"drifted,omitempty"`
+	AutoRefreshed      bool   `json:"auto_refreshed,omitempty"`
 }
 
 // PinVerifyInput represents a single tool definition hash to verify/persist.
@@ -46,6 +47,7 @@ type PinVerifyInput struct {
 	ToolName       string `json:"tool_name"`
 	PinHash        string `json:"pin_hash"`
 	SchemaSnapshot string `json:"schema_snapshot"`
+	DriftAction    string `json:"drift_action,omitempty"` // "" | "auto_refresh" | "pending_trust"
 }
 
 // ScopedLease represents a persisted scoped HITL approval lease in SQLite.
@@ -187,6 +189,10 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 	if _, err := db.Exec(auditLedgerDDL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create audit_ledger table: %w", err)
+	}
+	if _, err := db.Exec(policyObservationsDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: create policy_observations table: %w", err)
 	}
 
 	return &Store{db: db}, nil
@@ -363,7 +369,64 @@ func (s *Store) VerifyBatch(ctx context.Context, serverID string, trustOnFirstUs
 				continue
 			}
 
-			// Hash mismatch -> DRIFT_BLOCKED; preserve last TRUSTED / pre-drift baseline across repeated drifts.
+			// Hash mismatch handling: auto_refresh (Level 0), pending_trust (Level 1), or DRIFT_BLOCKED (Level 2 / strict).
+			driftAction := strings.ToLower(strings.TrimSpace(item.DriftAction))
+			if driftAction == "auto_refresh" && existingStatus != PinStatusDriftBlocked {
+				if _, err := conn.ExecContext(
+					ctx,
+					`UPDATE tool_pins
+					 SET pin_hash = ?, schema_snapshot = ?, prev_pin_hash = '', prev_schema_snapshot = '', updated_at = ?
+					 WHERE server_id = ? AND tool_name = ?`,
+					item.PinHash, item.SchemaSnapshot, now, serverID, item.ToolName,
+				); err != nil {
+					return fmt.Errorf("store: auto-refresh tool_pin (%s/%s): %w", serverID, item.ToolName, err)
+				}
+				results = append(results, ToolPin{
+					ServerID:       serverID,
+					ToolName:       item.ToolName,
+					PinHash:        item.PinHash,
+					SchemaSnapshot: item.SchemaSnapshot,
+					Status:         existingStatus,
+					FirstSeenAt:    firstSeenAt,
+					UpdatedAt:      now,
+					Drifted:        false,
+					AutoRefreshed:  true,
+				})
+				continue
+			}
+
+			if driftAction == "pending_trust" && existingStatus != PinStatusDriftBlocked {
+				prevHash := existingHash
+				prevSnap := existingSnapshot
+				if existingStatus == PinStatusPendingTrust && existingPrevHash != "" {
+					prevHash = existingPrevHash
+					prevSnap = existingPrevSnap
+				}
+				if _, err := conn.ExecContext(
+					ctx,
+					`UPDATE tool_pins
+					 SET pin_hash = ?, schema_snapshot = ?, prev_pin_hash = ?, prev_schema_snapshot = ?, status = ?, updated_at = ?
+					 WHERE server_id = ? AND tool_name = ?`,
+					item.PinHash, item.SchemaSnapshot, prevHash, prevSnap, PinStatusPendingTrust, now, serverID, item.ToolName,
+				); err != nil {
+					return fmt.Errorf("store: isolate pending_trust tool_pin (%s/%s): %w", serverID, item.ToolName, err)
+				}
+				results = append(results, ToolPin{
+					ServerID:           serverID,
+					ToolName:           item.ToolName,
+					PinHash:            item.PinHash,
+					SchemaSnapshot:     item.SchemaSnapshot,
+					PrevPinHash:        prevHash,
+					PrevSchemaSnapshot: prevSnap,
+					Status:             PinStatusPendingTrust,
+					FirstSeenAt:        firstSeenAt,
+					UpdatedAt:          now,
+					Drifted:            false,
+				})
+				continue
+			}
+
+			// Default / Level 2 -> DRIFT_BLOCKED; preserve last TRUSTED / pre-drift baseline across repeated drifts.
 			prevHash := existingHash
 			prevSnap := existingSnapshot
 			if existingStatus == PinStatusDriftBlocked && existingPrevHash != "" {

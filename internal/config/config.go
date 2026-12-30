@@ -26,7 +26,8 @@ const (
 	DefaultMaxFrameBytes       = 4194304 // 4 MiB
 	DefaultMaxResponseBytes    = 1048576 // 1 MiB
 	DefaultMaxJSONDepth        = 64
-	DefaultClassifierTimeoutMs = 150
+	DefaultClassifierTimeoutMs        = 150
+	DefaultGuardedClassifierTimeoutMs = 1000
 	DefaultSQLitePath          = "~/.wardcage/ledger.db"
 	DefaultSQLiteSynchronous   = "NORMAL"
 	DefaultAuditLowRiskFlushMs = 10
@@ -46,35 +47,49 @@ type Config struct {
 }
 
 type DaemonConfig struct {
-	Listen         string   `yaml:"listen"`           // default "127.0.0.1:8787"
-	StrictDaemon   bool     `yaml:"strict_daemon"`    // default true
-	WriteTokenFile bool     `yaml:"write_token_file"` // default false
-	HitlTimeoutSec int      `yaml:"hitl_timeout_sec"` // default 60
-	AllowedOrigins []string `yaml:"allowed_origins"`  // default ["http://127.0.0.1:<port>", "http://localhost:<port>"] derived dynamically when empty
-	StateDir       string   `yaml:"state_dir,omitempty"`
+	Listen              string   `yaml:"listen"`           // default "127.0.0.1:8787"
+	StrictDaemon        bool     `yaml:"strict_daemon"`    // default true
+	WriteTokenFile      bool     `yaml:"write_token_file"` // default false
+	HitlTimeoutSec      int      `yaml:"hitl_timeout_sec"` // default 60
+	IdleTimeoutSec      int      `yaml:"idle_timeout_sec,omitempty"`
+	AutoOpenUIOnHITL    *bool    `yaml:"auto_open_ui_on_hitl,omitempty"`
+	HitlNoSubFailFastMs int      `yaml:"hitl_no_sub_fail_fast_ms,omitempty"`
+	AllowedOrigins      []string `yaml:"allowed_origins"` // default ["http://127.0.0.1:<port>", "http://localhost:<port>"] derived dynamically when empty
+	StateDir            string   `yaml:"state_dir,omitempty"`
 }
 
 type SecurityConfig struct {
-	DefaultAction         string               `yaml:"default_action"`     // default "deny"
-	MaxFrameBytes         int                  `yaml:"max_frame_bytes"`    // default 4194304 (4 MiB)
-	MaxResponseBytes      int                  `yaml:"max_response_bytes"` // default 1048576 (1 MiB)
-	MaxJSONDepth          int                  `yaml:"max_json_depth"`     // default 64
-	NamespacePrefix       bool                 `yaml:"namespace_prefix"`   // default true
-	AllowedWorkspaceRoots []string             `yaml:"allowed_workspace_roots"`
-	ClassifierHook        ClassifierHookConfig `yaml:"classifier_hook"`
-	TaintPolicy           TaintPolicyConfig    `yaml:"taint_policy"`
+	Profile                     string               `yaml:"profile,omitempty"`        // "" | "guarded" | "strict" | "observe"
+	DefaultAction               string               `yaml:"default_action"`           // default "deny"
+	MaxFrameBytes               int                  `yaml:"max_frame_bytes"`          // default 4194304 (4 MiB)
+	MaxResponseBytes            int                  `yaml:"max_response_bytes"`       // default 1048576 (1 MiB)
+	MaxJSONDepth                int                  `yaml:"max_json_depth"`           // default 64
+	NamespacePrefix             bool                 `yaml:"namespace_prefix"`         // default true
+	NamespacePrefixMode         string               `yaml:"-"`                        // "auto" | "always" | "never" | ""
+	TrustOnFirstUse             *bool                `yaml:"trust_on_first_use,omitempty"`
+	AutoWorkspaceFromArgs       bool                 `yaml:"auto_workspace_from_args,omitempty"`
+	AllowIntraWorkspaceSymlinks *bool                `yaml:"allow_intra_workspace_symlinks,omitempty"`
+	AllowedWorkspaceRoots       []string             `yaml:"allowed_workspace_roots"`
+	ClassifierHook              ClassifierHookConfig `yaml:"classifier_hook"`
+	TaintPolicy                 TaintPolicyConfig    `yaml:"taint_policy"`
+
+	defaultActionSet   bool
+	namespacePrefixSet bool
+	autoWorkspaceSet   bool
+	classifierHookSet  bool
 }
 
 type ClassifierHookConfig struct {
 	Enabled   bool   `yaml:"enabled"`            // default false
 	TimeoutMs int    `yaml:"timeout_ms"`         // default 150
 	Endpoint  string `yaml:"endpoint,omitempty"` // optional webhook URL
-	Mode      string `yaml:"mode,omitempty"`     // "" / "heuristic" (default) | "webhook"
+	Mode      string `yaml:"mode,omitempty"`     // "" / "heuristic" (default) | "contextual" | "webhook"
 }
 
 type TaintPolicyConfig struct {
 	BlockTagsWhenTainted       []string `yaml:"block_tags_when_tainted"`
 	RequireHitlTagsWhenTainted []string `yaml:"require_hitl_tags_when_tainted"`
+	TTLSec                     int      `yaml:"ttl_sec,omitempty"`
 }
 
 type ObservabilityConfig struct {
@@ -90,8 +105,12 @@ type ServerConfig struct {
 	UpstreamURL          string                `yaml:"upstream_url"`
 	AllowPrivateUpstream bool                  `yaml:"allow_private_upstream"` // default false
 	TrustOnFirstUse      bool                  `yaml:"trust_on_first_use"`     // default false
-	TimeoutMs            int                   `yaml:"timeout_ms"`             // default 5000
+	TrustOnFirstUseSet   bool                  `yaml:"-"`
+	TimeoutMs            int                   `yaml:"timeout_ms"` // default 5000
 	UntrustedSource      bool                  `yaml:"untrusted_source"`
+	UntrustedSourceSet   bool                  `yaml:"-"`
+	WorkspaceRoot        string                `yaml:"workspace_root,omitempty"`
+	ClientEnvAllowlist   []string              `yaml:"client_env_allowlist,omitempty"`
 	AuthBearerSecret     string                `yaml:"auth_bearer_secret,omitempty"`
 	OptionalAuth         bool                  `yaml:"optional_auth,omitempty"`
 	UpstreamHeaders      map[string]string     `yaml:"upstream_headers,omitempty"`
@@ -127,14 +146,17 @@ type DockerOptionsConfig struct {
 }
 
 type AllowToolConfig struct {
-	Name            string         `yaml:"name"`
-	RiskLevel       string         `yaml:"risk_level"`
-	Tags            []string       `yaml:"tags"`
-	RequireHitl     bool           `yaml:"require_hitl"`
-	PathArgFields   []string       `yaml:"path_arg_fields"`
-	PathPrefixes    []string       `yaml:"path_prefixes"`
-	CelCondition    string         `yaml:"cel_condition"`
-	SchemaOverrides map[string]any `yaml:"schema_overrides,omitempty"`
+	Name                    string            `yaml:"name"`
+	RiskLevel               string            `yaml:"risk_level"`
+	Tags                    []string          `yaml:"tags"`
+	RequireHitl             bool              `yaml:"require_hitl"`
+	PathArgFields           []string          `yaml:"path_arg_fields"`
+	OptionalPathArgFields   []string          `yaml:"optional_path_arg_fields,omitempty"`
+	PathPrefixes            []string          `yaml:"path_prefixes"`
+	CelCondition            string            `yaml:"cel_condition"`
+	FieldRoles              map[string]string `yaml:"field_roles,omitempty"`
+	SuppressRules           []string          `yaml:"suppress_rules,omitempty"`
+	SchemaOverrides         map[string]any    `yaml:"schema_overrides,omitempty"`
 }
 
 type AllowResourceConfig struct {
@@ -149,6 +171,364 @@ type AllowPromptConfig struct {
 	RiskLevel   string   `yaml:"risk_level,omitempty"`
 	RequireHitl bool     `yaml:"require_hitl,omitempty"`
 	TaintOnRead []string `yaml:"taint_on_read,omitempty"`
+}
+
+// UnmarshalYAML parses SecurityConfig while supporting flexible namespace_prefix
+// values (boolean or "auto" | "always" | "never" | "true" | "false") and tracking
+// explicitly configured fields so profile defaults apply only to omitted settings.
+func (s *SecurityConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil {
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("security must be a mapping")
+	}
+
+	present := make(map[string]bool, len(value.Content)/2)
+	var nsNode *yaml.Node
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		k := strings.TrimSpace(value.Content[i].Value)
+		if k != "" {
+			present[k] = true
+			if k == "namespace_prefix" {
+				nsNode = value.Content[i+1]
+			}
+		}
+	}
+
+	type rawSecurityConfig struct {
+		Profile                     string               `yaml:"profile,omitempty"`
+		DefaultAction               string               `yaml:"default_action"`
+		MaxFrameBytes               int                  `yaml:"max_frame_bytes"`
+		MaxResponseBytes            int                  `yaml:"max_response_bytes"`
+		MaxJSONDepth                int                  `yaml:"max_json_depth"`
+		NamespacePrefix             any                  `yaml:"namespace_prefix,omitempty"`
+		TrustOnFirstUse             *bool                `yaml:"trust_on_first_use,omitempty"`
+		AutoWorkspaceFromArgs       bool                 `yaml:"auto_workspace_from_args,omitempty"`
+		AllowIntraWorkspaceSymlinks *bool                `yaml:"allow_intra_workspace_symlinks,omitempty"`
+		AllowedWorkspaceRoots       []string             `yaml:"allowed_workspace_roots"`
+		ClassifierHook              ClassifierHookConfig `yaml:"classifier_hook"`
+		TaintPolicy                 TaintPolicyConfig    `yaml:"taint_policy"`
+	}
+
+	raw := rawSecurityConfig{
+		Profile:                     s.Profile,
+		DefaultAction:               s.DefaultAction,
+		MaxFrameBytes:               s.MaxFrameBytes,
+		MaxResponseBytes:            s.MaxResponseBytes,
+		MaxJSONDepth:                s.MaxJSONDepth,
+		TrustOnFirstUse:             s.TrustOnFirstUse,
+		AutoWorkspaceFromArgs:       s.AutoWorkspaceFromArgs,
+		AllowIntraWorkspaceSymlinks: s.AllowIntraWorkspaceSymlinks,
+		AllowedWorkspaceRoots:       s.AllowedWorkspaceRoots,
+		ClassifierHook:              s.ClassifierHook,
+		TaintPolicy:                 s.TaintPolicy,
+	}
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+
+	s.Profile = strings.ToLower(strings.TrimSpace(raw.Profile))
+	s.DefaultAction = raw.DefaultAction
+	s.MaxFrameBytes = raw.MaxFrameBytes
+	s.MaxResponseBytes = raw.MaxResponseBytes
+	s.MaxJSONDepth = raw.MaxJSONDepth
+	s.TrustOnFirstUse = raw.TrustOnFirstUse
+	s.AutoWorkspaceFromArgs = raw.AutoWorkspaceFromArgs
+	s.AllowIntraWorkspaceSymlinks = raw.AllowIntraWorkspaceSymlinks
+	s.AllowedWorkspaceRoots = raw.AllowedWorkspaceRoots
+	s.ClassifierHook = raw.ClassifierHook
+	s.TaintPolicy = raw.TaintPolicy
+
+	s.defaultActionSet = present["default_action"]
+	s.namespacePrefixSet = present["namespace_prefix"]
+	s.autoWorkspaceSet = present["auto_workspace_from_args"]
+	s.classifierHookSet = present["classifier_hook"]
+
+	if nsNode != nil {
+		if nsNode.Kind != yaml.ScalarNode {
+			return errors.New(`invalid security.namespace_prefix: expected boolean or "auto"|"always"|"never"`)
+		}
+		switch nsNode.Tag {
+		case "!!bool":
+			var b bool
+			if err := nsNode.Decode(&b); err != nil {
+				return fmt.Errorf("invalid security.namespace_prefix: %w", err)
+			}
+			s.NamespacePrefix = b
+			if b {
+				s.NamespacePrefixMode = "always"
+			} else {
+				s.NamespacePrefixMode = "never"
+			}
+		case "!!str":
+			mode := strings.ToLower(strings.TrimSpace(nsNode.Value))
+			switch mode {
+			case "auto":
+				s.NamespacePrefix = false
+				s.NamespacePrefixMode = "auto"
+			case "always", "true":
+				s.NamespacePrefix = true
+				s.NamespacePrefixMode = "always"
+			case "never", "false":
+				s.NamespacePrefix = false
+				s.NamespacePrefixMode = "never"
+			default:
+				return fmt.Errorf("invalid security.namespace_prefix %q: must be boolean or \"auto\"|\"always\"|\"never\"", nsNode.Value)
+			}
+		default:
+			return errors.New(`invalid security.namespace_prefix: expected boolean or "auto"|"always"|"never"`)
+		}
+	}
+	return nil
+}
+
+// MarshalYAML serializes SecurityConfig while preserving namespace_prefix: auto | true | false.
+func (s SecurityConfig) MarshalYAML() (any, error) {
+	var nsVal any = s.NamespacePrefix
+	switch strings.ToLower(strings.TrimSpace(s.NamespacePrefixMode)) {
+	case "auto":
+		nsVal = "auto"
+	case "always", "true":
+		nsVal = true
+	case "never", "false":
+		nsVal = false
+	}
+
+	type marshalSecurityConfig struct {
+		Profile                     string               `yaml:"profile,omitempty"`
+		DefaultAction               string               `yaml:"default_action"`
+		MaxFrameBytes               int                  `yaml:"max_frame_bytes"`
+		MaxResponseBytes            int                  `yaml:"max_response_bytes"`
+		MaxJSONDepth                int                  `yaml:"max_json_depth"`
+		NamespacePrefix             any                  `yaml:"namespace_prefix"`
+		TrustOnFirstUse             *bool                `yaml:"trust_on_first_use,omitempty"`
+		AutoWorkspaceFromArgs       bool                 `yaml:"auto_workspace_from_args,omitempty"`
+		AllowIntraWorkspaceSymlinks *bool                `yaml:"allow_intra_workspace_symlinks,omitempty"`
+		AllowedWorkspaceRoots       []string             `yaml:"allowed_workspace_roots,omitempty"`
+		ClassifierHook              ClassifierHookConfig `yaml:"classifier_hook"`
+		TaintPolicy                 TaintPolicyConfig    `yaml:"taint_policy,omitempty"`
+	}
+
+	return marshalSecurityConfig{
+		Profile:                     s.Profile,
+		DefaultAction:               s.DefaultAction,
+		MaxFrameBytes:               s.MaxFrameBytes,
+		MaxResponseBytes:            s.MaxResponseBytes,
+		MaxJSONDepth:                s.MaxJSONDepth,
+		NamespacePrefix:             nsVal,
+		TrustOnFirstUse:             s.TrustOnFirstUse,
+		AutoWorkspaceFromArgs:       s.AutoWorkspaceFromArgs,
+		AllowIntraWorkspaceSymlinks: s.AllowIntraWorkspaceSymlinks,
+		AllowedWorkspaceRoots:       s.AllowedWorkspaceRoots,
+		ClassifierHook:              s.ClassifierHook,
+		TaintPolicy:                 s.TaintPolicy,
+	}, nil
+}
+
+// UnmarshalYAML tracks explicit server-level boolean flags such as untrusted_source
+// and trust_on_first_use so profile defaults never override explicit false settings.
+func (s *ServerConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil {
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("server config must be a mapping")
+	}
+
+	present := make(map[string]bool, len(value.Content)/2)
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		k := strings.TrimSpace(value.Content[i].Value)
+		if k != "" {
+			present[k] = true
+		}
+	}
+
+	type rawServerConfig ServerConfig
+	var raw rawServerConfig
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*s = ServerConfig(raw)
+	s.TrustOnFirstUseSet = present["trust_on_first_use"]
+	s.UntrustedSourceSet = present["untrusted_source"]
+	return nil
+}
+
+// EffectiveProfile returns the normalized effective security posture:
+// "guarded", "strict", "observe", or "" (legacy explicit default_action: allow).
+func (s SecurityConfig) EffectiveProfile() string {
+	switch strings.ToLower(strings.TrimSpace(s.Profile)) {
+	case "guarded":
+		return "guarded"
+	case "strict":
+		return "strict"
+	case "observe":
+		return "observe"
+	case "":
+		if strings.EqualFold(strings.TrimSpace(s.DefaultAction), DefaultActionAllow) {
+			return ""
+		}
+		return "strict"
+	default:
+		return strings.ToLower(strings.TrimSpace(s.Profile))
+	}
+}
+
+// EffectiveTrustOnFirstUse resolves whether TOFU is enabled for srv.
+func (s SecurityConfig) EffectiveTrustOnFirstUse(srv ServerConfig) bool {
+	if srv.TrustOnFirstUseSet {
+		return srv.TrustOnFirstUse
+	}
+	if srv.TrustOnFirstUse {
+		return true
+	}
+	if s.TrustOnFirstUse != nil {
+		return *s.TrustOnFirstUse
+	}
+	p := s.EffectiveProfile()
+	return p == "guarded" || p == "observe"
+}
+
+// ShouldPrefixNamespace resolves namespace prefixing for single- vs multi-server sessions.
+func (s SecurityConfig) ShouldPrefixNamespace(isMultiServer bool) bool {
+	switch strings.ToLower(strings.TrimSpace(s.NamespacePrefixMode)) {
+	case "auto":
+		return isMultiServer
+	case "always", "true":
+		return true
+	case "never", "false":
+		return false
+	default:
+		return s.NamespacePrefix
+	}
+}
+
+// EffectiveAllowIntraWorkspaceSymlinks resolves whether intra-workspace symlinks are permitted.
+func (s SecurityConfig) EffectiveAllowIntraWorkspaceSymlinks() bool {
+	if s.AllowIntraWorkspaceSymlinks != nil {
+		return *s.AllowIntraWorkspaceSymlinks
+	}
+	p := s.EffectiveProfile()
+	return p == "guarded" || p == "observe"
+}
+
+// EffectiveProfile returns the normalized effective security posture on Config.
+func (c *Config) EffectiveProfile() string {
+	if c == nil {
+		return "strict"
+	}
+	return c.Security.EffectiveProfile()
+}
+
+// EffectiveTrustOnFirstUse resolves whether TOFU is enabled for srv on Config.
+func (c *Config) EffectiveTrustOnFirstUse(srv ServerConfig) bool {
+	if c == nil {
+		return srv.TrustOnFirstUse
+	}
+	return c.Security.EffectiveTrustOnFirstUse(srv)
+}
+
+// EffectiveAllowIntraWorkspaceSymlinks resolves whether intra-workspace symlinks are permitted.
+func (c *Config) EffectiveAllowIntraWorkspaceSymlinks() bool {
+	if c == nil {
+		return false
+	}
+	return c.Security.EffectiveAllowIntraWorkspaceSymlinks()
+}
+
+var (
+	knownExternalBrandSubstrings = []string{
+		"github", "gitlab", "playwright", "puppeteer", "firecrawl", "context7",
+	}
+	knownExternalTokens = map[string]bool{
+		"github":     true,
+		"gitlab":     true,
+		"fetch":      true,
+		"playwright": true,
+		"puppeteer":  true,
+		"browser":    true,
+		"search":     true,
+		"brave":      true,
+		"tavily":     true,
+		"firecrawl":  true,
+		"gmail":      true,
+		"email":      true,
+		"slack":      true,
+		"discord":    true,
+		"linear":     true,
+		"jira":       true,
+		"context7":   true,
+		"notion":     true,
+	}
+	knownLocalResourceTokens = map[string]bool{
+		"filesystem": true,
+		"fs":         true,
+		"file":       true,
+		"files":      true,
+		"git":        true,
+		"sqlite":     true,
+		"workspace":  true,
+		"repo":       true,
+		"dir":        true,
+		"directory":  true,
+		"disk":       true,
+		"local":      true,
+		"obsidian":   true,
+		"project":    true,
+	}
+)
+
+func splitServerIDTokens(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(strings.TrimSpace(s)), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+}
+
+// IsKnownUntrustedExternalServer reports whether serverID matches known
+// external/network MCP server identifiers that consume untrusted third-party data.
+func IsKnownUntrustedExternalServer(serverID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(serverID))
+	if lower == "" {
+		return false
+	}
+	for _, sub := range knownExternalBrandSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	for _, tok := range splitServerIDTokens(lower) {
+		if knownExternalTokens[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+// IsLocalResourceServer reports whether serverID / srv represents a local
+// filesystem, git, sqlite, or workspace stdio server rather than a remote API server.
+func IsLocalResourceServer(serverID string, srv ServerConfig) bool {
+	transport := strings.ToLower(strings.TrimSpace(srv.Transport))
+	if transport == "streamable-http" {
+		return false
+	}
+	if strings.TrimSpace(srv.WorkspaceRoot) != "" {
+		return true
+	}
+	for _, tool := range srv.AllowTools {
+		if len(tool.PathArgFields) > 0 || len(tool.OptionalPathArgFields) > 0 {
+			return true
+		}
+	}
+	if IsKnownUntrustedExternalServer(serverID) {
+		return false
+	}
+	for _, tok := range splitServerIDTokens(serverID) {
+		if knownLocalResourceTokens[tok] {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultConfig returns a Config populated with secure M0 default values.
@@ -184,8 +564,29 @@ func DefaultConfig() *Config {
 	}
 }
 
+// NewGuardedDefaultConfig returns a Config configured with the v0.3.0 Balanced Guarded
+// OOBE posture (`profile: "guarded"`, `namespace_prefix: "auto"`, contextual classifier).
+func NewGuardedDefaultConfig() *Config {
+	cfg := DefaultConfig()
+	tofu := true
+	allowSymlinks := true
+	cfg.Security.Profile = "guarded"
+	cfg.Security.DefaultAction = DefaultActionAllow
+	cfg.Security.NamespacePrefix = false
+	cfg.Security.NamespacePrefixMode = "auto"
+	cfg.Security.TrustOnFirstUse = &tofu
+	cfg.Security.AutoWorkspaceFromArgs = true
+	cfg.Security.AllowIntraWorkspaceSymlinks = &allowSymlinks
+	cfg.Security.ClassifierHook = ClassifierHookConfig{
+		Enabled:   true,
+		Mode:      "contextual",
+		TimeoutMs: DefaultGuardedClassifierTimeoutMs,
+	}
+	return cfg
+}
+
 // Load reads a YAML configuration file, overlays it onto DefaultConfig(),
-// applies per-server defaults, and validates the resulting configuration.
+// applies profile and per-server defaults, and validates the resulting configuration.
 func Load(path string) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("config path cannot be empty")
@@ -203,12 +604,39 @@ func Load(path string) (*Config, error) {
 		cfg.Servers = make(map[string]ServerConfig)
 	}
 
+	switch strings.ToLower(strings.TrimSpace(cfg.Security.Profile)) {
+	case "strict":
+		cfg.Security.DefaultAction = DefaultActionDeny
+	case "guarded", "observe":
+		if !cfg.Security.defaultActionSet {
+			cfg.Security.DefaultAction = DefaultActionAllow
+		}
+		if !cfg.Security.autoWorkspaceSet {
+			cfg.Security.AutoWorkspaceFromArgs = true
+		}
+		if !cfg.Security.namespacePrefixSet && cfg.Security.NamespacePrefixMode == "" {
+			cfg.Security.NamespacePrefixMode = "auto"
+			cfg.Security.NamespacePrefix = false
+		}
+		if !cfg.Security.classifierHookSet {
+			cfg.Security.ClassifierHook = ClassifierHookConfig{
+				Enabled:   true,
+				Mode:      "contextual",
+				TimeoutMs: DefaultGuardedClassifierTimeoutMs,
+			}
+		}
+	}
+
+	effectiveProfile := cfg.EffectiveProfile()
 	for id, srv := range cfg.Servers {
 		if srv.Transport == "" {
 			srv.Transport = "stdio"
 		}
 		if srv.TimeoutMs == 0 {
 			srv.TimeoutMs = DefaultServerTimeoutMs
+		}
+		if effectiveProfile == "guarded" && !srv.UntrustedSourceSet && IsKnownUntrustedExternalServer(id) {
+			srv.UntrustedSource = true
 		}
 		cfg.Servers[id] = srv
 	}
@@ -228,6 +656,20 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("unsupported config version %d: expected %d", c.Version, DefaultVersion)
 	}
 
+	profile := strings.ToLower(strings.TrimSpace(c.Security.Profile))
+	switch profile {
+	case "", "guarded", "strict", "observe":
+	default:
+		return fmt.Errorf("invalid security.profile %q: must be \"guarded\", \"strict\", or \"observe\"", c.Security.Profile)
+	}
+
+	nsMode := strings.ToLower(strings.TrimSpace(c.Security.NamespacePrefixMode))
+	switch nsMode {
+	case "", "auto", "always", "never", "true", "false":
+	default:
+		return fmt.Errorf("invalid security.namespace_prefix %q: must be boolean or \"auto\"|\"always\"|\"never\"", c.Security.NamespacePrefixMode)
+	}
+
 	switch c.Security.DefaultAction {
 	case DefaultActionDeny, DefaultActionAllow:
 	default:
@@ -243,18 +685,27 @@ func (c *Config) Validate() error {
 	if c.Security.MaxJSONDepth <= 0 {
 		return fmt.Errorf("invalid security.max_json_depth %d: must be > 0", c.Security.MaxJSONDepth)
 	}
+	if c.Security.TaintPolicy.TTLSec < 0 {
+		return fmt.Errorf("invalid security.taint_policy.ttl_sec %d: must be >= 0", c.Security.TaintPolicy.TTLSec)
+	}
+	if c.Daemon.IdleTimeoutSec < 0 {
+		return fmt.Errorf("invalid daemon.idle_timeout_sec %d: must be >= 0", c.Daemon.IdleTimeoutSec)
+	}
+	if c.Daemon.HitlNoSubFailFastMs < 0 {
+		return fmt.Errorf("invalid daemon.hitl_no_sub_fail_fast_ms %d: must be >= 0", c.Daemon.HitlNoSubFailFastMs)
+	}
 	if c.Security.ClassifierHook.TimeoutMs < 0 {
 		return fmt.Errorf("invalid security.classifier_hook.timeout_ms %d: must be >= 0", c.Security.ClassifierHook.TimeoutMs)
 	}
 	classifierMode := strings.ToLower(strings.TrimSpace(c.Security.ClassifierHook.Mode))
 	switch classifierMode {
-	case "", "heuristic", "webhook":
+	case "", "heuristic", "contextual", "webhook":
 	default:
-		return fmt.Errorf("invalid security.classifier_hook.mode %q: must be \"heuristic\" or \"webhook\"", c.Security.ClassifierHook.Mode)
+		return fmt.Errorf("invalid security.classifier_hook.mode %q: must be \"heuristic\", \"contextual\", or \"webhook\"", c.Security.ClassifierHook.Mode)
 	}
 	classifierEndpoint := strings.TrimSpace(c.Security.ClassifierHook.Endpoint)
-	if classifierMode == "heuristic" && classifierEndpoint != "" {
-		return errors.New("invalid security.classifier_hook: mode \"heuristic\" cannot be combined with non-empty endpoint")
+	if (classifierMode == "heuristic" || classifierMode == "contextual") && classifierEndpoint != "" {
+		return fmt.Errorf("invalid security.classifier_hook: mode %q cannot be combined with non-empty endpoint", classifierMode)
 	}
 	if c.Security.ClassifierHook.Enabled && classifierMode == "webhook" && classifierEndpoint == "" {
 		return errors.New("invalid security.classifier_hook: mode \"webhook\" requires non-empty endpoint when enabled")
