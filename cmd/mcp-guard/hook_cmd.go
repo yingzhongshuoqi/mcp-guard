@@ -24,6 +24,10 @@ func runHookCommand(args []string) int {
 }
 
 func runHookCommandWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runHookCommandWithLang(ctx, args, "", stdin, stdout, stderr)
+}
+
+func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -47,7 +51,7 @@ func runHookCommandWithIO(ctx context.Context, args []string, stdin io.Reader, s
 	)
 	fs.StringVar(&eventFlag, "event", "", "Hook event name (PreToolUse|PostToolUse for claude-code; beforeMCPExecution|afterMCPExecution for cursor)")
 	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
-	fs.StringVar(&langFlag, "lang", "", "Output language: zh or en")
+	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en")
 
 	if len(args) > 0 && args[0] == "help" {
 		fmt.Fprint(stdout, formatUsage(usageHeader, fs))
@@ -60,11 +64,10 @@ func runHookCommandWithIO(ctx context.Context, args []string, stdin io.Reader, s
 		return code
 	}
 
-	if strings.TrimSpace(langFlag) != "" {
-		if _, err := i18n.Resolve(langFlag); err != nil {
-			fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)
-			return 2
-		}
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", lerr)
+		return 2
 	}
 
 	allPositional := append(positional, fs.Args()...)
@@ -132,9 +135,9 @@ func runHookCommandWithIO(ctx context.Context, args []string, stdin io.Reader, s
 	var out []byte
 	switch target {
 	case "claude-code":
-		out, err = hook.EvaluateClaudeCodeHook(ctx, cfg, engine, eventName, trimmedStdin)
+		out, err = hook.EvaluateClaudeCodeHookWithLang(ctx, cfg, engine, eventName, trimmedStdin, lang)
 	case "cursor":
-		out, err = hook.EvaluateCursorHook(ctx, cfg, engine, eventName, trimmedStdin)
+		out, err = hook.EvaluateCursorHookWithLang(ctx, cfg, engine, eventName, trimmedStdin, lang)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)

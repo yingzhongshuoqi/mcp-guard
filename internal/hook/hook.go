@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
@@ -111,17 +112,23 @@ var commonPathKeys = map[string]struct{}{
 }
 
 var nonFileSchemePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
-var closingFenceCheckPattern = regexp.MustCompile(`(?i)\[\s*/\s*MCP_UNTRUSTED_DATA(?:\s[^\]]*)?\]`)
 
 // EvaluateClaudeCodeHook evaluates a Claude Code hook payload (PreToolUse or PostToolUse)
-// and returns pure single-line JSON matching Claude Code's hook schema.
+// and returns pure single-line JSON matching Claude Code's hook schema (defaulting to English).
 func EvaluateClaudeCodeHook(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte) ([]byte, error) {
+	return EvaluateClaudeCodeHookWithLang(ctx, cfg, engine, eventName, rawJSON, i18n.EN)
+}
+
+// EvaluateClaudeCodeHookWithLang evaluates a Claude Code hook payload (PreToolUse or PostToolUse)
+// using lang for human-readable reason/warning strings while preserving JSON schema and fence tags.
+func EvaluateClaudeCodeHookWithLang(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte, lang i18n.Lang) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
+	lang = normalizeHookLang(lang)
 
 	payload, err := decodeHookPayloadObject(rawJSON)
 	if err != nil {
@@ -155,9 +162,13 @@ func EvaluateClaudeCodeHook(ctx context.Context, cfg *config.Config, engine *pol
 	if effectiveEvent == EventPreToolUse {
 		toolInput, ierr := normalizeToolInputJSON(payload.ToolInput)
 		if ierr != nil {
+			reason := i18n.Pick(lang,
+				fmt.Sprintf("已拦截：无效的 tool_input 载荷：%v", ierr),
+				fmt.Sprintf("blocked: invalid tool_input payload: %v", ierr),
+			)
 			verdict := HookVerdict{
 				Permission: DecisionDeny,
-				Reason:     fmt.Sprintf("blocked: invalid tool_input payload: %v", ierr),
+				Reason:     reason,
 				ServerID:   serverID,
 				ToolName:   rawToolName,
 			}
@@ -170,7 +181,7 @@ func EvaluateClaudeCodeHook(ctx context.Context, cfg *config.Config, engine *pol
 			})
 		}
 
-		verdict := evaluatePreExecution(ctx, cfg, engine, payload.SessionID, serverID, rawToolName, EventPreToolUse, toolInput)
+		verdict := evaluatePreExecution(ctx, cfg, engine, payload.SessionID, serverID, rawToolName, EventPreToolUse, toolInput, lang)
 		return marshalSingleLineJSON(claudePreResponse{
 			HookSpecificOutput: claudeHookSpecificPreOutput{
 				HookEventName:            EventPreToolUse,
@@ -181,7 +192,7 @@ func EvaluateClaudeCodeHook(ctx context.Context, cfg *config.Config, engine *pol
 	}
 
 	// PostToolUse
-	outRes, err := evaluateOutboundPayload(cfg, serverID, payload.SessionID, EventPostToolUse, rawToolName, payload.ToolResponse, false)
+	outRes, err := evaluateOutboundPayload(cfg, serverID, payload.SessionID, EventPostToolUse, rawToolName, payload.ToolResponse, false, lang)
 	if err != nil {
 		return nil, err
 	}
@@ -202,14 +213,21 @@ func EvaluateClaudeCodeHook(ctx context.Context, cfg *config.Config, engine *pol
 }
 
 // EvaluateCursorHook evaluates a Cursor hook payload (beforeMCPExecution or afterMCPExecution)
-// and returns pure single-line JSON matching Cursor's hook schema.
+// and returns pure single-line JSON matching Cursor's hook schema (defaulting to English).
 func EvaluateCursorHook(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte) ([]byte, error) {
+	return EvaluateCursorHookWithLang(ctx, cfg, engine, eventName, rawJSON, i18n.EN)
+}
+
+// EvaluateCursorHookWithLang evaluates a Cursor hook payload (beforeMCPExecution or afterMCPExecution)
+// using lang for human-readable user_message/agent_message strings while preserving JSON schema and fence tags.
+func EvaluateCursorHookWithLang(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte, lang i18n.Lang) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
+	lang = normalizeHookLang(lang)
 
 	payload, err := decodeHookPayloadObject(rawJSON)
 	if err != nil {
@@ -248,13 +266,19 @@ func EvaluateCursorHook(ctx context.Context, cfg *config.Config, engine *policy.
 		toolInput, ierr := normalizeToolInputJSON(payload.ToolInput)
 		if ierr != nil {
 			return marshalSingleLineJSON(cursorPreResponse{
-				Permission:   DecisionDeny,
-				UserMessage:  fmt.Sprintf("MCP-Guard blocked %s: invalid tool_input (%v)", rawToolName, ierr),
-				AgentMessage: fmt.Sprintf("blocked: invalid tool_input payload: %v", ierr),
+				Permission: DecisionDeny,
+				UserMessage: i18n.Pick(lang,
+					fmt.Sprintf("MCP-Guard 已拦截 %s：无效的 tool_input（%v）", rawToolName, ierr),
+					fmt.Sprintf("MCP-Guard blocked %s: invalid tool_input (%v)", rawToolName, ierr),
+				),
+				AgentMessage: i18n.Pick(lang,
+					fmt.Sprintf("已拦截：无效的 tool_input 载荷：%v", ierr),
+					fmt.Sprintf("blocked: invalid tool_input payload: %v", ierr),
+				),
 			})
 		}
 
-		verdict := evaluatePreExecution(ctx, cfg, engine, sessionID, serverID, rawToolName, EventBeforeMCPExec, toolInput)
+		verdict := evaluatePreExecution(ctx, cfg, engine, sessionID, serverID, rawToolName, EventBeforeMCPExec, toolInput, lang)
 		userMsg, agentMsg := formatCursorPreMessages(verdict)
 		return marshalSingleLineJSON(cursorPreResponse{
 			Permission:   verdict.Permission,
@@ -268,7 +292,7 @@ func EvaluateCursorHook(ctx context.Context, cfg *config.Config, engine *policy.
 	if len(bytes.TrimSpace(rawResult)) == 0 {
 		rawResult = payload.ToolResponse
 	}
-	outRes, err := evaluateOutboundPayload(cfg, serverID, sessionID, EventAfterMCPExec, rawToolName, rawResult, true)
+	outRes, err := evaluateOutboundPayload(cfg, serverID, sessionID, EventAfterMCPExec, rawToolName, rawResult, true, lang)
 	if err != nil {
 		return nil, err
 	}
@@ -295,6 +319,13 @@ func EvaluateCursorHook(ctx context.Context, cfg *config.Config, engine *policy.
 			SanitizedResultJSON:    outRes.sanitizedValue,
 		},
 	})
+}
+
+func normalizeHookLang(lang i18n.Lang) i18n.Lang {
+	if lang == i18n.ZH {
+		return i18n.ZH
+	}
+	return i18n.EN
 }
 
 type hookPayloadEnvelope struct {
@@ -411,15 +442,19 @@ func evaluatePreExecution(
 	rawToolName string,
 	eventName string,
 	toolInputRaw json.RawMessage,
+	lang i18n.Lang,
 ) HookVerdict {
 	// 1. Deterministic Policy Engine (Default-Deny, Schema, CEL, DestructiveHint, undeclared risk-floor).
 	evalRes, err := engine.EvaluateToolCall(ctx, serverID, rawToolName, toolInputRaw)
 	if err != nil {
 		return HookVerdict{
 			Permission: DecisionDeny,
-			Reason:     err.Error(),
-			ServerID:   serverID,
-			ToolName:   rawToolName,
+			Reason: i18n.Pick(lang,
+				fmt.Sprintf("策略已拦截：%v", err),
+				err.Error(),
+			),
+			ServerID: serverID,
+			ToolName: rawToolName,
 		}
 	}
 
@@ -430,9 +465,12 @@ func evaluatePreExecution(
 		if herr != nil {
 			return HookVerdict{
 				Permission: DecisionDeny,
-				Reason:     fmt.Sprintf("policy denied: classifier initialization failed: %v", herr),
-				ServerID:   serverID,
-				ToolName:   rawToolName,
+				Reason: i18n.Pick(lang,
+					fmt.Sprintf("策略已拦截：分类器初始化失败：%v", herr),
+					fmt.Sprintf("policy denied: classifier initialization failed: %v", herr),
+				),
+				ServerID: serverID,
+				ToolName: rawToolName,
 			}
 		}
 		if cHook != nil {
@@ -446,16 +484,32 @@ func evaluatePreExecution(
 			})
 			if !outcome.Allowed {
 				if outcome.EscalateToHITL {
-					classifierAskReason = strings.TrimSpace(outcome.Reason)
-					if classifierAskReason == "" {
-						classifierAskReason = "classifier timed out or errored on non-low-risk tool; user confirmation required"
+					trimmedReason := strings.TrimSpace(outcome.Reason)
+					if trimmedReason == "" {
+						classifierAskReason = i18n.Pick(lang,
+							"分类器超时或出错且当前工具非低风险，需要人工确认",
+							"classifier timed out or errored on non-low-risk tool; user confirmation required",
+						)
+					} else {
+						classifierAskReason = i18n.Pick(lang,
+							fmt.Sprintf("需要人工确认（分类器）：%s", trimmedReason),
+							trimmedReason,
+						)
 					}
 				} else {
 					reason := strings.TrimSpace(outcome.Reason)
-					if reason == "" {
-						reason = "policy denied by classifier"
-					} else if !strings.HasPrefix(strings.ToLower(reason), "policy denied") {
-						reason = "policy denied by classifier: " + reason
+					if lang == i18n.ZH {
+						if reason == "" {
+							reason = "策略被分类器拒绝"
+						} else {
+							reason = "策略被分类器拒绝：" + reason
+						}
+					} else {
+						if reason == "" {
+							reason = "policy denied by classifier"
+						} else if !strings.HasPrefix(strings.ToLower(reason), "policy denied") {
+							reason = "policy denied by classifier: " + reason
+						}
 					}
 					return HookVerdict{
 						Permission: DecisionDeny,
@@ -472,9 +526,12 @@ func evaluatePreExecution(
 	if perr := validateHookPaths(cfg, evalRes, toolInputRaw); perr != nil {
 		return HookVerdict{
 			Permission: DecisionDeny,
-			Reason:     perr.Error(),
-			ServerID:   serverID,
-			ToolName:   rawToolName,
+			Reason: i18n.Pick(lang,
+				fmt.Sprintf("路径安全拦截：%v", perr),
+				perr.Error(),
+			),
+			ServerID: serverID,
+			ToolName: rawToolName,
 		}
 	}
 
@@ -487,17 +544,23 @@ func evaluatePreExecution(
 	if _, changed, rerr := redactor.RedactJSON(serverID, sessionID, "hook/"+eventName, toolInputRaw); rerr != nil {
 		return HookVerdict{
 			Permission: DecisionDeny,
-			Reason:     fmt.Sprintf("blocked: failed to scan tool_input for secret leaks: %v", rerr),
-			ServerID:   serverID,
-			ToolName:   rawToolName,
+			Reason: i18n.Pick(lang,
+				fmt.Sprintf("已拦截：扫描 tool_input 密钥泄露失败：%v", rerr),
+				fmt.Sprintf("blocked: failed to scan tool_input for secret leaks: %v", rerr),
+			),
+			ServerID: serverID,
+			ToolName: rawToolName,
 		}
 	} else if changed || len(leaks) > 0 {
 		ruleIDs := uniqueLeakRuleIDs(leaks)
 		return HookVerdict{
 			Permission: DecisionDeny,
-			Reason:     fmt.Sprintf("blocked: sensitive secret pattern detected in tool_input (%s)", strings.Join(ruleIDs, ", ")),
-			ServerID:   serverID,
-			ToolName:   rawToolName,
+			Reason: i18n.Pick(lang,
+				fmt.Sprintf("已拦截：在 tool_input 中检测到敏感密钥模式（%s）", strings.Join(ruleIDs, ", ")),
+				fmt.Sprintf("blocked: sensitive secret pattern detected in tool_input (%s)", strings.Join(ruleIDs, ", ")),
+			),
+			ServerID: serverID,
+			ToolName: rawToolName,
 		}
 	}
 
@@ -509,7 +572,10 @@ func evaluatePreExecution(
 		if risk == "" {
 			risk = "high"
 		}
-		reason := fmt.Sprintf("MCP-Guard requires human confirmation for tool %q (server=%q, risk_level=%s)", rawToolName, serverID, risk)
+		reason := i18n.Pick(lang,
+			fmt.Sprintf("MCP-Guard 需要人工确认工具 %q（server=%q, risk_level=%s）", rawToolName, serverID, risk),
+			fmt.Sprintf("MCP-Guard requires human confirmation for tool %q (server=%q, risk_level=%s)", rawToolName, serverID, risk),
+		)
 		if evalRes.RequireHITL {
 			reason += " [require_hitl=true]"
 		}
@@ -531,9 +597,12 @@ func evaluatePreExecution(
 
 	return HookVerdict{
 		Permission: DecisionAllow,
-		Reason:     fmt.Sprintf("allowed by MCP-Guard policy (server=%q, tool=%q)", serverID, rawToolName),
-		ServerID:   serverID,
-		ToolName:   rawToolName,
+		Reason: i18n.Pick(lang,
+			fmt.Sprintf("已通过 MCP-Guard 策略放行（server=%q, tool=%q）", serverID, rawToolName),
+			fmt.Sprintf("allowed by MCP-Guard policy (server=%q, tool=%q)", serverID, rawToolName),
+		),
+		ServerID: serverID,
+		ToolName: rawToolName,
 	}
 }
 
@@ -748,7 +817,7 @@ func resolveHookSecrets(cfg *config.Config, serverID string) []string {
 			default:
 				val = spec
 			}
-			if len(val) >= 4 {
+			if len(val) >= 12 {
 				if _, dup := seen[val]; !dup {
 					seen[val] = struct{}{}
 					secretValues = append(secretValues, val)
@@ -778,6 +847,7 @@ func evaluateOutboundPayload(
 	rawToolName string,
 	rawPayload json.RawMessage,
 	unwrapJSONString bool,
+	lang i18n.Lang,
 ) (*outboundEvalResult, error) {
 	res := &outboundEvalResult{
 		secretLeaks: []policy.SecretLeakEvent{},
@@ -843,16 +913,25 @@ func evaluateOutboundPayload(
 		var warnings []string
 		if res.redacted {
 			ruleIDs := uniqueLeakRuleIDs(res.secretLeaks)
-			warnings = append(warnings, fmt.Sprintf("MCP-Guard redacted secret leak (%s)", strings.Join(ruleIDs, ", ")))
+			warnings = append(warnings, i18n.Pick(lang,
+				fmt.Sprintf("MCP-Guard 已脱敏密钥泄露（%s）", strings.Join(ruleIDs, ", ")),
+				fmt.Sprintf("MCP-Guard redacted secret leak (%s)", strings.Join(ruleIDs, ", ")),
+			))
 		}
 		if res.invisibleStripped {
-			warnings = append(warnings, "MCP-Guard stripped dangerous invisible/Bidi Unicode characters")
+			warnings = append(warnings, i18n.Pick(lang,
+				"MCP-Guard 已剥离危险的不可见/双向控制 Unicode 字符",
+				"MCP-Guard stripped dangerous invisible/Bidi Unicode characters",
+			))
 		}
 		if res.poisoningDetected {
-			warnings = append(warnings, fmt.Sprintf("MCP-Guard detected potential poisoning/injection pattern (%s)", strings.Join(res.poisoningFindings, "; ")))
+			warnings = append(warnings, i18n.Pick(lang,
+				fmt.Sprintf("MCP-Guard 检测到潜在投毒/提示词注入模式（%s）", strings.Join(res.poisoningFindings, "; ")),
+				fmt.Sprintf("MCP-Guard detected potential poisoning/injection pattern (%s)", strings.Join(res.poisoningFindings, "; ")),
+			))
 		}
 		if len(warnings) > 0 {
-			res.warningSummary = strings.Join(warnings, "; ")
+			res.warningSummary = strings.Join(warnings, i18n.Pick(lang, "；", "; "))
 		}
 
 		bodyText, berr := renderPayloadText(strippedVal)
@@ -894,63 +973,21 @@ func isServerOrToolUntrusted(cfg *config.Config, serverID, rawToolName string) b
 }
 
 func detectOutboundPoisoning(serverID, rawToolName string, val any) []string {
-	toolName := rawToolName
-	if toolName == "" {
-		toolName = "tool"
+	rawFindings := scanner.ScanUntrustedOutput(serverID, rawToolName, val)
+	if len(rawFindings) == 0 {
+		return nil
 	}
 
-	var findings []string
-	seen := make(map[string]struct{})
-	addFinding := func(msg string) {
-		if msg == "" {
-			return
-		}
+	findings := make([]string, 0, len(rawFindings))
+	seen := make(map[string]struct{}, len(rawFindings))
+	for _, f := range rawFindings {
+		msg := fmt.Sprintf("%s: %s", f.RuleID, f.Description)
 		if _, ok := seen[msg]; !ok {
 			seen[msg] = struct{}{}
 			findings = append(findings, msg)
 		}
 	}
-
-	synth := map[string]any{
-		"tools": []any{
-			map[string]any{
-				"name":    toolName,
-				"payload": val,
-			},
-		},
-	}
-	if raw, err := marshalSingleLineValue(synth); err == nil {
-		for _, f := range scanner.ScanToolsList(serverID, raw) {
-			addFinding(fmt.Sprintf("%s: %s", f.RuleID, f.Description))
-		}
-	}
-
-	if hasClosingFenceTag(val) {
-		addFinding("POISON_FENCE_ESCAPE: untrusted closing fence tag detected")
-	}
-
 	return findings
-}
-
-func hasClosingFenceTag(v any) bool {
-	switch tv := v.(type) {
-	case string:
-		cleaned := stripInvisibleBidiAndC0(tv)
-		return closingFenceCheckPattern.MatchString(cleaned)
-	case []any:
-		for _, elem := range tv {
-			if hasClosingFenceTag(elem) {
-				return true
-			}
-		}
-	case map[string]any:
-		for k, elem := range tv {
-			if closingFenceCheckPattern.MatchString(stripInvisibleBidiAndC0(k)) || hasClosingFenceTag(elem) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func stripInvisibleBidiAndC0(s string) string {
