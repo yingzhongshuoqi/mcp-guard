@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
@@ -13,27 +14,52 @@ const (
 	TaintUntrustedExternal uint32 = 1 << 0
 	// TaintSensitiveRead marks sessions that read sensitive resources/files.
 	TaintSensitiveRead uint32 = 1 << 1
+	// TaintPublicDocs marks sessions that read public technical documentation/search results.
+	TaintPublicDocs uint32 = 1 << 2
 )
 
-// TaintState captures the current taint flags, labels, and monotonic epoch for a session.
+var (
+	defaultUntrustedBlockTags = []string{"shell_exec"}
+	defaultUntrustedHITLTags  = []string{"write_fs", "git_write", "network_egress", "external_write"}
+	sensitiveReadBlockTags    = []string{"shell_exec", "network_egress", "external_write"}
+)
+
+// TaintState captures the current taint flags, labels, monotonic epoch, and optional expiry for a session.
 type TaintState struct {
 	SessionID    string   `json:"session_id"`
 	TaintFlags   uint32   `json:"taint_flags"`
 	ActiveTaints []string `json:"active_taints"` // e.g. ["TAINT_UNTRUSTED_EXTERNAL"]
 	TaintEpoch   int64    `json:"taint_epoch"`
 	TaintReason  string   `json:"taint_reason,omitempty"`
+	ExpiresAtMs  int64    `json:"expires_at_ms,omitempty"`
 }
 
-// IsTainted reports whether any taint flag or label is active on the state.
+// IsExpiredAt reports whether ExpiresAtMs is set and has elapsed at nowMs.
+func (t TaintState) IsExpiredAt(nowMs int64) bool {
+	return t.ExpiresAtMs > 0 && nowMs >= t.ExpiresAtMs
+}
+
+// IsTaintedAt reports whether any non-expired taint flag or label is active at nowMs.
+func (t TaintState) IsTaintedAt(nowMs int64) bool {
+	if t.IsExpiredAt(nowMs) {
+		return false
+	}
+	return t.TaintFlags != 0 || len(t.ActiveTaints) > 0
+}
+
+// IsTainted reports whether any non-expired taint flag or label is active on the state.
 func (t TaintState) IsTainted() bool {
+	if t.ExpiresAtMs > 0 {
+		return t.IsTaintedAt(time.Now().UnixMilli())
+	}
 	return t.TaintFlags != 0 || len(t.ActiveTaints) > 0
 }
 
 // ActiveTaintNames returns canonical non-nil taint label strings derived from
 // ActiveTaints and TaintFlags.
 func ActiveTaintNames(t TaintState) []string {
-	seen := make(map[string]struct{}, len(t.ActiveTaints)+2)
-	out := make([]string, 0, len(t.ActiveTaints)+2)
+	seen := make(map[string]struct{}, len(t.ActiveTaints)+3)
+	out := make([]string, 0, len(t.ActiveTaints)+3)
 	for _, name := range t.ActiveTaints {
 		trimmed := strings.TrimSpace(name)
 		if trimmed == "" {
@@ -58,7 +84,33 @@ func ActiveTaintNames(t TaintState) []string {
 			out = append(out, label)
 		}
 	}
+	if t.TaintFlags&TaintPublicDocs != 0 {
+		const label = "TAINT_PUBLIC_DOCS"
+		if _, ok := seen[label]; !ok {
+			seen[label] = struct{}{}
+			out = append(out, label)
+		}
+	}
 	return out
+}
+
+func effectiveTaintFlags(t TaintState) (flags uint32, hasOtherLabel bool) {
+	flags = t.TaintFlags
+	for _, name := range t.ActiveTaints {
+		u := strings.ToUpper(strings.TrimSpace(name))
+		switch u {
+		case "":
+		case "TAINT_UNTRUSTED_EXTERNAL":
+			flags |= TaintUntrustedExternal
+		case "TAINT_SENSITIVE_READ":
+			flags |= TaintSensitiveRead
+		case "TAINT_PUBLIC_DOCS":
+			flags |= TaintPublicDocs
+		default:
+			hasOtherLabel = true
+		}
+	}
+	return flags, hasOtherLabel
 }
 
 // canonicalRiskTag normalizes risk tags and maps deprecated aliases
@@ -76,16 +128,33 @@ func canonicalRiskTag(tag string) string {
 	}
 }
 
-// EvaluateTaintForTool evaluates taint policy rules for an allowed tool call.
-// When tainted:
-//   - Any tag matching taintPolicy.BlockTagsWhenTainted fails closed with -32016.
-//   - Any tag matching taintPolicy.RequireHitlTagsWhenTainted or high/critical risk_level
-//     sets requireFreshHITL=true so historical scoped_leases are skipped and only
-//     single-call HITL approval is permitted.
+// EvaluateTaintForTool evaluates 3-tier taint policy rules for an allowed tool call
+// at the current wall-clock time.
 func EvaluateTaintForTool(taint TaintState, taintPolicy config.TaintPolicyConfig, evalRes *EvalResult) (requireFreshHITL bool, err error) {
-	if !taint.IsTainted() {
+	return EvaluateTaintForToolAt(taint, taintPolicy, evalRes, time.Now().UnixMilli())
+}
+
+// EvaluateTaintForToolAt evaluates 3-tier taint policy rules at nowMs:
+//   - Expired taint (ExpiresAtMs > 0 && nowMs >= ExpiresAtMs) -> allowed without fresh HITL.
+//   - TAINT_PUBLIC_DOCS only -> allowed (no block, no lease invalidation).
+//   - TAINT_UNTRUSTED_EXTERNAL -> enforces block_tags_when_tainted (default ["shell_exec"])
+//     and require_hitl_tags_when_tainted (default ["write_fs","git_write","network_egress","external_write"]).
+//   - TAINT_SENSITIVE_READ -> blocks shell_exec, network_egress, external_write (-32016)
+//     in addition to configured taintPolicy rules.
+func EvaluateTaintForToolAt(taint TaintState, taintPolicy config.TaintPolicyConfig, evalRes *EvalResult, nowMs int64) (requireFreshHITL bool, err error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if !taint.IsTaintedAt(nowMs) {
 		return false, nil
 	}
+
+	flags, hasOtherLabel := effectiveTaintFlags(taint)
+	// Tier 1: TAINT_PUBLIC_DOCS only (neither untrusted external nor sensitive read nor custom taint).
+	if flags == TaintPublicDocs && !hasOtherLabel {
+		return false, nil
+	}
+
 	if evalRes == nil {
 		return true, nil
 	}
@@ -98,7 +167,23 @@ func EvaluateTaintForTool(taint TaintState, taintPolicy config.TaintPolicyConfig
 		}
 	}
 
-	for _, blocked := range taintPolicy.BlockTagsWhenTainted {
+	// Tier 3: TAINT_SENSITIVE_READ blocks sensitive exfiltration / shell paths.
+	if flags&TaintSensitiveRead != 0 {
+		for _, blocked := range sensitiveReadBlockTags {
+			if _, ok := tagSet[blocked]; ok {
+				return false, &protocol.ProtocolError{
+					Code:    protocol.ErrTaintFlowBlocked,
+					Message: fmt.Sprintf("taint flow blocked: tool %q carries blocked tag %q while session has TAINT_SENSITIVE_READ", evalRes.ToolName, blocked),
+				}
+			}
+		}
+	}
+
+	blockTags := taintPolicy.BlockTagsWhenTainted
+	if blockTags == nil {
+		blockTags = defaultUntrustedBlockTags
+	}
+	for _, blocked := range blockTags {
 		trimmed := strings.TrimSpace(blocked)
 		norm := canonicalRiskTag(trimmed)
 		if norm == "" {
@@ -112,7 +197,11 @@ func EvaluateTaintForTool(taint TaintState, taintPolicy config.TaintPolicyConfig
 		}
 	}
 
-	for _, reqTag := range taintPolicy.RequireHitlTagsWhenTainted {
+	hitlTags := taintPolicy.RequireHitlTagsWhenTainted
+	if hitlTags == nil {
+		hitlTags = defaultUntrustedHITLTags
+	}
+	for _, reqTag := range hitlTags {
 		norm := canonicalRiskTag(reqTag)
 		if norm == "" {
 			continue

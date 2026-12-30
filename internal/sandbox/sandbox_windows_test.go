@@ -428,3 +428,170 @@ func TestWindows_TrailingDotAndSpaceRejected(t *testing.T) {
 		assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
 	}
 }
+
+func TestWindows_IntraWorkspaceReparseAllowedAndBatchExec(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	roots := []string{ws}
+
+	realDir := filepath.Join(ws, "real_pkg")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "index.js"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Intra-workspace junction (simulating pnpm node_modules link).
+	intraJunc := filepath.Join(ws, "node_modules_pkg")
+	createJunction(t, intraJunc, realDir)
+
+	// Strict PreForwardCheck still rejects intra-workspace junction.
+	_, err := PreForwardCheck(roots, filepath.Join(intraJunc, "index.js"))
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// PreForwardCheckWithOptions(AllowIntraWorkspaceSymlinks: true) allows intra-workspace target.
+	resolved, err := PreForwardCheckWithOptions(roots, filepath.Join(intraJunc, "index.js"), PathCheckOptions{
+		AllowIntraWorkspaceSymlinks: true,
+	})
+	if err != nil {
+		t.Fatalf("expected intra-workspace junction to pass when allowed: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(resolved), "real_pkg") {
+		t.Fatalf("expected canonical resolved path in real_pkg, got %q", resolved)
+	}
+
+	// Escaping junction pointing outside workspace MUST STILL fail with -32015!
+	outsideJunc := filepath.Join(ws, "escape_junc")
+	createJunction(t, outsideJunc, outside)
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = PreForwardCheckWithOptions(roots, filepath.Join(outsideJunc, "secret.txt"), PathCheckOptions{
+		AllowIntraWorkspaceSymlinks: true,
+	})
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// Junction pointing to .git/hooks inside workspace MUST STILL fail when BlockSensitiveWrites=true!
+	gitHooksDir := filepath.Join(ws, ".git", "hooks")
+	if err := os.MkdirAll(gitHooksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hookJunc := filepath.Join(ws, "innocent_dir")
+	createJunction(t, hookJunc, gitHooksDir)
+	_, err = PreForwardCheckWithOptions(roots, filepath.Join(hookJunc, "pre-commit"), PathCheckOptions{
+		AllowIntraWorkspaceSymlinks: true,
+		BlockSensitiveWrites:       true,
+	})
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// Execute a real .cmd batch script via StartProcess (verifies COMSPEC /d /s /c + JobObject + CREATE_NO_WINDOW).
+	cmdDir := t.TempDir()
+	batchPath := filepath.Join(cmdDir, "hello batch.cmd")
+	if err := os.WriteFile(batchPath, []byte("@echo off\r\necho BATCH_ARG=%~1\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr syncBuf
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	mp, err := StartProcess(ctx, ProcessOptions{
+		Command: batchPath,
+		Args:    []string{"hello world"},
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(.cmd) failed: %v", err)
+	}
+	if err := mp.Wait(); err != nil {
+		t.Fatalf("batch Wait failed: %v (stderr=%q)", err, stderr.String())
+	}
+	_ = mp.Close()
+	if !strings.Contains(stdout.String(), "BATCH_ARG=hello world") {
+		t.Fatalf("expected BATCH_ARG=hello world, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// Verify ConfigureNoWindowCmd sets HideWindow and CREATE_NO_WINDOW cleanly.
+	dummyCmd := exec.Command("cmd.exe", "/c", "echo", "ok")
+	ConfigureNoWindowCmd(dummyCmd)
+	if dummyCmd.SysProcAttr == nil || !dummyCmd.SysProcAttr.HideWindow || (dummyCmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW) == 0 {
+		t.Fatalf("ConfigureNoWindowCmd did not apply HideWindow + CREATE_NO_WINDOW: %+v", dummyCmd.SysProcAttr)
+	}
+}
+
+func TestWindows_BatchSecurityValidationAndNoInjection(t *testing.T) {
+	t.Setenv("COMSPEC", `C:\Windows\System32\cmd.exe`)
+
+	// Safe batch command + args include /v:off and quote without \" escaping.
+	exe, cmdArgs, isBatch, err := ResolveWindowsCmdWrapper(`C:\Program Files\nodejs\npx.cmd`, []string{"-y", "@org/pkg", "foo&bar"})
+	if err != nil || !isBatch || exe != `C:\Windows\System32\cmd.exe` {
+		t.Fatalf("ResolveWindowsCmdWrapper failed: exe=%q args=%v isBatch=%v err=%v", exe, cmdArgs, isBatch, err)
+	}
+	if len(cmdArgs) != 5 || cmdArgs[0] != "/d" || cmdArgs[1] != "/s" || cmdArgs[2] != "/v:off" || cmdArgs[3] != "/c" {
+		t.Fatalf("expected /d /s /v:off /c args, got %v", cmdArgs)
+	}
+	if !strings.Contains(cmdArgs[4], `"C:\Program Files\nodejs\npx.cmd"`) || !strings.Contains(cmdArgs[4], `"foo&bar"`) {
+		t.Fatalf("unexpected inner batch command: %q", cmdArgs[4])
+	}
+
+	cmdLine, err := ComposeWindowsBatchCommandLine(`C:\Windows\System32\cmd.exe`, `C:\Program Files\nodejs\npx.cmd`, []string{"-y", "foo&bar"})
+	if err != nil {
+		t.Fatalf("ComposeWindowsBatchCommandLine failed: %v", err)
+	}
+	if !strings.Contains(cmdLine, "/d /s /v:off /c ") {
+		t.Fatalf("expected /d /s /v:off /c in command line, got %q", cmdLine)
+	}
+	if strings.Contains(cmdLine, `\"`) {
+		t.Fatalf("command line must not contain \\\" escaping: %q", cmdLine)
+	}
+	if !strings.Contains(cmdLine, `"C:\Program Files\nodejs\npx.cmd" -y "foo&bar"`) {
+		t.Fatalf("unexpected composed command line: %q", cmdLine)
+	}
+
+	// Reject dangerous characters in batch command path, arguments, and COMSPEC.
+	unsafeInputs := []string{
+		`foo"&calc.exe`,
+		`%OS%`,
+		`!OS!`,
+		"bad\rcmd",
+		"bad\ncmd",
+		"bad\x00cmd",
+	}
+	for _, bad := range unsafeInputs {
+		if _, _, _, err := ResolveWindowsCmdWrapper(`C:\tools\run.bat`, []string{bad}); err == nil {
+			t.Fatalf("ResolveWindowsCmdWrapper accepted unsafe arg %q", bad)
+		}
+		if _, _, _, err := ResolveWindowsCmdWrapper(`C:\tools\`+bad+`.cmd`, nil); err == nil {
+			t.Fatalf("ResolveWindowsCmdWrapper accepted unsafe cmd %q", bad)
+		}
+		if _, err := ComposeWindowsBatchCommandLine(`C:\Windows\System32\cmd.exe`, `C:\tools\run.bat`, []string{bad}); err == nil {
+			t.Fatalf("ComposeWindowsBatchCommandLine accepted unsafe arg %q", bad)
+		}
+		if _, err := ComposeWindowsBatchCommandLine(`C:\Windows\System32\cmd.exe`, `C:\tools\`+bad+`.cmd`, nil); err == nil {
+			t.Fatalf("ComposeWindowsBatchCommandLine accepted unsafe cmd %q", bad)
+		}
+		if _, err := ComposeWindowsBatchCommandLine(bad, `C:\tools\run.bat`, nil); err == nil {
+			t.Fatalf("ComposeWindowsBatchCommandLine accepted unsafe comspec %q", bad)
+		}
+	}
+
+	// End-to-end StartProcess fail-closed check: marker file must never be created.
+	ws := t.TempDir()
+	batchPath := filepath.Join(ws, "safe echo.cmd")
+	if err := os.WriteFile(batchPath, []byte("@echo off\r\necho %~1\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(ws, "pwned.txt")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, badArg := range []string{`foo"&echo PWNED>` + markerPath, `%OS%`, `!OS!`, "a\rb", "a\nb", "a\x00b"} {
+		if _, err := StartProcess(ctx, ProcessOptions{
+			Command: batchPath,
+			Args:    []string{badArg},
+		}); err == nil {
+			t.Fatalf("StartProcess(.cmd) accepted unsafe arg %q", badArg)
+		}
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("command injection marker file exists: err=%v", err)
+	}
+}

@@ -247,6 +247,160 @@ func preForwardCheckOS(allowedRoots []string, rawPath string) (string, error) {
 	return cleanPath, nil
 }
 
+func checkComponentExistsWin(path string) (exists bool, isReparse bool, err error) {
+	p16, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, false, err
+	}
+	h, err := windows.CreateFile(
+		p16,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		if isWindowsNotFound(err) {
+			return false, false, nil
+		}
+		return false, false, pathErr(fmt.Sprintf("open path component %q: %v", path, err))
+	}
+	info, ierr := getAttrTagInfo(h)
+	_ = windows.CloseHandle(h)
+	if ierr != nil {
+		return true, false, pathErr(fmt.Sprintf("GetFileInformationByHandleEx(%q): %v", path, ierr))
+	}
+	return true, (info.FileAttributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0, nil
+}
+
+func isInsidePhysicalRootsWin(finalPath string, physRoots []string) bool {
+	for _, root := range physRoots {
+		if err := CheckSegmentBoundary(root, finalPath); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func preForwardCheckWithOptionsOS(allowedRoots []string, rawPath string, opts PathCheckOptions) (string, error) {
+	if !opts.AllowIntraWorkspaceSymlinks {
+		return preForwardCheckOS(allowedRoots, rawPath)
+	}
+
+	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
+	if err != nil {
+		return "", err
+	}
+	physRoots := resolvePhysicalAllowedRoots(allowedRoots)
+	if len(physRoots) == 0 {
+		return "", pathErr("no physical allowed workspace roots could be resolved")
+	}
+
+	// Verify matchedRoot itself resolves inside physRoots.
+	physRoot, rerr := resolvePhysicalRootWindows(matchedRoot)
+	if rerr != nil {
+		return "", fmt.Errorf("workspace root %q cannot be resolved: %w", matchedRoot, rerr)
+	}
+	if !isInsidePhysicalRootsWin(physRoot, physRoots) {
+		return "", pathErr("workspace root escapes allowed physical workspace roots")
+	}
+
+	// Try resolving the target directly (following intra-workspace symlinks/junctions).
+	p16, err := windows.UTF16PtrFromString(cleanPath)
+	if err != nil {
+		return "", err
+	}
+	h, err := windows.CreateFile(
+		p16,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err == nil {
+		finalPath, ferr := getFinalDOSPath(h)
+		_ = windows.CloseHandle(h)
+		if ferr != nil {
+			return "", pathErr(fmt.Sprintf("resolve final path for %q: %v", cleanPath, ferr))
+		}
+		if !isInsidePhysicalRootsWin(finalPath, physRoots) {
+			return "", pathErr("reparse point target escapes allowed workspace roots")
+		}
+		return finalPath, nil
+	}
+	if !isWindowsNotFound(err) {
+		return "", pathErr(fmt.Sprintf("open path %q failed: %v", cleanPath, err))
+	}
+
+	// Target not opened directly: check if cleanPath itself is a dangling reparse point.
+	if exists, isReparse, cerr := checkComponentExistsWin(cleanPath); cerr != nil {
+		return "", cerr
+	} else if exists && isReparse {
+		return "", pathErr("dangling reparse point / symlink detected")
+	}
+
+	// Walk segments from matchedRoot down to verify existing ancestors are inside physRoots
+	// and not dangling reparse points.
+	rel, err := filepath.Rel(matchedRoot, cleanPath)
+	if err != nil {
+		return "", pathErr("path escapes allowed workspace root")
+	}
+	segments := splitRelSegments(rel)
+	curPath := matchedRoot
+	lastResolvedDir := physRoot
+	for i, seg := range segments {
+		curPath = filepath.Join(curPath, seg)
+		seg16, perr := windows.UTF16PtrFromString(curPath)
+		if perr != nil {
+			return "", perr
+		}
+		sh, serr := windows.CreateFile(
+			seg16,
+			windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS,
+			0,
+		)
+		if serr != nil {
+			if isWindowsNotFound(serr) {
+				exists, isReparse, cerr := checkComponentExistsWin(curPath)
+				if cerr != nil {
+					return "", cerr
+				}
+				if exists && isReparse {
+					return "", pathErr("dangling reparse point in parent path")
+				}
+				tailParts := make([]string, 0, 1+len(segments)-i)
+				tailParts = append(tailParts, lastResolvedDir)
+				tailParts = append(tailParts, segments[i:]...)
+				return cleanPlatformPath(filepath.Join(tailParts...)), nil
+			}
+			return "", pathErr(fmt.Sprintf("open ancestor %q failed: %v", curPath, serr))
+		}
+		info, ierr := getAttrTagInfo(sh)
+		finalSegPath, ferr := getFinalDOSPath(sh)
+		_ = windows.CloseHandle(sh)
+		if ierr != nil || ferr != nil {
+			return "", pathErr("failed to resolve ancestor physical path")
+		}
+		if !isInsidePhysicalRootsWin(finalSegPath, physRoots) {
+			return "", pathErr("ancestor reparse point escapes allowed workspace roots")
+		}
+		if i < len(segments)-1 && (info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY) == 0 {
+			return "", pathErr("intermediate path component is not a directory")
+		}
+		lastResolvedDir = finalSegPath
+	}
+
+	return lastResolvedDir, nil
+}
+
 func managedReadFileOS(allowedRoots []string, rawPath string, maxBytes int) ([]byte, error) {
 	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
 	if err != nil {

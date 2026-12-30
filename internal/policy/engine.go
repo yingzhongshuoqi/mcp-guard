@@ -26,14 +26,18 @@ const (
 
 // EvalResult describes the policy outcome for an allowed tool invocation.
 type EvalResult struct {
-	Allowed       bool
-	ServerID      string
-	ToolName      string
-	RiskLevel     string
-	Tags          []string
-	RequireHITL   bool
-	PathArgFields []string
-	PathPrefixes  []string
+	Allowed               bool
+	ServerID              string
+	ToolName              string
+	RiskLevel             string
+	Tags                  []string
+	RequireHITL           bool
+	PathArgFields         []string
+	OptionalPathArgFields []string
+	PathPrefixes          []string
+	FieldRoles            map[string]string
+	SuppressRules         []string
+	ObservedCandidate     bool
 }
 
 // ToolAnnotations captures MCP tool hint annotations used to preserve or elevate risk.
@@ -252,11 +256,15 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 	key := toolPolicyKey{serverID: serverID, toolName: rawToolName}
 	cp, allowedListed := e.policies[key]
 
+	effectiveProfile := e.cfg.EffectiveProfile()
 	defaultAction := e.cfg.Security.DefaultAction
 	if defaultAction == "" {
 		defaultAction = config.DefaultActionDeny
 	}
-	if defaultAction != config.DefaultActionAllow && !allowedListed {
+	allowUndeclared := effectiveProfile == "guarded" ||
+		effectiveProfile == "observe" ||
+		(effectiveProfile == "" && defaultAction == config.DefaultActionAllow)
+	if !allowedListed && !allowUndeclared {
 		return nil, &protocol.ProtocolError{
 			Code:    protocol.ErrPolicyDenied,
 			Message: fmt.Sprintf("policy denied: tool %q on server %q is not in allow_tools", rawToolName, serverID),
@@ -349,14 +357,29 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 		if len(cp.allowTool.PathArgFields) > 0 {
 			res.PathArgFields = append([]string(nil), cp.allowTool.PathArgFields...)
 		}
+		if len(cp.allowTool.OptionalPathArgFields) > 0 {
+			res.OptionalPathArgFields = append([]string(nil), cp.allowTool.OptionalPathArgFields...)
+		}
 		if len(cp.allowTool.PathPrefixes) > 0 {
 			res.PathPrefixes = append([]string(nil), cp.allowTool.PathPrefixes...)
+		}
+		if len(cp.allowTool.FieldRoles) > 0 {
+			res.FieldRoles = make(map[string]string, len(cp.allowTool.FieldRoles))
+			for k, v := range cp.allowTool.FieldRoles {
+				res.FieldRoles[k] = v
+			}
+		}
+		if len(cp.allowTool.SuppressRules) > 0 {
+			res.SuppressRules = append([]string(nil), cp.allowTool.SuppressRules...)
 		}
 	} else {
 		riskFloor, inferredTags := inferUndeclaredToolRisk(rawToolName)
 		res.RiskLevel = riskFloor
 		if len(inferredTags) > 0 {
 			res.Tags = inferredTags
+		}
+		if effectiveProfile == "guarded" || effectiveProfile == "observe" {
+			res.ObservedCandidate = true
 		}
 	}
 
@@ -367,7 +390,25 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 			res.RiskLevel = "high"
 		}
 	}
+	if cp == nil && (effectiveProfile == "guarded" || effectiveProfile == "observe") {
+		normRisk := strings.ToLower(strings.TrimSpace(res.RiskLevel))
+		if normRisk == "high" || normRisk == "critical" || (hasAnn && ann.DestructiveHint) {
+			res.RequireHITL = true
+		}
+	}
 	return res, nil
+}
+
+// AllowToolConfig returns the declared AllowToolConfig for (serverID, rawToolName) if configured.
+func (e *Engine) AllowToolConfig(serverID, rawToolName string) (config.AllowToolConfig, bool) {
+	if e == nil {
+		return config.AllowToolConfig{}, false
+	}
+	cp, ok := e.policies[toolPolicyKey{serverID: serverID, toolName: rawToolName}]
+	if !ok || cp == nil {
+		return config.AllowToolConfig{}, false
+	}
+	return cp.allowTool, true
 }
 
 func normalizeSchemaMap(raw map[string]any) (map[string]any, error) {

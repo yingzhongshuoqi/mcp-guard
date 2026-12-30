@@ -7,10 +7,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
+
+// ConfigureNoWindowCmd is a no-op on macOS.
+func ConfigureNoWindowCmd(_ *exec.Cmd) {}
 
 func isSymlinkOrEscapeErrno(err error) bool {
 	return errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EXDEV)
@@ -99,6 +104,106 @@ func preForwardCheckOS(allowedRoots []string, rawPath string) (string, error) {
 	}
 
 	return cleanPath, nil
+}
+
+func resolveEvalAllowedRoots(allowedRoots []string) []string {
+	out := make([]string, 0, len(allowedRoots))
+	for _, r := range allowedRoots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		if evalR, err := filepath.EvalSymlinks(r); err == nil {
+			out = append(out, evalR)
+		}
+	}
+	return out
+}
+
+func isInsideEvalRoots(resolved string, evalRoots []string) bool {
+	for _, root := range evalRoots {
+		if err := CheckSegmentBoundary(root, resolved); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func preForwardCheckWithOptionsOS(allowedRoots []string, rawPath string, opts PathCheckOptions) (string, error) {
+	if !opts.AllowIntraWorkspaceSymlinks {
+		return preForwardCheckOS(allowedRoots, rawPath)
+	}
+
+	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
+	if err != nil {
+		return "", err
+	}
+	evalRoots := resolveEvalAllowedRoots(allowedRoots)
+	if len(evalRoots) == 0 {
+		return "", pathErr("no physical allowed workspace roots could be resolved")
+	}
+
+	evalMatchedRoot, err := filepath.EvalSymlinks(matchedRoot)
+	if err != nil {
+		return "", fmt.Errorf("open workspace root %q: %w", matchedRoot, err)
+	}
+	if !isInsideEvalRoots(evalMatchedRoot, evalRoots) {
+		return "", pathErr("workspace root escapes allowed physical roots")
+	}
+
+	rel, err := filepath.Rel(matchedRoot, cleanPath)
+	if err != nil {
+		return "", pathErr("path escapes allowed workspace root")
+	}
+	segments := splitRelSegments(rel)
+	if len(segments) == 0 {
+		return evalMatchedRoot, nil
+	}
+
+	curPath := matchedRoot
+	for i, seg := range segments {
+		curPath = filepath.Join(curPath, seg)
+		lfi, lerr := os.Lstat(curPath)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				parentResolved, perr := filepath.EvalSymlinks(filepath.Dir(curPath))
+				if perr != nil || !isInsideEvalRoots(parentResolved, evalRoots) {
+					return "", pathErr("parent directory escapes allowed workspace roots")
+				}
+				tailParts := make([]string, 0, 1+len(segments)-i)
+				tailParts = append(tailParts, parentResolved)
+				tailParts = append(tailParts, segments[i:]...)
+				return cleanPlatformPath(filepath.Join(tailParts...)), nil
+			}
+			return "", pathErr(fmt.Sprintf("lstat %q: %v", curPath, lerr))
+		}
+
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			resolved, rerr := filepath.EvalSymlinks(curPath)
+			if rerr != nil {
+				return "", pathErr("dangling or invalid symlink detected")
+			}
+			if !isInsideEvalRoots(resolved, evalRoots) {
+				return "", pathErr("symlink target escapes allowed workspace roots")
+			}
+			if i < len(segments)-1 {
+				fi, serr := os.Stat(resolved)
+				if serr != nil || !fi.IsDir() {
+					return "", pathErr("intermediate symlink target is not a directory")
+				}
+			}
+		} else if i < len(segments)-1 && !lfi.IsDir() {
+			return "", pathErr("intermediate path component is not a directory")
+		}
+	}
+
+	resolvedTarget, err := filepath.EvalSymlinks(cleanPath)
+	if err != nil {
+		return "", pathErr("dangling or invalid symlink at target path")
+	}
+	if !isInsideEvalRoots(resolvedTarget, evalRoots) {
+		return "", pathErr("symlink target escapes allowed workspace roots")
+	}
+	return resolvedTarget, nil
 }
 
 func managedReadFileOS(allowedRoots []string, rawPath string, maxBytes int) ([]byte, error) {

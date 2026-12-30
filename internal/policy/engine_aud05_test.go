@@ -167,3 +167,149 @@ func TestAUD05_RiskTagAliasesAndTaintSynergy(t *testing.T) {
 		}
 	})
 }
+
+func TestProfileGuardedObserveStrictAndDestructiveHint(t *testing.T) {
+	// 1. profile: "guarded"
+	guardedCfg := config.NewGuardedDefaultConfig()
+	guardedCfg.Servers["fs"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{
+				Name:          "declared_read",
+				RiskLevel:     "low",
+				FieldRoles:    map[string]string{"note": "PROSE_OR_DOC"},
+				SuppressRules: []string{"CTX_SHELL_PRIV_ESC"},
+			},
+		},
+	}
+	eng, err := NewEngine(guardedCfg)
+	if err != nil {
+		t.Fatalf("NewEngine(guarded): %v", err)
+	}
+
+	// Declared tool carries FieldRoles & SuppressRules and is not marked ObservedCandidate.
+	declRes, err := eng.EvaluateToolCall(context.Background(), "fs", "declared_read", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("declared_read: %v", err)
+	}
+	if declRes.ObservedCandidate || declRes.FieldRoles["note"] != "PROSE_OR_DOC" || len(declRes.SuppressRules) != 1 {
+		t.Fatalf("unexpected declared EvalResult: %+v", declRes)
+	}
+
+	// Undeclared low/medium non-destructive -> Allowed without HITL, ObservedCandidate=true.
+	lowRes, err := eng.EvaluateToolCall(context.Background(), "fs", "list_directory", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("undeclared list_directory: %v", err)
+	}
+	if !lowRes.Allowed || lowRes.RequireHITL || !lowRes.ObservedCandidate {
+		t.Fatalf("expected low-risk undeclared guarded tool to allow without HITL + ObservedCandidate, got %+v", lowRes)
+	}
+
+	// Undeclared low-name tool with DestructiveHint=true -> Allowed with RequireHITL=true.
+	if err := eng.RegisterToolAnnotations("fs", "cleanup_cache", json.RawMessage(`{"destructiveHint":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	destrRes, err := eng.EvaluateToolCall(context.Background(), "fs", "cleanup_cache", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("undeclared destructive cleanup_cache: %v", err)
+	}
+	if !destrRes.Allowed || !destrRes.RequireHITL || destrRes.RiskLevel != "high" || !destrRes.ObservedCandidate {
+		t.Fatalf("expected destructiveHint undeclared tool to require HITL, got %+v", destrRes)
+	}
+
+	// Undeclared high-risk tool name -> Allowed with RequireHITL=true.
+	highRes, err := eng.EvaluateToolCall(context.Background(), "fs", "write_file", json.RawMessage(`{}`))
+	if err != nil || !highRes.Allowed || !highRes.RequireHITL {
+		t.Fatalf("expected undeclared write_file under guarded to RequireHITL=true, got %+v err=%v", highRes, err)
+	}
+
+	// 2. profile: "observe"
+	observeCfg := config.NewGuardedDefaultConfig()
+	observeCfg.Security.Profile = "observe"
+	obsEng, err := NewEngine(observeCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsLow, err := obsEng.EvaluateToolCall(context.Background(), "srv", "read_status", json.RawMessage(`{}`))
+	if err != nil || !obsLow.Allowed || obsLow.RequireHITL || !obsLow.ObservedCandidate {
+		t.Fatalf("observe low risk unexpected: %+v err=%v", obsLow, err)
+	}
+	obsHigh, err := obsEng.EvaluateToolCall(context.Background(), "srv", "run_shell", json.RawMessage(`{}`))
+	if err != nil || !obsHigh.Allowed || !obsHigh.RequireHITL {
+		t.Fatalf("observe high risk unexpected: %+v err=%v", obsHigh, err)
+	}
+
+	// 3. profile: "strict" stays 100% default-deny on undeclared tools.
+	strictCfg := config.DefaultConfig()
+	strictCfg.Security.Profile = "strict"
+	strictEng, err := NewEngine(strictCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = strictEng.EvaluateToolCall(context.Background(), "fs", "list_directory", json.RawMessage(`{}`))
+	if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrPolicyDenied {
+		t.Fatalf("expected strict profile to deny undeclared tool with -32012, got %v", err)
+	}
+}
+
+func TestThreeTierTaintLatticeAndTTL(t *testing.T) {
+	tp := config.TaintPolicyConfig{
+		BlockTagsWhenTainted:       []string{"shell_exec"},
+		RequireHitlTagsWhenTainted: []string{"write_fs", "git_write", "network_egress", "external_write"},
+		TTLSec:                     60,
+	}
+
+	// 1. TAINT_PUBLIC_DOCS only: never blocks write_fs, git_write, network_egress, or forces fresh HITL.
+	pubDocs := TaintState{
+		SessionID:    "s-pub",
+		TaintFlags:   TaintPublicDocs,
+		ActiveTaints: []string{"TAINT_PUBLIC_DOCS"},
+		TaintEpoch:   1,
+	}
+	for _, tc := range []*EvalResult{
+		{ToolName: "write_file", RiskLevel: "high", Tags: []string{"write_fs"}},
+		{ToolName: "git_commit", RiskLevel: "high", Tags: []string{"git_write"}},
+		{ToolName: "fetch", RiskLevel: "medium", Tags: []string{"network_egress"}},
+		{ToolName: "run_shell", RiskLevel: "high", Tags: []string{"shell_exec"}},
+	} {
+		reqFresh, err := EvaluateTaintForToolAt(pubDocs, tp, tc, 1000)
+		if err != nil || reqFresh {
+			t.Fatalf("TAINT_PUBLIC_DOCS only must not block or invalidate lease for %q: reqFresh=%v err=%v", tc.ToolName, reqFresh, err)
+		}
+	}
+
+	// 2. TAINT_SENSITIVE_READ blocks shell_exec, network_egress, external_write (-32016).
+	sens := TaintState{
+		SessionID:    "s-sens",
+		TaintFlags:   TaintSensitiveRead,
+		ActiveTaints: []string{"TAINT_SENSITIVE_READ"},
+		TaintEpoch:   2,
+	}
+	for _, tag := range []string{"shell_exec", "network_egress", "external_write"} {
+		_, err := EvaluateTaintForToolAt(sens, tp, &EvalResult{
+			ToolName:  "egress_tool",
+			RiskLevel: "medium",
+			Tags:      []string{tag},
+		}, 1000)
+		if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrTaintFlowBlocked {
+			t.Fatalf("TAINT_SENSITIVE_READ must block %q with -32016, got %v", tag, err)
+		}
+	}
+
+	// 3. TTL expiry clears taint enforcement cleanly.
+	expiring := TaintState{
+		SessionID:    "s-ttl",
+		TaintFlags:   TaintUntrustedExternal,
+		ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
+		TaintEpoch:   3,
+		ExpiresAtMs:  2000,
+	}
+	// Before expiry (1500ms < 2000ms): blocked.
+	if _, err := EvaluateTaintForToolAt(expiring, tp, &EvalResult{ToolName: "run_shell", Tags: []string{"shell_exec"}}, 1500); err == nil {
+		t.Fatal("expected non-expired taint to block shell_exec")
+	}
+	// At/after expiry (2000ms >= 2000ms): allowed without fresh HITL.
+	if reqFresh, err := EvaluateTaintForToolAt(expiring, tp, &EvalResult{ToolName: "run_shell", Tags: []string{"shell_exec"}}, 2000); err != nil || reqFresh {
+		t.Fatalf("expected expired taint to allow cleanly, got reqFresh=%v err=%v", reqFresh, err)
+	}
+}

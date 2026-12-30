@@ -190,3 +190,55 @@ func TestW2Challenger_HookBypassAndFenceEscapeProbes(t *testing.T) {
 		})
 	}
 }
+
+func TestW2Challenger_HookGuardedSSRFAndClassifierAskEscalation(t *testing.T) {
+	ws := t.TempDir()
+	cfg := config.NewGuardedDefaultConfig()
+	cfg.Security.AllowedWorkspaceRoots = []string{ws}
+	cfg.Servers["exec"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{Name: "run_cmd", RiskLevel: "low"},
+		},
+	}
+	eng, err := policy.NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. NETWORK_URL SSRF (CGNAT 100.100.100.200) via ContextualClassifier in Hook -> deny.
+	rawSSRF, _ := json.Marshal(map[string]any{
+		"session_id": "s-w2",
+		"tool_name":  "mcp__fetch__fetch_url",
+		"tool_input": map[string]any{"url": "http://100.100.100.200/latest/meta-data/"},
+	})
+	outSSRF, err := EvaluateClaudeCodeHook(context.Background(), cfg, eng, EventPreToolUse, rawSSRF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ssrfPre claudePreOut
+	if err := json.Unmarshal(outSSRF, &ssrfPre); err != nil {
+		t.Fatal(err)
+	}
+	if ssrfPre.HookSpecificOutput.PermissionDecision != DecisionDeny {
+		t.Fatalf("expected ContextualClassifier SSRF deny in Hook, got %+v", ssrfPre)
+	}
+
+	// 2. ContextualClassifier score 40..69 ("ask") escalates to DecisionAsk instead of DecisionDeny.
+	rawAsk, _ := json.Marshal(map[string]any{
+		"session_id": "s-w2",
+		"tool_name":  "mcp__exec__run_cmd",
+		"tool_input": map[string]any{"command": "sudo ls -la"},
+	})
+	outAsk, err := EvaluateClaudeCodeHook(context.Background(), cfg, eng, EventPreToolUse, rawAsk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var askPre claudePreOut
+	if err := json.Unmarshal(outAsk, &askPre); err != nil {
+		t.Fatal(err)
+	}
+	if askPre.HookSpecificOutput.PermissionDecision != DecisionAsk {
+		t.Fatalf("expected ContextualClassifier score 50 to escalate to DecisionAsk, got %+v", askPre)
+	}
+}

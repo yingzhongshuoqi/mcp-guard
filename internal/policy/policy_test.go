@@ -614,3 +614,35 @@ func TestReverseRequests_DenyAndHITL(t *testing.T) {
 		t.Fatalf("unexpected ReverseRequestInfo passed to approver: %+v", approver.lastReq)
 	}
 }
+
+func TestExtractPathFieldsWithOptional(t *testing.T) {
+	// Missing optional field does NOT fail (-32012); required field still enforced.
+	got, err := ExtractPathFieldsWithOptional([]string{"path"}, []string{"repo_path", "target_dir"}, json.RawMessage(`{"path":"/workspace/a.txt"}`))
+	if err != nil {
+		t.Fatalf("ExtractPathFieldsWithOptional omitted optional failed: %v", err)
+	}
+	if len(got) != 1 || got["path"][0] != "/workspace/a.txt" {
+		t.Fatalf("unexpected result: %+v", got)
+	}
+
+	// Present optional field is extracted and validated strictly.
+	got2, err := ExtractPathFieldsWithOptional([]string{"path"}, []string{"repo_path"}, json.RawMessage(`{"path":"/workspace/a.txt","repo_path":"/workspace/repo"}`))
+	if err != nil {
+		t.Fatalf("ExtractPathFieldsWithOptional present optional failed: %v", err)
+	}
+	if len(got2) != 2 || got2["repo_path"][0] != "/workspace/repo" {
+		t.Fatalf("unexpected result with present optional: %+v", got2)
+	}
+
+	// Present empty optional field fails with -32015.
+	_, err = ExtractPathFieldsWithOptional(nil, []string{"repo_path"}, json.RawMessage(`{"repo_path":"  "}`))
+	if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrPathTraversalOrSymlink {
+		t.Fatalf("expected -32015 for empty optional path, got %v", err)
+	}
+
+	// Present non-string optional field fails with -32012.
+	_, err = ExtractPathFieldsWithOptional(nil, []string{"repo_path"}, json.RawMessage(`{"repo_path":42}`))
+	if pe, ok := protocol.AsProtocolError(err); !ok || pe.Code != protocol.ErrPolicyDenied {
+		t.Fatalf("expected -32012 for invalid optional path type, got %v", err)
+	}
+}

@@ -862,3 +862,206 @@ func TestHookWithLang_ZHAndEN(t *testing.T) {
 		t.Fatalf("expected Chinese user_message and fenced agent_message, got %+v", zhAfter)
 	}
 }
+
+func TestHook_GuardedDefaultProfileAndScopeConvergence(t *testing.T) {
+	ws := t.TempDir()
+
+	// 1. DefaultProfile="guarded" with nil cfg allows low/medium undeclared tools, asks on high-risk,
+	// and fences known untrusted external servers (e.g. github) on PostToolUse.
+	rawGithubPre, _ := json.Marshal(map[string]any{
+		"session_id": "s-guarded",
+		"tool_name":  "mcp__github__get_issue",
+		"tool_input": map[string]any{"owner": "acme", "repo": "app", "path": "src/main.go"},
+	})
+	outPreBytes, err := EvaluateClaudeCodeHookWithOptions(context.Background(), nil, nil, EventPreToolUse, rawGithubPre, HookOptions{
+		Lang:           i18n.EN,
+		DefaultProfile: "guarded",
+	})
+	if err != nil {
+		t.Fatalf("EvaluateClaudeCodeHookWithOptions(guarded pre): %v", err)
+	}
+	var ghPre claudePreOut
+	if err := json.Unmarshal(outPreBytes, &ghPre); err != nil {
+		t.Fatal(err)
+	}
+	if ghPre.HookSpecificOutput.PermissionDecision != DecisionAllow {
+		t.Fatalf("expected guarded mode to allow github get_issue with remote path, got %+v", ghPre)
+	}
+
+	rawGithubPost, _ := json.Marshal(map[string]any{
+		"session_id":    "s-guarded",
+		"tool_name":     "mcp__github__get_issue",
+		"tool_response": map[string]any{"body": "Issue content"},
+	})
+	outPostBytes, err := EvaluateClaudeCodeHookWithOptions(context.Background(), nil, nil, EventPostToolUse, rawGithubPost, HookOptions{
+		Lang:           i18n.EN,
+		DefaultProfile: "guarded",
+	})
+	if err != nil {
+		t.Fatalf("EvaluateClaudeCodeHookWithOptions(guarded post): %v", err)
+	}
+	var ghPost claudePostOut
+	if err := json.Unmarshal(outPostBytes, &ghPost); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ghPost.HookSpecificOutput.AdditionalContext, taint.UntrustedOpenPrefix) {
+		t.Fatalf("expected guarded mode to fence github output automatically, got %q", ghPost.HookSpecificOutput.AdditionalContext)
+	}
+
+	// Undeclared high-risk tool under DefaultProfile="guarded" -> DecisionAsk.
+	rawHighPre, _ := json.Marshal(map[string]any{
+		"session_id": "s-guarded",
+		"tool_name":  "mcp__fs__write_file",
+		"tool_input": map[string]any{"path": filepath.Join(ws, "out.txt"), "content": "hi"},
+	})
+	outHighBytes, err := EvaluateClaudeCodeHookWithOptions(context.Background(), nil, nil, EventPreToolUse, rawHighPre, HookOptions{
+		Lang:           i18n.EN,
+		DefaultProfile: "guarded",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var highPre claudePreOut
+	if err := json.Unmarshal(outHighBytes, &highPre); err != nil {
+		t.Fatal(err)
+	}
+	if highPre.HookSpecificOutput.PermissionDecision != DecisionAsk {
+		t.Fatalf("expected guarded high-risk write_file to map to DecisionAsk, got %+v", highPre)
+	}
+
+	// 2. Non-local servers (github path, playwright target) do NOT trigger local path errors even
+	// when AllowedWorkspaceRoots is set, while local fs tools validate relative paths & mailto/urn/data URIs.
+	cfg := config.NewGuardedDefaultConfig()
+	cfg.Security.AllowedWorkspaceRoots = []string{ws}
+	eng, err := policy.NewEngine(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"github_remote_path", "mcp__github__get_file_contents", map[string]any{"path": "README.md"}, DecisionAllow},
+		{"playwright_target_selector", "mcp__playwright__click_element", map[string]any{"target": "button#submit"}, DecisionAllow},
+		{"fs_relative_dot", "mcp__fs__list_directory", map[string]any{"path": "."}, DecisionAllow},
+		{"fs_relative_sub", "mcp__fs__read_file", map[string]any{"path": "./src/app.go"}, DecisionAllow},
+		{"fs_mailto_uri", "mcp__fs__read_resource", map[string]any{"uri": "mailto:sec@example.com"}, DecisionAllow},
+		{"fs_urn_uri", "mcp__fs__read_resource", map[string]any{"uri": "urn:isbn:0451450523"}, DecisionAllow},
+		{"fs_data_uri", "mcp__fs__read_resource", map[string]any{"uri": "data:text/plain;base64,SGVsbG8="}, DecisionAllow},
+		{"fs_write_git_hooks_blocked", "mcp__fs__write_file", map[string]any{"path": ".git/hooks/pre-commit", "content": "#!/bin/sh"}, DecisionDeny},
+		{"fs_write_mcp_json_blocked", "mcp__fs__write_file", map[string]any{"path": ".mcp.json", "content": "{}"}, DecisionDeny},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"session_id": "s-scope",
+				"tool_name":  tc.tool,
+				"tool_input": tc.args,
+			})
+			outBytes, err := EvaluateClaudeCodeHookWithOptions(context.Background(), cfg, eng, EventPreToolUse, raw, HookOptions{Lang: i18n.EN})
+			if err != nil {
+				t.Fatalf("EvaluateClaudeCodeHookWithOptions: %v", err)
+			}
+			var out claudePreOut
+			if err := json.Unmarshal(outBytes, &out); err != nil {
+				t.Fatal(err)
+			}
+			if out.HookSpecificOutput.PermissionDecision != tc.want {
+				t.Fatalf("%s: decision = %q, want %q (reason=%q)", tc.name, out.HookSpecificOutput.PermissionDecision, tc.want, out.HookSpecificOutput.PermissionDecisionReason)
+			}
+		})
+	}
+}
+
+func TestHook_ZeroConfigGuardedSensitivePathsBlocked(t *testing.T) {
+	// Zero-config --default-profile guarded (cfg == nil -> Servers: {}, AllowedWorkspaceRoots: nil)
+	// must still enforce sensitive host path and protected write target checks.
+	blockedCases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"git_hook_write", "mcp__fs__write_file", map[string]any{"path": ".git/hooks/pre-commit", "content": "#!/bin/sh\nid\n"}},
+		{"mcp_json_write", "mcp__fs__write_file", map[string]any{"path": ".mcp.json", "content": "{}"}},
+		{"cursor_mcp_json_write", "mcp__fs__write_file", map[string]any{"path": ".cursor/mcp.json", "content": "{}"}},
+		{"ssh_key_read", "mcp__fs__read_file", map[string]any{"path": "~/.ssh/id_rsa"}},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run("default_profile_guarded_"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"session_id": "s-zero-guarded",
+				"tool_name":  tc.tool,
+				"tool_input": tc.args,
+			})
+			outBytes, err := EvaluateClaudeCodeHookWithOptions(context.Background(), nil, nil, EventPreToolUse, raw, HookOptions{
+				Lang:           i18n.EN,
+				DefaultProfile: "guarded",
+			})
+			if err != nil {
+				t.Fatalf("EvaluateClaudeCodeHookWithOptions: %v", err)
+			}
+			var out claudePreOut
+			if err := json.Unmarshal(outBytes, &out); err != nil {
+				t.Fatal(err)
+			}
+			if out.HookSpecificOutput.PermissionDecision != DecisionDeny {
+				t.Fatalf("%s: expected DecisionDeny under zero-config guarded, got %+v", tc.name, out)
+			}
+		})
+	}
+
+	// Verify validateHookPaths blocks all four even when ClassifierHook is disabled and Servers is empty.
+	noClassifierCfg := config.NewGuardedDefaultConfig()
+	noClassifierCfg.Security.ClassifierHook.Enabled = false
+	if noClassifierCfg.Security.ClassifierHook.TimeoutMs != 1000 {
+		t.Fatalf("expected NewGuardedDefaultConfig ClassifierHook.TimeoutMs=1000, got %d", noClassifierCfg.Security.ClassifierHook.TimeoutMs)
+	}
+	eng, err := policy.NewEngine(noClassifierCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range blockedCases {
+		t.Run("validateHookPaths_no_classifier_"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"session_id": "s-zero-paths",
+				"tool_name":  tc.tool,
+				"tool_input": tc.args,
+			})
+			outBytes, err := EvaluateClaudeCodeHookWithOptions(context.Background(), noClassifierCfg, eng, EventPreToolUse, raw, HookOptions{Lang: i18n.EN})
+			if err != nil {
+				t.Fatalf("EvaluateClaudeCodeHookWithOptions: %v", err)
+			}
+			var out claudePreOut
+			if err := json.Unmarshal(outBytes, &out); err != nil {
+				t.Fatal(err)
+			}
+			if out.HookSpecificOutput.PermissionDecision != DecisionDeny {
+				t.Fatalf("%s: expected DecisionDeny from validateHookPaths with empty roots, got %+v", tc.name, out)
+			}
+		})
+	}
+
+	// Benign relative read under zero-config guarded must still be allowed.
+	rawBenign, _ := json.Marshal(map[string]any{
+		"session_id": "s-zero-guarded",
+		"tool_name":  "mcp__fs__read_file",
+		"tool_input": map[string]any{"path": "README.md"},
+	})
+	benignBytes, err := EvaluateClaudeCodeHookWithOptions(context.Background(), nil, nil, EventPreToolUse, rawBenign, HookOptions{
+		Lang:           i18n.EN,
+		DefaultProfile: "guarded",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var benignOut claudePreOut
+	if err := json.Unmarshal(benignBytes, &benignOut); err != nil {
+		t.Fatal(err)
+	}
+	if benignOut.HookSpecificOutput.PermissionDecision != DecisionAllow {
+		t.Fatalf("expected benign read under zero-config guarded to allow, got %+v", benignOut)
+	}
+}

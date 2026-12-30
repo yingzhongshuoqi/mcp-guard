@@ -350,3 +350,75 @@ func TestLinux_V8VirtualReserve(t *testing.T) {
 		t.Fatalf("expected V8_RESERVE_OK, got stdout=%q stderr=%q", v8Out.String(), v8Err.String())
 	}
 }
+
+func TestLinux_IntraWorkspaceSymlinkAllowedVsEscapeAndDangling(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	roots := []string{ws}
+
+	realDir := filepath.Join(ws, "pnpm_store", "pkg")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "index.js"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	intraLink := filepath.Join(ws, "node_modules_pkg")
+	if err := os.Symlink(realDir, intraLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Strict PreForwardCheck still rejects intra-workspace symlink.
+	_, err := PreForwardCheck(roots, filepath.Join(intraLink, "index.js"))
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// AllowIntraWorkspaceSymlinks=true allows intra-workspace symlink target.
+	resolved, err := PreForwardCheckWithOptions(roots, filepath.Join(intraLink, "index.js"), PathCheckOptions{
+		AllowIntraWorkspaceSymlinks: true,
+	})
+	if err != nil {
+		t.Fatalf("expected intra-workspace symlink to pass when allowed: %v", err)
+	}
+	if !strings.Contains(resolved, "pnpm_store") {
+		t.Fatalf("expected canonical resolved path inside pnpm_store, got %q", resolved)
+	}
+
+	// Escaping symlink MUST STILL fail with -32015.
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(ws, "escape_link")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	_, err = PreForwardCheckWithOptions(roots, filepath.Join(escapeLink, "secret.txt"), PathCheckOptions{
+		AllowIntraWorkspaceSymlinks: true,
+	})
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// Dangling symlink MUST STILL fail with -32015.
+	danglingLink := filepath.Join(ws, "dangling_link")
+	if err := os.Symlink(filepath.Join(ws, "missing_target.txt"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	_, err = PreForwardCheckWithOptions(roots, danglingLink, PathCheckOptions{
+		AllowIntraWorkspaceSymlinks: true,
+	})
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// Symlink to .git/hooks MUST STILL fail when BlockSensitiveWrites=true.
+	gitHooks := filepath.Join(ws, ".git", "hooks")
+	if err := os.MkdirAll(gitHooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hookLink := filepath.Join(ws, "innocent_link")
+	if err := os.Symlink(gitHooks, hookLink); err != nil {
+		t.Fatal(err)
+	}
+	_, err = PreForwardCheckWithOptions(roots, filepath.Join(hookLink, "pre-commit"), PathCheckOptions{
+		AllowIntraWorkspaceSymlinks: true,
+		BlockSensitiveWrites:       true,
+	})
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+}

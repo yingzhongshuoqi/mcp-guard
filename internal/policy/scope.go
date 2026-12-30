@@ -70,16 +70,50 @@ func normalizeDriveLetter(p string) string {
 	return p
 }
 
-// ExtractPathFields extracts all declared path fields (supporting string and []string)
+// ExtractPathFields extracts all declared required path fields (supporting string and []string)
 // from a JSON object of tool arguments, sorted lexicographically by field name.
 // Empty string path values are rejected with -32015; missing or ill-typed fields
 // are rejected with -32012.
 func ExtractPathFields(pathArgFields []string, arguments json.RawMessage) (map[string][]string, error) {
-	if len(pathArgFields) == 0 {
+	return ExtractPathFieldsWithOptional(pathArgFields, nil, arguments)
+}
+
+// ExtractPathFieldsWithOptional extracts declared required and optional path fields
+// (supporting string and []string) from a JSON object of tool arguments, sorted
+// lexicographically by field name. Missing or null optional fields are omitted without error;
+// present optional fields are validated as strictly as required fields (-32015 on empty,
+// -32012 on invalid type).
+func ExtractPathFieldsWithOptional(requiredFields, optionalFields []string, arguments json.RawMessage) (map[string][]string, error) {
+	if len(requiredFields) == 0 && len(optionalFields) == 0 {
 		return map[string][]string{}, nil
 	}
 
-	sortedFields := append([]string(nil), pathArgFields...)
+	reqSet := make(map[string]bool, len(requiredFields))
+	fieldSet := make(map[string]struct{}, len(requiredFields)+len(optionalFields))
+	for _, f := range requiredFields {
+		if strings.TrimSpace(f) == "" {
+			return nil, &protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: "path_arg_fields contains an empty field name",
+			}
+		}
+		reqSet[f] = true
+		fieldSet[f] = struct{}{}
+	}
+	for _, f := range optionalFields {
+		if strings.TrimSpace(f) == "" {
+			return nil, &protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: "optional_path_arg_fields contains an empty field name",
+			}
+		}
+		fieldSet[f] = struct{}{}
+	}
+
+	sortedFields := make([]string, 0, len(fieldSet))
+	for f := range fieldSet {
+		sortedFields = append(sortedFields, f)
+	}
 	sort.Strings(sortedFields)
 
 	val, err := decodeArgumentsWithNumber(arguments)
@@ -99,18 +133,15 @@ func ExtractPathFields(pathArgFields []string, arguments json.RawMessage) (map[s
 
 	out := make(map[string][]string, len(sortedFields))
 	for _, field := range sortedFields {
-		if strings.TrimSpace(field) == "" {
-			return nil, &protocol.ProtocolError{
-				Code:    protocol.ErrPolicyDenied,
-				Message: "path_arg_fields contains an empty field name",
-			}
-		}
 		rawVal, exists := argsMap[field]
 		if !exists || rawVal == nil {
-			return nil, &protocol.ProtocolError{
-				Code:    protocol.ErrPolicyDenied,
-				Message: fmt.Sprintf("missing required path argument %q", field),
+			if reqSet[field] {
+				return nil, &protocol.ProtocolError{
+					Code:    protocol.ErrPolicyDenied,
+					Message: fmt.Sprintf("missing required path argument %q", field),
+				}
 			}
+			continue
 		}
 
 		switch typed := rawVal.(type) {

@@ -316,3 +316,92 @@ func TestStartProcess_PipesKillAndV8Compat(t *testing.T) {
 	}
 	_ = exitProc.Close()
 }
+
+func TestNormalizeWorkspaceRelativePath_AndSensitiveWriteBlocklist(t *testing.T) {
+	ws := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+
+	roots := []string{ws}
+
+	// Relative paths resolve against workspaceRoot or single allowedRoot.
+	dotResolved, err := NormalizeWorkspaceRelativePath(roots, "", ".")
+	if err != nil || filepath.Clean(dotResolved) != filepath.Clean(ws) {
+		t.Fatalf("NormalizeWorkspaceRelativePath('.') = (%q, %v), want %q", dotResolved, err, ws)
+	}
+	subResolved, err := NormalizeWorkspaceRelativePath(roots, ws, "./src/main.go")
+	if err != nil || subResolved != cleanPlatformPath(filepath.Join(ws, "src", "main.go")) {
+		t.Fatalf("NormalizeWorkspaceRelativePath('./src/main.go') = (%q, %v)", subResolved, err)
+	}
+
+	// '~' outside allowedRoots is rejected with -32015.
+	_, err = NormalizeWorkspaceRelativePath(roots, ws, "~/.ssh/id_rsa")
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// '~' inside allowedRoots when homeDir is allowed resolves cleanly (except sensitive dirs).
+	homeRoots := []string{homeDir}
+	okHome, err := NormalizeWorkspaceRelativePath(homeRoots, homeDir, "~/notes.txt")
+	if err != nil || okHome != cleanPlatformPath(filepath.Join(homeDir, "notes.txt")) {
+		t.Fatalf("NormalizeWorkspaceRelativePath('~/notes.txt') = (%q, %v)", okHome, err)
+	}
+	_, err = PreForwardCheckWithOptions(homeRoots, filepath.Join(homeDir, ".ssh", "id_rsa"), PathCheckOptions{})
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// Traversal '..' is always rejected with -32015.
+	for _, bad := range []string{"../secret.txt", `..\secret.txt`, "src/../../etc/passwd", `\\evil\share\x`} {
+		_, err := NormalizeWorkspaceRelativePath(roots, ws, bad)
+		assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+	}
+
+	// Protected write targets blocked when BlockSensitiveWrites=true.
+	protectedWrites := []string{
+		filepath.Join(ws, ".git", "hooks", "pre-commit"),
+		filepath.Join(ws, ".git", "config"),
+		filepath.Join(ws, ".mcp.json"),
+		filepath.Join(ws, ".cursor", "mcp.json"),
+		filepath.Join(ws, ".claude", "settings.json"),
+	}
+	for _, target := range protectedWrites {
+		_, err := PreForwardCheckWithOptions(roots, target, PathCheckOptions{BlockSensitiveWrites: true})
+		assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+	}
+
+	// Normal file inside workspace passes BlockSensitiveWrites=true.
+	okWrite := filepath.Join(ws, "src", "app.go")
+	if _, err := PreForwardCheckWithOptions(roots, okWrite, PathCheckOptions{BlockSensitiveWrites: true}); err != nil {
+		t.Fatalf("normal workspace file rejected by BlockSensitiveWrites: %v", err)
+	}
+}
+
+func TestResolveWindowsCmdWrapper_AndBatchValidation(t *testing.T) {
+	t.Setenv("COMSPEC", `C:\Windows\System32\cmd.exe`)
+
+	// Non-batch executable passes through untouched.
+	exe, args, isBatch, err := ResolveWindowsCmdWrapper(`C:\Program Files\nodejs\node.exe`, []string{"server.js"})
+	if err != nil || isBatch || exe != `C:\Program Files\nodejs\node.exe` || len(args) != 1 {
+		t.Fatalf("unexpected non-batch wrapper output: exe=%q args=%v isBatch=%v err=%v", exe, args, isBatch, err)
+	}
+
+	// .cmd / .bat wraps with COMSPEC /d /s /v:off /c and quotes metacharacters.
+	exe, args, isBatch, err = ResolveWindowsCmdWrapper(`C:\Program Files\nodejs\npx.cmd`, []string{"-y", "@org/pkg", "foo&bar"})
+	if err != nil || !isBatch || exe != `C:\Windows\System32\cmd.exe` {
+		t.Fatalf("unexpected .cmd wrapper output: exe=%q args=%v isBatch=%v err=%v", exe, args, isBatch, err)
+	}
+	if len(args) != 5 || args[0] != "/d" || args[1] != "/s" || args[2] != "/v:off" || args[3] != "/c" {
+		t.Fatalf("expected /d /s /v:off /c args, got %v", args)
+	}
+	if !strings.Contains(args[4], `"C:\Program Files\nodejs\npx.cmd"`) || !strings.Contains(args[4], `"foo&bar"`) {
+		t.Fatalf("expected quoted cmd and metachar arg in %q", args[4])
+	}
+
+	// CR, LF, NUL, ", %, and ! rejected.
+	for _, bad := range []string{"ok\r\ncalc", "ok\ncalc", "ok\x00calc", `ok"calc`, "%OS%", "!OS!"} {
+		if _, _, _, err := ResolveWindowsCmdWrapper(`C:\tools\run.bat`, []string{bad}); err == nil {
+			t.Fatalf("expected forbidden char %q in batch arg to be rejected", bad)
+		}
+		if _, _, _, err := ResolveWindowsCmdWrapper(`C:\tools\`+bad+`.cmd`, nil); err == nil {
+			t.Fatalf("expected forbidden char %q in batch cmd to be rejected", bad)
+		}
+	}
+}

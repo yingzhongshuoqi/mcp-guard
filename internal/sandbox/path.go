@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -222,4 +223,164 @@ func ValidateFileURI(allowedRoots []string, rawURI string) (cleanPath string, ma
 	}
 
 	return ValidateLocalPath(allowedRoots, decodedPath)
+}
+
+// NormalizeWorkspaceRelativePath normalizes "~", ".", "./...", and relative paths
+// against workspaceRoot (or the single unambiguous allowedRoot) and validates the
+// resulting path with ValidateLocalPath. Traversal (".."), UNC, device paths, ADS,
+// and "~" targets outside allowedRoots remain rejected with -32015.
+func NormalizeWorkspaceRelativePath(allowedRoots []string, workspaceRoot, rawPath string) (string, error) {
+	if len(allowedRoots) == 0 {
+		return "", pathErr("no allowed workspace roots configured")
+	}
+	if err := checkRawPathSyntax(rawPath); err != nil {
+		return "", err
+	}
+
+	candidate := rawPath
+	if candidate == "~" || strings.HasPrefix(candidate, "~/") || (runtime.GOOS == "windows" && strings.HasPrefix(candidate, `~\`)) {
+		home, herr := os.UserHomeDir()
+		if herr != nil || strings.TrimSpace(home) == "" {
+			return "", pathErr("cannot resolve user home directory for '~' path")
+		}
+		rest := ""
+		if len(candidate) > 2 {
+			rest = candidate[2:]
+		}
+		if rest == "" {
+			candidate = home
+		} else {
+			candidate = filepath.Join(home, rest)
+		}
+	} else if !filepath.IsAbs(candidate) && !hasDrivePrefix(candidate) {
+		base := strings.TrimSpace(workspaceRoot)
+		if base == "" {
+			var validRoots []string
+			for _, r := range allowedRoots {
+				if strings.TrimSpace(r) != "" && !hasControlOrInvalidUTF8(r) {
+					validRoots = append(validRoots, r)
+				}
+			}
+			if len(validRoots) == 1 {
+				base = validRoots[0]
+			} else if len(validRoots) > 1 {
+				return "", pathErr("relative path requires workspace_root when multiple allowed workspace roots are configured")
+			} else {
+				return "", pathErr("no allowed workspace roots configured")
+			}
+		}
+		candidate = filepath.Join(base, candidate)
+	}
+
+	cleanPath, _, err := ValidateLocalPath(allowedRoots, candidate)
+	if err != nil {
+		return "", err
+	}
+	return cleanPath, nil
+}
+
+// CheckSensitiveHostPath rejects host credential directories and OS auth files
+// (~/.ssh, ~/.aws, ~/.gnupg, /etc/shadow, /etc/passwd, Windows SAM/Credentials)
+// regardless of configured workspace roots.
+func CheckSensitiveHostPath(rawPath string) error {
+	if strings.TrimSpace(rawPath) == "" {
+		return nil
+	}
+	slash := strings.ToLower(filepath.ToSlash(cleanPlatformPath(rawPath)))
+	if hasPathSegments(slash, ".ssh") ||
+		hasPathSegments(slash, ".aws") ||
+		hasPathSegments(slash, ".gnupg") {
+		return pathErr(fmt.Sprintf("access to sensitive credential directory in %q is forbidden", rawPath))
+	}
+
+	switch slash {
+	case "/etc/shadow", "/etc/passwd", "/etc/sudoers", "/etc/master.passwd":
+		return pathErr(fmt.Sprintf("access to sensitive host file %q is forbidden", rawPath))
+	}
+
+	// Windows SAM / SYSTEM / SECURITY hives and Credential Manager stores.
+	noDrive := slash
+	if len(noDrive) >= 2 && noDrive[1] == ':' {
+		noDrive = noDrive[2:]
+	}
+	if noDrive == "/windows/system32/config/sam" ||
+		noDrive == "/windows/system32/config/system" ||
+		noDrive == "/windows/system32/config/security" ||
+		strings.Contains(noDrive, "/appdata/local/microsoft/credentials") ||
+		strings.Contains(noDrive, "/appdata/roaming/microsoft/credentials") {
+		return pathErr(fmt.Sprintf("access to sensitive Windows credential store %q is forbidden", rawPath))
+	}
+	return nil
+}
+
+// CheckSensitiveWriteTarget rejects writes/edits/moves to sensitive host paths
+// and protected repository/agent configuration files (.git/hooks/*, .git/config,
+// .mcp.json, .cursor/mcp.json, .claude/settings.json).
+func CheckSensitiveWriteTarget(rawPath string) error {
+	if err := CheckSensitiveHostPath(rawPath); err != nil {
+		return err
+	}
+	if strings.TrimSpace(rawPath) == "" {
+		return nil
+	}
+	slash := strings.ToLower(filepath.ToSlash(cleanPlatformPath(rawPath)))
+	if hasPathSegments(slash, ".git", "hooks") ||
+		hasPathSuffixSegments(slash, ".git", "config") ||
+		hasPathSuffixSegments(slash, ".mcp.json") ||
+		hasPathSuffixSegments(slash, ".cursor", "mcp.json") ||
+		hasPathSuffixSegments(slash, ".claude", "settings.json") {
+		return pathErr(fmt.Sprintf("write to protected configuration/hook path %q is blocked", rawPath))
+	}
+	return nil
+}
+
+func splitLowerSlashSegments(slashPath string) []string {
+	parts := strings.Split(slashPath, "/")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" && p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func hasPathSegments(slashPath string, seq ...string) bool {
+	if len(seq) == 0 {
+		return false
+	}
+	segs := splitLowerSlashSegments(slashPath)
+	if len(segs) < len(seq) {
+		return false
+	}
+	for i := 0; i <= len(segs)-len(seq); i++ {
+		matched := true
+		for j := range seq {
+			if segs[i+j] != seq[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPathSuffixSegments(slashPath string, seq ...string) bool {
+	if len(seq) == 0 {
+		return false
+	}
+	segs := splitLowerSlashSegments(slashPath)
+	if len(segs) < len(seq) {
+		return false
+	}
+	off := len(segs) - len(seq)
+	for j := range seq {
+		if segs[off+j] != seq[j] {
+			return false
+		}
+	}
+	return true
 }

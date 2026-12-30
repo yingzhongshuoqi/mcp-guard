@@ -12,11 +12,24 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+// ConfigureNoWindowCmd configures cmd on Windows to suppress any console window popup.
+func ConfigureNoWindowCmd(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+}
 
 const (
 	disableMaxPrivilegeFlag uint32 = 0x1
@@ -317,12 +330,30 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 	siEx.StartupInfo.StdErr = childStderrH
 	siEx.ProcThreadAttributeList = attrList.List()
 
-	app16, err := windows.UTF16PtrFromString(resolvedCmd)
+	appPath := resolvedCmd
+	var cmdLineStr string
+	if IsWindowsBatchFile(resolvedCmd) {
+		comspec, _, _, werr := ResolveWindowsCmdWrapper(resolvedCmd, opts.Args)
+		if werr != nil {
+			closeAllPipes()
+			return nil, werr
+		}
+		batchLine, berr := ComposeWindowsBatchCommandLine(comspec, resolvedCmd, opts.Args)
+		if berr != nil {
+			closeAllPipes()
+			return nil, berr
+		}
+		appPath = comspec
+		cmdLineStr = batchLine
+	} else {
+		cmdLineStr = windows.ComposeCommandLine(append([]string{resolvedCmd}, opts.Args...))
+	}
+
+	app16, err := windows.UTF16PtrFromString(appPath)
 	if err != nil {
 		closeAllPipes()
 		return nil, err
 	}
-	cmdLineStr := windows.ComposeCommandLine(append([]string{resolvedCmd}, opts.Args...))
 	cmdLine16, err := windows.UTF16PtrFromString(cmdLineStr)
 	if err != nil {
 		closeAllPipes()

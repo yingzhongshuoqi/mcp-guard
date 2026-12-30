@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -113,22 +115,49 @@ var commonPathKeys = map[string]struct{}{
 
 var nonFileSchemePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
 
+// HookOptions configures language and fallback default posture for hook evaluation.
+type HookOptions struct {
+	Lang           i18n.Lang
+	DefaultProfile string // "" | "guarded" | "strict" | "observe"
+}
+
+// ResolveHookConfig returns cfg if non-nil, or constructs a default config matching
+// defaultProfile ("guarded", "observe", or strict DefaultConfig).
+func ResolveHookConfig(cfg *config.Config, defaultProfile string) *config.Config {
+	if cfg != nil {
+		return cfg
+	}
+	switch strings.ToLower(strings.TrimSpace(defaultProfile)) {
+	case "guarded":
+		return config.NewGuardedDefaultConfig()
+	case "observe":
+		c := config.NewGuardedDefaultConfig()
+		c.Security.Profile = "observe"
+		return c
+	default:
+		return config.DefaultConfig()
+	}
+}
+
 // EvaluateClaudeCodeHook evaluates a Claude Code hook payload (PreToolUse or PostToolUse)
 // and returns pure single-line JSON matching Claude Code's hook schema (defaulting to English).
 func EvaluateClaudeCodeHook(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte) ([]byte, error) {
-	return EvaluateClaudeCodeHookWithLang(ctx, cfg, engine, eventName, rawJSON, i18n.EN)
+	return EvaluateClaudeCodeHookWithOptions(ctx, cfg, engine, eventName, rawJSON, HookOptions{Lang: i18n.EN})
 }
 
 // EvaluateClaudeCodeHookWithLang evaluates a Claude Code hook payload (PreToolUse or PostToolUse)
 // using lang for human-readable reason/warning strings while preserving JSON schema and fence tags.
 func EvaluateClaudeCodeHookWithLang(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte, lang i18n.Lang) ([]byte, error) {
+	return EvaluateClaudeCodeHookWithOptions(ctx, cfg, engine, eventName, rawJSON, HookOptions{Lang: lang})
+}
+
+// EvaluateClaudeCodeHookWithOptions evaluates a Claude Code hook payload using HookOptions.
+func EvaluateClaudeCodeHookWithOptions(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte, opts HookOptions) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if cfg == nil {
-		cfg = config.DefaultConfig()
-	}
-	lang = normalizeHookLang(lang)
+	cfg = ResolveHookConfig(cfg, opts.DefaultProfile)
+	lang := normalizeHookLang(opts.Lang)
 
 	payload, err := decodeHookPayloadObject(rawJSON)
 	if err != nil {
@@ -215,19 +244,22 @@ func EvaluateClaudeCodeHookWithLang(ctx context.Context, cfg *config.Config, eng
 // EvaluateCursorHook evaluates a Cursor hook payload (beforeMCPExecution or afterMCPExecution)
 // and returns pure single-line JSON matching Cursor's hook schema (defaulting to English).
 func EvaluateCursorHook(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte) ([]byte, error) {
-	return EvaluateCursorHookWithLang(ctx, cfg, engine, eventName, rawJSON, i18n.EN)
+	return EvaluateCursorHookWithOptions(ctx, cfg, engine, eventName, rawJSON, HookOptions{Lang: i18n.EN})
 }
 
 // EvaluateCursorHookWithLang evaluates a Cursor hook payload (beforeMCPExecution or afterMCPExecution)
 // using lang for human-readable user_message/agent_message strings while preserving JSON schema and fence tags.
 func EvaluateCursorHookWithLang(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte, lang i18n.Lang) ([]byte, error) {
+	return EvaluateCursorHookWithOptions(ctx, cfg, engine, eventName, rawJSON, HookOptions{Lang: lang})
+}
+
+// EvaluateCursorHookWithOptions evaluates a Cursor hook payload using HookOptions.
+func EvaluateCursorHookWithOptions(ctx context.Context, cfg *config.Config, engine *policy.Engine, eventName string, rawJSON []byte, opts HookOptions) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if cfg == nil {
-		cfg = config.DefaultConfig()
-	}
-	lang = normalizeHookLang(lang)
+	cfg = ResolveHookConfig(cfg, opts.DefaultProfile)
+	lang := normalizeHookLang(opts.Lang)
 
 	payload, err := decodeHookPayloadObject(rawJSON)
 	if err != nil {
@@ -474,14 +506,22 @@ func evaluatePreExecution(
 			}
 		}
 		if cHook != nil {
-			outcome := policy.EvaluateClassifier(ctx, cHook, cfg.Security.ClassifierHook.TimeoutMs, policy.ClassifyInput{
-				ServerID:  serverID,
-				SessionID: sessionID,
-				ToolName:  rawToolName,
-				RiskLevel: evalRes.RiskLevel,
-				Tags:      append([]string(nil), evalRes.Tags...),
-				Arguments: toolInputRaw,
-			})
+			var toolCfgPtr *config.AllowToolConfig
+			if engine != nil {
+				if tc, ok := engine.AllowToolConfig(serverID, rawToolName); ok {
+					toolCfgPtr = &tc
+				}
+			}
+			outcome := policy.EvaluateClassifierWithTool(ctx, cHook, cfg.Security.ClassifierHook.TimeoutMs, policy.ClassifyInput{
+				ServerID:      serverID,
+				SessionID:     sessionID,
+				ToolName:      rawToolName,
+				RiskLevel:     evalRes.RiskLevel,
+				Tags:          append([]string(nil), evalRes.Tags...),
+				Arguments:     toolInputRaw,
+				FieldRoles:    evalRes.FieldRoles,
+				SuppressRules: append([]string(nil), evalRes.SuppressRules...),
+			}, toolCfgPtr)
 			if !outcome.Allowed {
 				if outcome.EscalateToHITL {
 					trimmedReason := strings.TrimSpace(outcome.Reason)
@@ -616,19 +656,27 @@ func validateHookPaths(cfg *config.Config, evalRes *policy.EvalResult, toolInput
 		workspaceRoots = cfg.Security.AllowedWorkspaceRoots
 	}
 
+	var serverID, rawToolName string
+	var srv config.ServerConfig
+	if evalRes != nil {
+		serverID = evalRes.ServerID
+		rawToolName = evalRes.ToolName
+	}
+	if cfg != nil && cfg.Servers != nil && serverID != "" {
+		srv = cfg.Servers[serverID]
+	}
+	if len(workspaceRoots) == 0 && strings.TrimSpace(srv.WorkspaceRoot) != "" {
+		workspaceRoots = []string{srv.WorkspaceRoot}
+	}
+
 	candidateRoots := prefixRoots
 	if len(candidateRoots) == 0 {
 		candidateRoots = workspaceRoots
 	}
+	isWrite := isHookWriteTool(evalRes, rawToolName)
 
-	if evalRes != nil && len(evalRes.PathArgFields) > 0 {
-		if len(candidateRoots) == 0 {
-			return &protocol.ProtocolError{
-				Code:    protocol.ErrPathTraversalOrSymlink,
-				Message: "no allowed_workspace_roots configured for path-scoped tool",
-			}
-		}
-		extracted, err := policy.ExtractPathFields(evalRes.PathArgFields, toolInputRaw)
+	if evalRes != nil && (len(evalRes.PathArgFields) > 0 || len(evalRes.OptionalPathArgFields) > 0) {
+		extracted, err := policy.ExtractPathFieldsWithOptional(evalRes.PathArgFields, evalRes.OptionalPathArgFields, toolInputRaw)
 		if err != nil {
 			return err
 		}
@@ -637,13 +685,34 @@ func validateHookPaths(cfg *config.Config, evalRes *policy.EvalResult, toolInput
 			fields = append(fields, k)
 		}
 		sort.Strings(fields)
+		if len(candidateRoots) == 0 {
+			for _, field := range fields {
+				for _, rawPath := range extracted[field] {
+					if err := checkSensitivePathWithoutRoots(rawPath, isWrite); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if len(evalRes.PathArgFields) > 0 && len(candidateRoots) == 0 {
+			return &protocol.ProtocolError{
+				Code:    protocol.ErrPathTraversalOrSymlink,
+				Message: "no allowed_workspace_roots configured for path-scoped tool",
+			}
+		}
+		if len(extracted) > 0 && len(candidateRoots) == 0 {
+			return &protocol.ProtocolError{
+				Code:    protocol.ErrPathTraversalOrSymlink,
+				Message: "no allowed_workspace_roots configured for path-scoped tool",
+			}
+		}
 		for _, field := range fields {
 			for _, rawPath := range extracted[field] {
-				if err := validateSinglePath(candidateRoots, rawPath); err != nil {
+				if err := validateSinglePath(cfg, srv, candidateRoots, rawPath, isWrite); err != nil {
 					return err
 				}
 				if len(prefixRoots) > 0 && len(workspaceRoots) > 0 {
-					if err := validateSinglePath(workspaceRoots, rawPath); err != nil {
+					if err := validateSinglePath(cfg, srv, workspaceRoots, rawPath, isWrite); err != nil {
 						return err
 					}
 				}
@@ -652,12 +721,15 @@ func validateHookPaths(cfg *config.Config, evalRes *policy.EvalResult, toolInput
 		return nil
 	}
 
-	if len(candidateRoots) == 0 {
+	if !shouldScanCommonPathKeys(cfg, serverID) {
 		return nil
 	}
 
 	val, err := decodeJSONValueWithNumber(toolInputRaw)
 	if err != nil {
+		if len(candidateRoots) == 0 {
+			return nil
+		}
 		return &protocol.ProtocolError{
 			Code:    protocol.ErrPolicyDenied,
 			Message: fmt.Sprintf("invalid tool_input JSON: %v", err),
@@ -684,6 +756,15 @@ func validateHookPaths(cfg *config.Config, evalRes *policy.EvalResult, toolInput
 		isURIKey := strings.EqualFold(strings.TrimSpace(k), "uri")
 		switch tv := rawVal.(type) {
 		case string:
+			if len(candidateRoots) == 0 {
+				if isNonFileURLScheme(tv) {
+					continue
+				}
+				if err := checkSensitivePathWithoutRoots(tv, isWrite); err != nil {
+					return err
+				}
+				continue
+			}
 			if strings.TrimSpace(tv) == "" {
 				return &protocol.ProtocolError{
 					Code:    protocol.ErrPathTraversalOrSymlink,
@@ -693,11 +774,11 @@ func validateHookPaths(cfg *config.Config, evalRes *policy.EvalResult, toolInput
 			if isURIKey && isNonFileURLScheme(tv) {
 				continue
 			}
-			if err := validateSinglePath(candidateRoots, tv); err != nil {
+			if err := validateSinglePath(cfg, srv, candidateRoots, tv, isWrite); err != nil {
 				return err
 			}
 			if len(prefixRoots) > 0 && len(workspaceRoots) > 0 {
-				if err := validateSinglePath(workspaceRoots, tv); err != nil {
+				if err := validateSinglePath(cfg, srv, workspaceRoots, tv, isWrite); err != nil {
 					return err
 				}
 			}
@@ -705,6 +786,15 @@ func validateHookPaths(cfg *config.Config, evalRes *policy.EvalResult, toolInput
 			for idx, elem := range tv {
 				s, isStr := elem.(string)
 				if !isStr {
+					continue
+				}
+				if len(candidateRoots) == 0 {
+					if isNonFileURLScheme(s) {
+						continue
+					}
+					if err := checkSensitivePathWithoutRoots(s, isWrite); err != nil {
+						return err
+					}
 					continue
 				}
 				if strings.TrimSpace(s) == "" {
@@ -716,11 +806,11 @@ func validateHookPaths(cfg *config.Config, evalRes *policy.EvalResult, toolInput
 				if isURIKey && isNonFileURLScheme(s) {
 					continue
 				}
-				if err := validateSinglePath(candidateRoots, s); err != nil {
+				if err := validateSinglePath(cfg, srv, candidateRoots, s, isWrite); err != nil {
 					return err
 				}
 				if len(prefixRoots) > 0 && len(workspaceRoots) > 0 {
-					if err := validateSinglePath(workspaceRoots, s); err != nil {
+					if err := validateSinglePath(cfg, srv, workspaceRoots, s, isWrite); err != nil {
 						return err
 					}
 				}
@@ -730,31 +820,120 @@ func validateHookPaths(cfg *config.Config, evalRes *policy.EvalResult, toolInput
 	return nil
 }
 
-func isNonFileURLScheme(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if !nonFileSchemePattern.MatchString(trimmed) {
-		return false
+func checkSensitivePathWithoutRoots(rawPath string, isWrite bool) error {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || isNonFileURLScheme(trimmed) {
+		return nil
 	}
-	return !strings.HasPrefix(strings.ToLower(trimmed), "file://")
+	if err := sandbox.CheckSensitiveHostPath(trimmed); err != nil {
+		return err
+	}
+	if isWrite {
+		if err := sandbox.CheckSensitiveWriteTarget(trimmed); err != nil {
+			return err
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			escaped := u.EscapedPath()
+			if escaped == "" {
+				escaped = u.Path
+			}
+			if decoded, uerr := url.PathUnescape(escaped); uerr == nil && decoded != "" {
+				if err := sandbox.CheckSensitiveHostPath(decoded); err != nil {
+					return err
+				}
+				if isWrite {
+					if err := sandbox.CheckSensitiveWriteTarget(decoded); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
-func validateSinglePath(roots []string, rawPath string) error {
+func shouldScanCommonPathKeys(cfg *config.Config, serverID string) bool {
+	if strings.TrimSpace(serverID) == "" {
+		return true
+	}
+	var srv config.ServerConfig
+	if cfg != nil && cfg.Servers != nil {
+		srv = cfg.Servers[serverID]
+	}
+	return config.IsLocalResourceServer(serverID, srv)
+}
+
+func isHookWriteTool(evalRes *policy.EvalResult, rawToolName string) bool {
+	if evalRes != nil {
+		for _, tag := range evalRes.Tags {
+			switch strings.ToLower(strings.TrimSpace(tag)) {
+			case "write_fs", "filesystem_write", "git_write", "external_write":
+				return true
+			}
+		}
+	}
+	lower := strings.ToLower(rawToolName)
+	for _, tok := range []string{"write", "edit", "patch", "delete", "remove", "mkdir", "rename", "move", "copy", "chmod", "chown", "create", "put", "append"} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonFileURLScheme(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "file://") || strings.HasPrefix(lower, "file:") {
+		return false
+	}
+	if nonFileSchemePattern.MatchString(trimmed) {
+		return true
+	}
+	return strings.HasPrefix(lower, "mailto:") ||
+		strings.HasPrefix(lower, "urn:") ||
+		strings.HasPrefix(lower, "data:")
+}
+
+func validateSinglePath(cfg *config.Config, srv config.ServerConfig, roots []string, rawPath string, isWrite bool) error {
 	var (
 		cleanPath   string
 		matchedRoot string
 		err         error
 	)
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawPath)), "file://") {
+	trimmed := strings.TrimSpace(rawPath)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "file://") {
 		cleanPath, matchedRoot, err = sandbox.ValidateFileURI(roots, rawPath)
+	} else if cfg != nil && (cfg.EffectiveProfile() == "guarded" || cfg.EffectiveProfile() == "observe") &&
+		(!filepath.IsAbs(rawPath) || strings.HasPrefix(rawPath, "~")) {
+		cleanPath, err = sandbox.NormalizeWorkspaceRelativePath(roots, srv.WorkspaceRoot, rawPath)
+		if err == nil {
+			_, matchedRoot, err = sandbox.ValidateLocalPath(roots, cleanPath)
+		}
 	} else {
 		cleanPath, matchedRoot, err = sandbox.ValidateLocalPath(roots, rawPath)
 	}
 	if err != nil {
 		return err
 	}
+	if err := sandbox.CheckSensitiveHostPath(cleanPath); err != nil {
+		return err
+	}
+	if isWrite {
+		if err := sandbox.CheckSensitiveWriteTarget(cleanPath); err != nil {
+			return err
+		}
+	}
 	if matchedRoot != "" {
 		if fi, serr := os.Stat(matchedRoot); serr == nil && fi.IsDir() {
-			if _, perr := sandbox.PreForwardCheck(roots, cleanPath); perr != nil {
+			opts := sandbox.PathCheckOptions{
+				AllowIntraWorkspaceSymlinks: cfg != nil && cfg.EffectiveAllowIntraWorkspaceSymlinks(),
+				BlockSensitiveWrites:       isWrite,
+			}
+			if _, perr := sandbox.PreForwardCheckWithOptions(roots, cleanPath, opts); perr != nil {
 				return perr
 			}
 		}
@@ -955,6 +1134,10 @@ func isServerOrToolUntrusted(cfg *config.Config, serverID, rawToolName string) b
 	}
 	srv, ok := cfg.Servers[serverID]
 	if !ok {
+		profile := cfg.EffectiveProfile()
+		if profile == "guarded" || profile == "observe" || strings.EqualFold(cfg.Security.DefaultAction, config.DefaultActionAllow) {
+			return config.IsKnownUntrustedExternalServer(serverID)
+		}
 		return false
 	}
 	if srv.UntrustedSource {
@@ -968,6 +1151,9 @@ func isServerOrToolUntrusted(cfg *config.Config, serverID, rawToolName string) b
 				}
 			}
 		}
+	}
+	if cfg.EffectiveProfile() == "guarded" && !srv.UntrustedSourceSet && config.IsKnownUntrustedExternalServer(serverID) {
+		return true
 	}
 	return false
 }
