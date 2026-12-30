@@ -353,11 +353,12 @@ func renderYAML(presets []string, mode, workspace string, isZH bool) string {
 	fmt.Fprintf(&b, "    timeout_ms: %d\n", config.DefaultClassifierTimeoutMs)
 	b.WriteString("  taint_policy:\n")
 	b.WriteString("    block_tags_when_tainted:\n")
-	b.WriteString("      - \"shell\"\n")
-	b.WriteString("      - \"network_egress\"\n")
+	b.WriteString("      - \"shell_exec\"\n")
 	b.WriteString("    require_hitl_tags_when_tainted:\n")
-	b.WriteString("      - \"filesystem_write\"\n")
-	b.WriteString("      - \"git_write\"\n\n")
+	b.WriteString("      - \"write_fs\"\n")
+	b.WriteString("      - \"git_write\"\n")
+	b.WriteString("      - \"network_egress\"\n")
+	b.WriteString("      - \"external_write\"\n\n")
 
 	b.WriteString("observability:\n")
 	fmt.Fprintf(&b, "  sqlite_path: %s\n", strconv.Quote(config.DefaultSQLitePath))
@@ -418,7 +419,7 @@ func renderFilesystemServer(b *strings.Builder, tofu bool, workspace, fileURI st
 
 	b.WriteString("      - name: \"write_file\"\n")
 	b.WriteString("        risk_level: \"high\"\n")
-	b.WriteString("        tags: [\"filesystem_write\"]\n")
+	b.WriteString("        tags: [\"write_fs\"]\n")
 	b.WriteString("        require_hitl: true\n")
 	b.WriteString("        path_arg_fields: [\"path\"]\n")
 	fmt.Fprintf(b, "        path_prefixes: [%s]\n", wsQuoted)
@@ -426,7 +427,7 @@ func renderFilesystemServer(b *strings.Builder, tofu bool, workspace, fileURI st
 
 	b.WriteString("      - name: \"edit_file\"\n")
 	b.WriteString("        risk_level: \"high\"\n")
-	b.WriteString("        tags: [\"filesystem_write\", \"write_fs\"]\n")
+	b.WriteString("        tags: [\"write_fs\"]\n")
 	b.WriteString("        require_hitl: true\n")
 	b.WriteString("        path_arg_fields: [\"path\"]\n")
 	fmt.Fprintf(b, "        path_prefixes: [%s]\n", wsQuoted)
@@ -504,10 +505,12 @@ func renderGitHubServer(b *strings.Builder, tofu bool) {
 	b.WriteString("    reverse_requests:\n")
 	b.WriteString("      sampling: \"deny\"\n")
 	b.WriteString("      elicitation: \"deny\"\n")
-	b.WriteString("    # Resolves from host env var at runtime and registers value for outbound redaction (never hardcode plaintext)\n")
-	b.WriteString("    injected_secrets:\n")
-	b.WriteString("      GITHUB_TOKEN: \"env:GITHUB_TOKEN\"\n")
-	b.WriteString("    auth_bearer_secret: \"GITHUB_TOKEN\"\n")
+	b.WriteString("    # Enables OAuth 2.1 401 discovery by forwarding client Authorization headers\n")
+	b.WriteString("    forward_client_auth: true\n")
+	b.WriteString("    # Optional PAT mode (uncomment to inject a host PAT instead of OAuth 401 discovery):\n")
+	b.WriteString("    # injected_secrets:\n")
+	b.WriteString("    #   GITHUB_TOKEN: \"env:GITHUB_TOKEN\"\n")
+	b.WriteString("    # auth_bearer_secret: \"GITHUB_TOKEN\"\n")
 	b.WriteString("    allow_tools:\n")
 
 	writeReadTool := func(name string) {
@@ -527,7 +530,7 @@ func renderGitHubServer(b *strings.Builder, tofu bool) {
 
 	b.WriteString("      - name: \"create_issue_comment\"\n")
 	b.WriteString("        risk_level: \"high\"\n")
-	b.WriteString("        tags: [\"github_write\", \"network_egress\"]\n")
+	b.WriteString("        tags: [\"external_write\", \"network_egress\"]\n")
 	b.WriteString("        require_hitl: true\n")
 }
 
@@ -720,11 +723,11 @@ func renderNextSteps(presets []string, mode, configPath string, isZH bool) strin
 
 	if hasGitHub {
 		if isZH {
-			fmt.Fprintf(&b, "  %d. 在终端导出 GITHUB_TOKEN（严禁在 YAML 中写明文），然后启动控制面守护进程：\n", step)
+			fmt.Fprintf(&b, "  %d. 启动控制面守护进程（GitHub 默认支持 OAuth 401 自动发现；若使用 PAT 模式请先导出 GITHUB_TOKEN）：\n", step)
 			fmt.Fprintf(&b, "     mcp-guard daemon --config %s\n", quoteShellArg(configPath))
 			fmt.Fprintf(&b, "     （或单独启动 Streamable HTTP 代理：mcp-guard proxy --config %s）\n", quoteShellArg(configPath))
 		} else {
-			fmt.Fprintf(&b, "  %d. Export GITHUB_TOKEN in your shell (never hardcode plaintext in YAML), then start the daemon:\n", step)
+			fmt.Fprintf(&b, "  %d. Start the daemon (GitHub supports OAuth 401 discovery by default; export GITHUB_TOKEN only for PAT mode):\n", step)
 			fmt.Fprintf(&b, "     mcp-guard daemon --config %s\n", quoteShellArg(configPath))
 			fmt.Fprintf(&b, "     (Or run standalone HTTP proxy: mcp-guard proxy --config %s)\n", quoteShellArg(configPath))
 		}

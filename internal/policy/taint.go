@@ -61,6 +61,21 @@ func ActiveTaintNames(t TaintState) []string {
 	return out
 }
 
+// canonicalRiskTag normalizes risk tags and maps deprecated aliases
+// ("shell" -> "shell_exec", "filesystem_write" -> "write_fs") so legacy
+// policies and tool annotations remain bidirectionally compatible.
+func canonicalRiskTag(tag string) string {
+	trimmed := strings.TrimSpace(tag)
+	switch {
+	case strings.EqualFold(trimmed, "shell"):
+		return "shell_exec"
+	case strings.EqualFold(trimmed, "filesystem_write"):
+		return "write_fs"
+	default:
+		return strings.ToLower(trimmed)
+	}
+}
+
 // EvaluateTaintForTool evaluates taint policy rules for an allowed tool call.
 // When tainted:
 //   - Any tag matching taintPolicy.BlockTagsWhenTainted fails closed with -32016.
@@ -77,18 +92,19 @@ func EvaluateTaintForTool(taint TaintState, taintPolicy config.TaintPolicyConfig
 
 	tagSet := make(map[string]struct{}, len(evalRes.Tags))
 	for _, tag := range evalRes.Tags {
-		trimmed := strings.TrimSpace(tag)
-		if trimmed != "" {
-			tagSet[trimmed] = struct{}{}
+		norm := canonicalRiskTag(tag)
+		if norm != "" {
+			tagSet[norm] = struct{}{}
 		}
 	}
 
 	for _, blocked := range taintPolicy.BlockTagsWhenTainted {
 		trimmed := strings.TrimSpace(blocked)
-		if trimmed == "" {
+		norm := canonicalRiskTag(trimmed)
+		if norm == "" {
 			continue
 		}
-		if _, ok := tagSet[trimmed]; ok {
+		if _, ok := tagSet[norm]; ok {
 			return false, &protocol.ProtocolError{
 				Code:    protocol.ErrTaintFlowBlocked,
 				Message: fmt.Sprintf("taint flow blocked: tool %q carries blocked tag %q while session is tainted", evalRes.ToolName, trimmed),
@@ -97,11 +113,11 @@ func EvaluateTaintForTool(taint TaintState, taintPolicy config.TaintPolicyConfig
 	}
 
 	for _, reqTag := range taintPolicy.RequireHitlTagsWhenTainted {
-		trimmed := strings.TrimSpace(reqTag)
-		if trimmed == "" {
+		norm := canonicalRiskTag(reqTag)
+		if norm == "" {
 			continue
 		}
-		if _, ok := tagSet[trimmed]; ok {
+		if _, ok := tagSet[norm]; ok {
 			requireFreshHITL = true
 			break
 		}

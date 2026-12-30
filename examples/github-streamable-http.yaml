@@ -5,16 +5,18 @@
 # 核心防线说明：
 #   1. untrusted_source: true —— 任何来自 GitHub Issue/PR/代码评论的响应都会：
 #      - 在返回 Agent 前自动包裹 [MCP_UNTRUSTED_DATA] 围栏并转义闭合标签变体；
-#      - 同步推进会话污点状态（TAINT_UNTRUSTED_EXTERNAL），阻断后续高危外发/Shell 工具（-32016）；
+#      - 同步推进会话污点状态（TAINT_UNTRUSTED_EXTERNAL），阻断后续 Shell 工具（-32016），
+#        并将文件写入、Git 写入与外部外发转为受控单次 HITL 审批；
 #      - 自动失效并禁用多期 HITL 租约（scoped_leases）。
 #   2. allow_private_upstream: false —— 在 URL 预检与 Dialer Control 阶段阻断私网/环回/云元数据 SSRF（-32017）。
-#   3. injected_secrets —— 由网关托管敏感 Token，并在所有出站结果/错误/SSE 中自动脱敏为 [REDACTED_BY_MCP_GUARD]。
+#   3. forward_client_auth: true —— 默认透传客户端 Authorization 头并保留 OAuth 2.1 401 自动发现流；
+#      若需由网关托管 PAT，可取消下方 optional PAT 注释并导出宿主环境变量 GITHUB_TOKEN。
 #
 # 使用方式：
-#   1. 将下方 GITHUB_TOKEN 占位值替换为最小权限 Fine-grained PAT（切勿将真实密钥提交到 Git 仓库）。
-#   2. 启动控制面或独立代理：`mcp-guard daemon --config ./examples/github-streamable-http.yaml`
+#   1. 启动控制面或独立代理：`mcp-guard daemon --config ./examples/github-streamable-http.yaml`
 #      （或 `mcp-guard proxy --config ./examples/github-streamable-http.yaml --listen 127.0.0.1:8788`）。
-#   3. 将客户端 Streamable HTTP URL 指向 `http://127.0.0.1:8787/mcp/github`。
+#   2. 将客户端 Streamable HTTP URL 指向 `http://127.0.0.1:8787/mcp/github`。
+#   3. （可选 PAT 模式）若不使用 OAuth 401，请取消下方注释并在终端导出 `GITHUB_TOKEN`。
 
 version: 1
 
@@ -33,13 +35,14 @@ security:
   allowed_workspace_roots:
     - "/path/to/workspace"
   taint_policy:
-    # 会话读取了 GitHub 不可信外部内容后，直接阻断带 shell 或 network_egress 标签的调用（-32016）
+    # 会话读取了 GitHub 不可信外部内容后，直接阻断带 shell_exec 标签的调用（-32016）
     block_tags_when_tainted:
-      - "shell"
-      - "network_egress"
-    # 污点态下对写文件与外部评论写入强制触发单次 HITL 人工审批
+      - "shell_exec"
+    # 污点态下对写文件、Git 写入、网络外发与外部评论写入强制触发单次 HITL 人工审批
     require_hitl_tags_when_tainted:
-      - "filesystem_write"
+      - "write_fs"
+      - "git_write"
+      - "network_egress"
       - "external_write"
 
 observability:
@@ -61,10 +64,12 @@ servers:
     reverse_requests:
       sampling: "deny"
       elicitation: "deny"
-    # 托管凭据：切勿将真实 Token 提交到版本库；若上游响应意外回显此值，MCP-Guard 会自动脱敏并记录 SECRET_LEAK_ATTEMPT
-    auth_bearer_secret: "GITHUB_TOKEN"
-    injected_secrets:
-      GITHUB_TOKEN: "ghp_REPLACE_WITH_YOUR_FINE_GRAINED_PAT"
+    # 默认开启客户端授权透传，完整支持 OAuth 2.1 401 自动发现流
+    forward_client_auth: true
+    # 可选 PAT 托管模式（取消注释并在宿主环境中导出 GITHUB_TOKEN；切勿将真实 Token 提交到版本库）：
+    # auth_bearer_secret: "GITHUB_TOKEN"
+    # injected_secrets:
+    #   GITHUB_TOKEN: "env:GITHUB_TOKEN"
     allow_tools:
       - name: "get_issue"
         risk_level: "low"

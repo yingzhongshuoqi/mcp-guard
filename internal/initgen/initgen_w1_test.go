@@ -53,30 +53,33 @@ func TestWave1InitgenFilesystemToolsGitHubAuthAndBinaryPath(t *testing.T) {
 					t.Fatalf("mode %s filesystem preset missing tool %q", mode, required)
 				}
 			}
+			writeTool := byName["write_file"]
+			if !writeTool.RequireHitl || writeTool.RiskLevel != "high" {
+				t.Fatalf("write_file must have risk_level=high and require_hitl=true, got %+v", writeTool)
+			}
+			if len(writeTool.Tags) != 1 || writeTool.Tags[0] != "write_fs" {
+				t.Fatalf("write_file tags = %v, want [write_fs]", writeTool.Tags)
+			}
+
 			editTool := byName["edit_file"]
 			if !editTool.RequireHitl || editTool.RiskLevel != "high" {
 				t.Fatalf("edit_file must have risk_level=high and require_hitl=true, got %+v", editTool)
 			}
-			hasFSWrite, hasWriteFS := false, false
-			for _, tag := range editTool.Tags {
-				if tag == "filesystem_write" {
-					hasFSWrite = true
-				}
-				if tag == "write_fs" {
-					hasWriteFS = true
-				}
-			}
-			if !hasFSWrite || !hasWriteFS {
-				t.Fatalf("edit_file tags must include filesystem_write and write_fs, got %v", editTool.Tags)
+			if len(editTool.Tags) != 1 || editTool.Tags[0] != "write_fs" {
+				t.Fatalf("edit_file tags = %v, want [write_fs]", editTool.Tags)
 			}
 
-			// PROTO-01: github preset declares auth_bearer_secret: GITHUB_TOKEN.
+			// AUD-05: github preset defaults to forward_client_auth: true for OAuth 401 discovery
+			// and keeps optional GITHUB_TOKEN PAT config commented out.
 			ghSrv := cfg.Servers[initgen.PresetGitHub]
-			if ghSrv.AuthBearerSecret != "GITHUB_TOKEN" {
-				t.Fatalf("github preset auth_bearer_secret = %q, want GITHUB_TOKEN", ghSrv.AuthBearerSecret)
+			if !ghSrv.ForwardClientAuth {
+				t.Fatalf("github preset forward_client_auth = false, want true")
 			}
-			if ghSrv.InjectedSecrets["GITHUB_TOKEN"] != "env:GITHUB_TOKEN" {
-				t.Fatalf("github preset injected_secrets = %+v", ghSrv.InjectedSecrets)
+			if ghSrv.AuthBearerSecret != "" || len(ghSrv.InjectedSecrets) != 0 {
+				t.Fatalf("github preset should not force static PAT auth by default, got auth_bearer_secret=%q injected_secrets=%+v", ghSrv.AuthBearerSecret, ghSrv.InjectedSecrets)
+			}
+			if !strings.Contains(res.YAML, `#   GITHUB_TOKEN: "env:GITHUB_TOKEN"`) || !strings.Contains(res.YAML, `# auth_bearer_secret: "GITHUB_TOKEN"`) {
+				t.Fatalf("github preset YAML missing commented optional PAT example")
 			}
 
 			// UX-06: BinaryPath populates both JSON and TOML client snippets.

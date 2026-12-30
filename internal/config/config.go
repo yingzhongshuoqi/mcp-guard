@@ -90,6 +90,7 @@ type ServerConfig struct {
 	TimeoutMs            int                   `yaml:"timeout_ms"`             // default 5000
 	UntrustedSource      bool                  `yaml:"untrusted_source"`
 	AuthBearerSecret     string                `yaml:"auth_bearer_secret,omitempty"`
+	OptionalAuth         bool                  `yaml:"optional_auth,omitempty"`
 	UpstreamHeaders      map[string]string     `yaml:"upstream_headers,omitempty"`
 	ForwardClientAuth    bool                  `yaml:"forward_client_auth,omitempty"`
 	PassthroughEnv       []string              `yaml:"passthrough_env,omitempty"`

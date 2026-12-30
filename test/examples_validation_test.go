@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -115,11 +116,27 @@ func TestExamplesValidation(t *testing.T) {
 			t.Fatalf("git-and-filesystem git_push should deny force=true via CEL")
 		}
 
-		// 3. github-streamable-http.yaml: untrusted_source=true, allow_private_upstream=false, create_issue_comment HITL & body length guard
+		// 3. github-streamable-http.yaml: untrusted_source=true, allow_private_upstream=false, forward_client_auth=true (OAuth 401), canonical taint_policy, create_issue_comment HITL & body length guard
+		rawGH, err := os.ReadFile(filepath.Join(examplesDir, "github-streamable-http.yaml"))
+		if err != nil {
+			t.Fatalf("read github-streamable-http.yaml: %v", err)
+		}
+		if strings.Contains(string(rawGH), "ghp_REPLACE_WITH_YOUR_FINE_GRAINED_PAT") {
+			t.Fatalf("github-streamable-http.yaml must not contain static PAT placeholder")
+		}
 		ghCfg := configs["github-streamable-http.yaml"]
 		ghSrv, ok := ghCfg.Servers["github"]
-		if !ok || ghSrv.Transport != "streamable-http" || !ghSrv.UntrustedSource || ghSrv.AllowPrivateUpstream {
+		if !ok || ghSrv.Transport != "streamable-http" || !ghSrv.UntrustedSource || ghSrv.AllowPrivateUpstream || !ghSrv.ForwardClientAuth {
 			t.Fatalf("github-streamable-http server flags mismatch: %+v", ghSrv)
+		}
+		if ghSrv.AuthBearerSecret != "" || len(ghSrv.InjectedSecrets) != 0 {
+			t.Fatalf("github-streamable-http should keep PAT injection commented by default, got auth_bearer_secret=%q injected_secrets=%+v", ghSrv.AuthBearerSecret, ghSrv.InjectedSecrets)
+		}
+		if !slices.Equal(ghCfg.Security.TaintPolicy.BlockTagsWhenTainted, []string{"shell_exec"}) {
+			t.Fatalf("github-streamable-http block_tags_when_tainted = %v, want [shell_exec]", ghCfg.Security.TaintPolicy.BlockTagsWhenTainted)
+		}
+		if !slices.Equal(ghCfg.Security.TaintPolicy.RequireHitlTagsWhenTainted, []string{"write_fs", "git_write", "network_egress", "external_write"}) {
+			t.Fatalf("github-streamable-http require_hitl_tags_when_tainted = %v, want [write_fs git_write network_egress external_write]", ghCfg.Security.TaintPolicy.RequireHitlTagsWhenTainted)
 		}
 		ghEng := loaded["github-streamable-http.yaml"]
 		res, err = ghEng.EvaluateToolCall(ctx, "github", "create_issue_comment", json.RawMessage(`{"body":"LGTM"}`))

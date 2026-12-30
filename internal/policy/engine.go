@@ -549,15 +549,25 @@ func normalizeNumbersForCEL(v any) any {
 var (
 	highRiskToolTokens = map[string]struct{}{
 		"exec":             {},
+		"execute":          {},
+		"exec_command":     {},
+		"execute_command":  {},
+		"run_command":      {},
+		"run_shell":        {},
+		"execute_shell":    {},
 		"shell":            {},
 		"bash":             {},
 		"sh":               {},
 		"cmd":              {},
 		"powershell":       {},
-		"run_sql":          {},
-		"sql":              {},
 		"eval":             {},
 		"browser_evaluate": {},
+		"run_sql":          {},
+		"exec_sql":         {},
+		"execute_sql":      {},
+		"sql_exec":         {},
+		"sql_execute":      {},
+		"eval_sql":         {},
 		"delete":           {},
 		"remove":           {},
 		"drop":             {},
@@ -595,6 +605,12 @@ var (
 
 	shellExecTagTokens = map[string]struct{}{
 		"exec":             {},
+		"execute":          {},
+		"exec_command":     {},
+		"execute_command":  {},
+		"run_command":      {},
+		"run_shell":        {},
+		"execute_shell":    {},
 		"shell":            {},
 		"bash":             {},
 		"sh":               {},
@@ -603,7 +619,11 @@ var (
 		"eval":             {},
 		"browser_evaluate": {},
 		"run_sql":          {},
-		"sql":              {},
+		"exec_sql":         {},
+		"execute_sql":      {},
+		"sql_exec":         {},
+		"sql_execute":      {},
+		"eval_sql":         {},
 	}
 
 	writeFSTagTokens = map[string]struct{}{

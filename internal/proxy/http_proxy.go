@@ -2013,16 +2013,57 @@ func resolveServerUpstreamAuth(cfg *config.Config, serverID string, lookupEnv fu
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
-	resolvedSecrets, secretValues, err := policy.ResolveServerSecrets(cfg, serverID, lookupEnv)
-	if err != nil {
-		return serverUpstreamAuth{}, err
-	}
 	if cfg == nil || serverID == "" {
+		_, secretValues, err := policy.ResolveServerSecrets(cfg, serverID, lookupEnv)
+		if err != nil {
+			return serverUpstreamAuth{}, err
+		}
 		return serverUpstreamAuth{secretValues: secretValues}, nil
 	}
 	srv, ok := cfg.Servers[serverID]
 	if !ok {
+		_, secretValues, err := policy.ResolveServerSecrets(cfg, serverID, lookupEnv)
+		if err != nil {
+			return serverUpstreamAuth{}, err
+		}
 		return serverUpstreamAuth{secretValues: secretValues}, nil
+	}
+
+	effectiveCfg := cfg
+	optionalMissingBearer := false
+	if (srv.OptionalAuth || srv.ForwardClientAuth) && srv.AuthBearerSecret != "" {
+		if spec, inInjected := srv.InjectedSecrets[srv.AuthBearerSecret]; inInjected {
+			if envVar, isEnv := strings.CutPrefix(spec, "env:"); isEnv && envVar != "" {
+				if _, exists := lookupEnv(envVar); !exists {
+					optionalMissingBearer = true
+					cfgCopy := *cfg
+					serversCopy := make(map[string]config.ServerConfig, len(cfg.Servers))
+					for k, v := range cfg.Servers {
+						serversCopy[k] = v
+					}
+					srvCopy := srv
+					filteredSecrets := make(map[string]string, len(srv.InjectedSecrets))
+					for k, v := range srv.InjectedSecrets {
+						if k != srv.AuthBearerSecret {
+							filteredSecrets[k] = v
+						}
+					}
+					srvCopy.InjectedSecrets = filteredSecrets
+					serversCopy[serverID] = srvCopy
+					cfgCopy.Servers = serversCopy
+					effectiveCfg = &cfgCopy
+				}
+			}
+		} else if envVar, isEnv := strings.CutPrefix(srv.AuthBearerSecret, "env:"); isEnv && envVar != "" {
+			if _, exists := lookupEnv(envVar); !exists {
+				optionalMissingBearer = true
+			}
+		}
+	}
+
+	resolvedSecrets, secretValues, err := policy.ResolveServerSecrets(effectiveCfg, serverID, lookupEnv)
+	if err != nil {
+		return serverUpstreamAuth{}, err
 	}
 
 	seen := make(map[string]struct{}, len(secretValues))
@@ -2030,7 +2071,7 @@ func resolveServerUpstreamAuth(cfg *config.Config, serverID string, lookupEnv fu
 		seen[s] = struct{}{}
 	}
 	addSecret := func(val string) {
-		if len(val) < 4 {
+		if len(val) < 12 {
 			return
 		}
 		if _, dup := seen[val]; !dup {
@@ -2040,7 +2081,7 @@ func resolveServerUpstreamAuth(cfg *config.Config, serverID string, lookupEnv fu
 	}
 
 	var bearerToken string
-	if srv.AuthBearerSecret != "" {
+	if srv.AuthBearerSecret != "" && !optionalMissingBearer {
 		if val, exists := resolvedSecrets[srv.AuthBearerSecret]; exists {
 			bearerToken = val
 		} else if envVar, isEnv := strings.CutPrefix(srv.AuthBearerSecret, "env:"); isEnv {
@@ -2179,7 +2220,7 @@ func (h *HTTPProxyHandler) requestScopedRedactor(entry *serverRedactorEntry, srv
 		return entry.redactor
 	}
 	tok := extractInboundBearerToken(inboundAuthHeader)
-	if len(tok) < 4 {
+	if len(tok) < 12 {
 		return entry.redactor
 	}
 	secrets := append(append([]string(nil), entry.baseSecrets...), tok)

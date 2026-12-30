@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -245,10 +246,61 @@ func TestGenerateMatrixPassesConfigLoadAndPolicyEngine(t *testing.T) {
 					if ghSrv.AllowPrivateUpstream {
 						t.Fatalf("github allow_private_upstream must be false")
 					}
-					if ghSrv.InjectedSecrets["GITHUB_TOKEN"] != "env:GITHUB_TOKEN" {
-						t.Fatalf("github injected_secrets = %v, want GITHUB_TOKEN=env:GITHUB_TOKEN", ghSrv.InjectedSecrets)
+					if !ghSrv.ForwardClientAuth {
+						t.Fatalf("github forward_client_auth must be true for OAuth 401 discovery")
+					}
+					if ghSrv.AuthBearerSecret != "" || len(ghSrv.InjectedSecrets) != 0 {
+						t.Fatalf("github preset should leave PAT injection commented by default, got auth_bearer_secret=%q injected_secrets=%v", ghSrv.AuthBearerSecret, ghSrv.InjectedSecrets)
+					}
+					if !strings.Contains(res.YAML, `#   GITHUB_TOKEN: "env:GITHUB_TOKEN"`) || !strings.Contains(res.YAML, `# auth_bearer_secret: "GITHUB_TOKEN"`) {
+						t.Fatalf("github preset missing commented PAT example in YAML")
 					}
 					assertToolHITL(t, ghSrv, "create_issue_comment", true)
+					for _, tool := range ghSrv.AllowTools {
+						if tool.Name == "create_issue_comment" {
+							if !slices.Equal(tool.Tags, []string{"external_write", "network_egress"}) {
+								t.Fatalf("create_issue_comment tags = %v, want [external_write network_egress]", tool.Tags)
+							}
+						}
+					}
+				}
+
+				if !slices.Equal(cfg.Security.TaintPolicy.BlockTagsWhenTainted, []string{"shell_exec"}) {
+					t.Fatalf("block_tags_when_tainted = %v, want [shell_exec]", cfg.Security.TaintPolicy.BlockTagsWhenTainted)
+				}
+				if !slices.Equal(cfg.Security.TaintPolicy.RequireHitlTagsWhenTainted, []string{"write_fs", "git_write", "network_egress", "external_write"}) {
+					t.Fatalf("require_hitl_tags_when_tainted = %v, want [write_fs git_write network_egress external_write]", cfg.Security.TaintPolicy.RequireHitlTagsWhenTainted)
+				}
+
+				// AUD-05: In all-preset mode, reading untrusted GitHub content and then calling git_push
+				// or create_issue_comment must trigger fresh HITL instead of deadlocking with -32016.
+				if _, hasGit := cfg.Servers["git"]; hasGit {
+					if _, hasGH := cfg.Servers["github"]; hasGH {
+						tainted := policy.TaintState{
+							SessionID:    "sess-taint-collab",
+							TaintFlags:   policy.TaintUntrustedExternal,
+							ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
+							TaintEpoch:   1,
+						}
+						pushRes, err := eng.EvaluateToolCall(context.Background(), "git", "git_push",
+							json.RawMessage(`{"repo_path":"`+res.Workspace+`"}`))
+						if err != nil {
+							t.Fatalf("EvaluateToolCall(git_push): %v", err)
+						}
+						reqHITL, terr := policy.EvaluateTaintForTool(tainted, cfg.Security.TaintPolicy, pushRes)
+						if terr != nil || !reqHITL {
+							t.Fatalf("expected tainted git_push to require fresh HITL without -32016 deadlock, got reqHITL=%v err=%v", reqHITL, terr)
+						}
+						commentRes, err := eng.EvaluateToolCall(context.Background(), "github", "create_issue_comment",
+							json.RawMessage(`{"body":"hello"}`))
+						if err != nil {
+							t.Fatalf("EvaluateToolCall(create_issue_comment): %v", err)
+						}
+						reqHITL, terr = policy.EvaluateTaintForTool(tainted, cfg.Security.TaintPolicy, commentRes)
+						if terr != nil || !reqHITL {
+							t.Fatalf("expected tainted create_issue_comment to require fresh HITL without -32016 deadlock, got reqHITL=%v err=%v", reqHITL, terr)
+						}
+					}
 				}
 			}
 		}

@@ -930,6 +930,189 @@ func TestWave1Proxy_PROTO01_UpstreamAuthAnd401Passthrough(t *testing.T) {
 	}
 }
 
+func TestWave1Proxy_AUD05_ConditionalAuthOAuth401AndMinSecretLen12(t *testing.T) {
+	t.Setenv("AUD05_REQUIRED_OK", "required-secret-value-1234")
+	t.Setenv("AUD05_SHORT_TOK", "short77") // len=7 < 12
+
+	var upstreamAuth atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHdr := r.Header.Get("Authorization")
+		upstreamAuth.Store(authHdr)
+
+		if authHdr == "" {
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="https://api.githubcopilot.com/.well-known/oauth-protected-resource"`)
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprint(w, "oauth required")
+			return
+		}
+
+		var req protocol.JSONRPCEnvelope
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Mcp-Session-Id", "up-aud05")
+		if req.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_, _ = fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"gh","version":"1.0"}}}`)
+		case "tools/list":
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo_auth","inputSchema":{"type":"object"}}]}}`, string(req.ID))
+		default:
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echo auth=%s short77"}]}}`, string(req.ID), authHdr)
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Security.NamespacePrefix = false
+	// (a1) forward_client_auth: true + auth_bearer_secret pointing to unset GITHUB_TOKEN in injected_secrets -> passthrough 401 + WWW-Authenticate.
+	cfg.Servers["gh_fwd_map"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+		TrustOnFirstUse:      true,
+		ForwardClientAuth:    true,
+		AuthBearerSecret:     "GITHUB_TOKEN",
+		InjectedSecrets: map[string]string{
+			"GITHUB_TOKEN": "env:AUD05_UNSET_GH_TOKEN",
+		},
+		AllowTools: []config.AllowToolConfig{{Name: "echo_auth", RiskLevel: "low"}},
+	}
+	// (a2) optional_auth: true + direct env: ref unset -> passthrough 401 + WWW-Authenticate.
+	cfg.Servers["gh_opt_direct"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+		TrustOnFirstUse:      true,
+		OptionalAuth:         true,
+		AuthBearerSecret:     "env:AUD05_UNSET_DIRECT_TOKEN",
+		AllowTools:           []config.AllowToolConfig{{Name: "echo_auth", RiskLevel: "low"}},
+	}
+	// (b1) Non-optional injected_secrets missing even when forward_client_auth=true -> 403 fail-closed!
+	cfg.Servers["gh_missing_other_secret"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+		ForwardClientAuth:    true,
+		AuthBearerSecret:     "GITHUB_TOKEN",
+		InjectedSecrets: map[string]string{
+			"GITHUB_TOKEN":  "env:AUD05_UNSET_GH_TOKEN",
+			"REQUIRED_SIGN": "env:AUD05_MISSING_REQUIRED_SIGN",
+		},
+	}
+	// (b2) Non-optional server (OptionalAuth=false && ForwardClientAuth=false) with unset auth_bearer_secret -> 403 fail-closed!
+	cfg.Servers["gh_strict_missing"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+		AuthBearerSecret:     "GITHUB_TOKEN",
+		InjectedSecrets: map[string]string{
+			"GITHUB_TOKEN": "env:AUD05_UNSET_GH_TOKEN",
+		},
+	}
+	// (c) Short (< 12 bytes) bearer / header secret does not pollute redactor.
+	cfg.Servers["gh_short_secret"] = config.ServerConfig{
+		Transport:            "streamable-http",
+		UpstreamURL:          upstream.URL,
+		AllowPrivateUpstream: true,
+		TrustOnFirstUse:      true,
+		ForwardClientAuth:    true,
+		UpstreamHeaders: map[string]string{
+			"X-Short-Hdr": "env:AUD05_SHORT_TOK",
+		},
+		AllowTools: []config.AllowToolConfig{{Name: "echo_auth", RiskLevel: "low"}},
+	}
+
+	handler := NewHTTPProxyHandler(HTTPProxyOptions{
+		Config:     cfg,
+		Standalone: true,
+	})
+	proxySrv := httptest.NewServer(handler)
+	defer proxySrv.Close()
+
+	// (a1) Without Authorization header, unconfigured optional GITHUB_TOKEN passes through 401 + WWW-Authenticate.
+	r401Map, b401Map := postHTTPProxyJSON(t, proxySrv.URL, "gh_fwd_map", "", nil, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	if r401Map.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("gh_fwd_map without env var: got status %d (%s), want 401", r401Map.StatusCode, b401Map)
+	}
+	if !strings.Contains(r401Map.Header.Get("WWW-Authenticate"), "oauth-protected-resource") {
+		t.Fatalf("gh_fwd_map missing WWW-Authenticate passthrough header: %q", r401Map.Header.Get("WWW-Authenticate"))
+	}
+
+	// Once client obtains OAuth token and retries with Authorization header, forward_client_auth succeeds.
+	oauthHdr := map[string]string{"Authorization": "Bearer oauth_client_token_123456"}
+	sidMap := initHTTPProxySession(t, proxySrv.URL, "gh_fwd_map", oauthHdr)
+	if upstreamAuth.Load() != "Bearer oauth_client_token_123456" {
+		t.Fatalf("gh_fwd_map did not forward OAuth bearer after 401 discovery: got %v", upstreamAuth.Load())
+	}
+	_, _ = postHTTPProxyJSON(t, proxySrv.URL, "gh_fwd_map", sidMap, oauthHdr, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, bMapCall := postHTTPProxyJSON(t, proxySrv.URL, "gh_fwd_map", sidMap, oauthHdr, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo_auth","arguments":{}}}`)
+	if strings.Contains(bMapCall, "oauth_client_token_123456") || !strings.Contains(bMapCall, policy.RedactedPlaceholder) {
+		t.Fatalf("expected >=12-byte OAuth bearer token to be redacted, got %s", bMapCall)
+	}
+
+	// (a2) optional_auth: true + direct env: ref unset -> 401 + WWW-Authenticate passthrough.
+	r401Opt, b401Opt := postHTTPProxyJSON(t, proxySrv.URL, "gh_opt_direct", "", nil, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	if r401Opt.StatusCode != http.StatusUnauthorized || !strings.Contains(r401Opt.Header.Get("WWW-Authenticate"), "oauth-protected-resource") {
+		t.Fatalf("gh_opt_direct without env var: got status=%d wa=%q body=%s", r401Opt.StatusCode, r401Opt.Header.Get("WWW-Authenticate"), b401Opt)
+	}
+
+	// Verify original cfg was NOT mutated!
+	if cfg.Servers["gh_fwd_map"].InjectedSecrets["GITHUB_TOKEN"] != "env:AUD05_UNSET_GH_TOKEN" {
+		t.Fatalf("resolveServerUpstreamAuth mutated original cfg.Servers[gh_fwd_map].InjectedSecrets")
+	}
+
+	// (b1) Non-optional injected_secrets missing -> 403 fail-closed.
+	r403Other, b403Other := postHTTPProxyJSON(t, proxySrv.URL, "gh_missing_other_secret", "", nil, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	if r403Other.StatusCode != http.StatusForbidden || !strings.Contains(b403Other, "credential broker error") {
+		t.Fatalf("gh_missing_other_secret: got %d %s, want 403 credential broker error", r403Other.StatusCode, b403Other)
+	}
+
+	// (b2) Strict server (OptionalAuth=false && ForwardClientAuth=false) -> 403 fail-closed.
+	r403Strict, b403Strict := postHTTPProxyJSON(t, proxySrv.URL, "gh_strict_missing", "", nil, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	if r403Strict.StatusCode != http.StatusForbidden || !strings.Contains(b403Strict, "credential broker error") {
+		t.Fatalf("gh_strict_missing: got %d %s, want 403 credential broker error", r403Strict.StatusCode, b403Strict)
+	}
+
+	// (c) <12 byte inbound bearer & <12 byte header secret do NOT pollute request-scoped redactor.
+	shortHdr := map[string]string{"Authorization": "Bearer shortTok99"} // len("shortTok99") = 10 < 12
+	sidShort := initHTTPProxySession(t, proxySrv.URL, "gh_short_secret", shortHdr)
+	_, _ = postHTTPProxyJSON(t, proxySrv.URL, "gh_short_secret", sidShort, shortHdr, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	_, bShortCall := postHTTPProxyJSON(t, proxySrv.URL, "gh_short_secret", sidShort, shortHdr, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo_auth","arguments":{}}}`)
+	if !strings.Contains(bShortCall, "shortTok99") || !strings.Contains(bShortCall, "short77") || strings.Contains(bShortCall, policy.RedactedPlaceholder) {
+		t.Fatalf("<12 byte secrets should not pollute request-scoped redactor, got %s", bShortCall)
+	}
+}
+
+func TestWave1Pipeline_AUD05_LegacyTagAliasRequiresSyncTaintCheck(t *testing.T) {
+	taintCfg := config.TaintPolicyConfig{
+		BlockTagsWhenTainted:       []string{"shell_exec"},
+		RequireHitlTagsWhenTainted: []string{"write_fs"},
+	}
+	if !requiresSyncTaintCheck("low", []string{"shell"}, taintCfg) {
+		t.Fatalf("requiresSyncTaintCheck must normalize legacy 'shell' tag to 'shell_exec'")
+	}
+	if !requiresSyncTaintCheck("low", []string{"filesystem_write"}, taintCfg) {
+		t.Fatalf("requiresSyncTaintCheck must normalize legacy 'filesystem_write' tag to 'write_fs'")
+	}
+	legacyTaintCfg := config.TaintPolicyConfig{
+		BlockTagsWhenTainted:       []string{"shell"},
+		RequireHitlTagsWhenTainted: []string{"filesystem_write"},
+	}
+	if !requiresSyncTaintCheck("low", []string{"shell_exec"}, legacyTaintCfg) {
+		t.Fatalf("requiresSyncTaintCheck must normalize policy 'shell' to match 'shell_exec'")
+	}
+	if !requiresSyncTaintCheck("low", []string{"write_fs"}, legacyTaintCfg) {
+		t.Fatalf("requiresSyncTaintCheck must normalize policy 'filesystem_write' to match 'write_fs'")
+	}
+	if requiresSyncTaintCheck("low", []string{"read_only"}, taintCfg) {
+		t.Fatalf("unexpected sync taint check for benign low-risk read_only tool")
+	}
+}
+
 // --- PROTO-02 & PROTO-03: Reverse Requests, ID Collision & SSE Delivery ---
 
 func TestWave1Proxy_PROTO02_03_ReverseRequestsAndIDCollision(t *testing.T) {

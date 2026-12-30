@@ -606,6 +606,18 @@ type toolsCallPipelineOutput struct {
 	PreAudited         bool
 }
 
+func canonicalRiskTag(tag string) string {
+	trimmed := strings.TrimSpace(tag)
+	switch {
+	case strings.EqualFold(trimmed, "shell"):
+		return "shell_exec"
+	case strings.EqualFold(trimmed, "filesystem_write"):
+		return "write_fs"
+	default:
+		return strings.ToLower(trimmed)
+	}
+}
+
 func requiresSyncTaintCheck(riskLevel string, tags []string, taintCfg config.TaintPolicyConfig) bool {
 	risk := strings.ToLower(strings.TrimSpace(riskLevel))
 	if risk == "high" || risk == "critical" {
@@ -616,17 +628,17 @@ func requiresSyncTaintCheck(riskLevel string, tags []string, taintCfg config.Tai
 	checkSet["shell_exec"] = struct{}{}
 	checkSet["write_fs"] = struct{}{}
 	for _, t := range taintCfg.BlockTagsWhenTainted {
-		if trimmed := strings.ToLower(strings.TrimSpace(t)); trimmed != "" {
-			checkSet[trimmed] = struct{}{}
+		if norm := canonicalRiskTag(t); norm != "" {
+			checkSet[norm] = struct{}{}
 		}
 	}
 	for _, t := range taintCfg.RequireHitlTagsWhenTainted {
-		if trimmed := strings.ToLower(strings.TrimSpace(t)); trimmed != "" {
-			checkSet[trimmed] = struct{}{}
+		if norm := canonicalRiskTag(t); norm != "" {
+			checkSet[norm] = struct{}{}
 		}
 	}
 	for _, tag := range tags {
-		if _, ok := checkSet[strings.ToLower(strings.TrimSpace(tag))]; ok {
+		if _, ok := checkSet[canonicalRiskTag(tag)]; ok {
 			return true
 		}
 	}
