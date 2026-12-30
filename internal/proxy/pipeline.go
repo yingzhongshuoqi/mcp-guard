@@ -64,6 +64,21 @@ func resolvePipelineClients(
 	approver policy.HITLApprover,
 	hitlTimeoutSec int,
 ) (pipelineClients, policy.HITLApprover) {
+	return resolvePipelineClientsWithStateDir(standalone, ipcClient, "", taint, lease, hitl, docker, audit, approver, hitlTimeoutSec)
+}
+
+func resolvePipelineClientsWithStateDir(
+	standalone bool,
+	ipcClient *ipc.Client,
+	stateDir string,
+	taint TaintClient,
+	lease LeaseClient,
+	hitl HITLClient,
+	docker DockerClient,
+	audit AuditClient,
+	approver policy.HITLApprover,
+	hitlTimeoutSec int,
+) (pipelineClients, policy.HITLApprover) {
 	var c pipelineClients
 	c.taint = taint
 	c.lease = lease
@@ -79,7 +94,7 @@ func resolvePipelineClients(
 			c.lease = NewIPCLeaseClient(ipcClient)
 		}
 		if c.hitl == nil {
-			c.hitl = NewIPCHITLClient(ipcClient)
+			c.hitl = NewIPCHITLClientWithStateDir(ipcClient, stateDir)
 		}
 		if c.docker == nil {
 			c.docker = NewIPCDockerClient(ipcClient)
@@ -122,10 +137,22 @@ func NewIPCLeaseClient(client *ipc.Client) LeaseClient {
 
 // NewIPCHITLClient adapts an *ipc.Client to HITLClient.
 func NewIPCHITLClient(client *ipc.Client) HITLClient {
-	if client == nil {
+	return NewIPCHITLClientWithStateDir(client, "")
+}
+
+// NewIPCHITLClientWithStateDir adapts an *ipc.Client to HITLClient and records
+// stateDir so RequestHITL dials a dedicated per-call IPC connection when backed
+// by a real daemon transport (not an in-memory net.Pipe mock), preventing a
+// canceled/late HITL response from poisoning the shared *ipc.Client socket.
+func NewIPCHITLClientWithStateDir(client *ipc.Client, stateDir string) HITLClient {
+	trimmedStateDir := strings.TrimSpace(stateDir)
+	if client == nil && trimmedStateDir == "" {
 		return nil
 	}
-	return &ipcHITLClient{client: client}
+	return &ipcHITLClient{
+		client:   client,
+		stateDir: trimmedStateDir,
+	}
 }
 
 // NewIPCDockerClient adapts an *ipc.Client to DockerClient.
@@ -165,11 +192,40 @@ func (c *ipcLeaseClient) ConsumeScopedLease(ctx context.Context, sessionID, serv
 }
 
 type ipcHITLClient struct {
-	client *ipc.Client
+	client   *ipc.Client
+	stateDir string
 }
 
 func (c *ipcHITLClient) RequestHITL(ctx context.Context, card policy.HITLCard, timeoutSec int) (bool, string, error) {
-	resp, err := c.client.RequestHITL(ctx, policyHITLCardToIPC(card), timeoutSec)
+	if c == nil {
+		return false, "", &protocol.ProtocolError{
+			Code:    protocol.ErrControlPlaneUnavailable,
+			Message: "HITL ipc client unavailable",
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	targetClient := c.client
+	if c.stateDir != "" && !isSingleConnPipe(c.client) {
+		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		dedicated, derr := ipc.Dial(dialCtx, c.stateDir)
+		cancel()
+		if derr != nil {
+			return false, "", derr
+		}
+		defer func() { _ = dedicated.Close() }()
+		targetClient = dedicated
+	}
+	if targetClient == nil {
+		return false, "", &protocol.ProtocolError{
+			Code:    protocol.ErrControlPlaneUnavailable,
+			Message: "HITL ipc client unavailable",
+		}
+	}
+
+	resp, err := targetClient.RequestHITL(ctx, policyHITLCardToIPC(card), timeoutSec)
 	if resp != nil && (resp.Killed || strings.EqualFold(resp.Decision, "killed")) {
 		return false, "killed", &protocol.ProtocolError{
 			Code:    protocol.ErrKillSwitchActive,
@@ -300,40 +356,130 @@ func (a *hitlClientApprover) ApproveReverseRequest(ctx context.Context, req poli
 }
 
 type hitlCancelRegistry struct {
-	mu      sync.Mutex
-	cancels map[uint64]context.CancelFunc
-	nextID  uint64
-	killed  bool
+	mu           sync.Mutex
+	cancels      map[uint64]context.CancelFunc
+	reqCancels   map[string]context.CancelFunc
+	reqCancelIDs map[string]uint64
+	nextID       uint64
+	killed       bool
 }
 
 func newHITLCancelRegistry() *hitlCancelRegistry {
 	return &hitlCancelRegistry{
-		cancels: make(map[uint64]context.CancelFunc),
+		cancels:      make(map[uint64]context.CancelFunc),
+		reqCancels:   make(map[string]context.CancelFunc),
+		reqCancelIDs: make(map[string]uint64),
 	}
 }
 
+func hitlRequestMapKey(sessionID string, reqID json.RawMessage) string {
+	idKey := canonicalIDKey(reqID)
+	if idKey == "" || idKey == "null" {
+		return ""
+	}
+	return fmt.Sprintf("%d:%s:%s", len(sessionID), sessionID, idKey)
+}
+
 func (r *hitlCancelRegistry) register(cancel context.CancelFunc) (uint64, bool) {
+	id, _, killed := r.registerForRequest("", nil, cancel)
+	return id, killed
+}
+
+func (r *hitlCancelRegistry) registerForRequest(sessionID string, reqID json.RawMessage, cancel context.CancelFunc) (uint64, string, bool) {
 	if r == nil {
-		return 0, false
+		return 0, "", false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.killed {
-		return 0, true
+		return 0, "", true
+	}
+	if r.cancels == nil {
+		r.cancels = make(map[uint64]context.CancelFunc)
 	}
 	r.nextID++
 	id := r.nextID
 	r.cancels[id] = cancel
-	return id, false
+
+	reqMapKey := hitlRequestMapKey(sessionID, reqID)
+	if reqMapKey != "" {
+		if r.reqCancels == nil {
+			r.reqCancels = make(map[string]context.CancelFunc)
+		}
+		if r.reqCancelIDs == nil {
+			r.reqCancelIDs = make(map[string]uint64)
+		}
+		r.reqCancels[reqMapKey] = cancel
+		r.reqCancelIDs[reqMapKey] = id
+	}
+	return id, reqMapKey, false
 }
 
-func (r *hitlCancelRegistry) unregister(id uint64) {
-	if r == nil || id == 0 {
+func (r *hitlCancelRegistry) unregister(id uint64, reqMapKey string) {
+	if r == nil {
 		return
 	}
 	r.mu.Lock()
-	delete(r.cancels, id)
+	if id != 0 && r.cancels != nil {
+		delete(r.cancels, id)
+	}
+	if reqMapKey != "" && r.reqCancels != nil {
+		if ownerID, ok := r.reqCancelIDs[reqMapKey]; !ok || ownerID == id || id == 0 {
+			delete(r.reqCancels, reqMapKey)
+			delete(r.reqCancelIDs, reqMapKey)
+		}
+	}
 	r.mu.Unlock()
+}
+
+func (r *hitlCancelRegistry) cancelByRequestID(sessionID string, reqID json.RawMessage) bool {
+	if r == nil {
+		return false
+	}
+	reqMapKey := hitlRequestMapKey(sessionID, reqID)
+	if reqMapKey == "" {
+		return false
+	}
+	r.mu.Lock()
+	fn, ok := r.reqCancels[reqMapKey]
+	if ok {
+		id := r.reqCancelIDs[reqMapKey]
+		delete(r.reqCancels, reqMapKey)
+		delete(r.reqCancelIDs, reqMapKey)
+		if id != 0 && r.cancels != nil {
+			delete(r.cancels, id)
+		}
+	}
+	r.mu.Unlock()
+	if ok && fn != nil {
+		fn()
+	}
+	return ok
+}
+
+func (r *hitlCancelRegistry) cancelAll() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(r.cancels))
+	for id, fn := range r.cancels {
+		cancels = append(cancels, fn)
+		delete(r.cancels, id)
+	}
+	for k := range r.reqCancels {
+		delete(r.reqCancels, k)
+	}
+	for k := range r.reqCancelIDs {
+		delete(r.reqCancelIDs, k)
+	}
+	r.mu.Unlock()
+
+	for _, fn := range cancels {
+		if fn != nil {
+			fn()
+		}
+	}
 }
 
 func (r *hitlCancelRegistry) killAll() {
@@ -346,6 +492,12 @@ func (r *hitlCancelRegistry) killAll() {
 	for id, fn := range r.cancels {
 		cancels = append(cancels, fn)
 		delete(r.cancels, id)
+	}
+	for k := range r.reqCancels {
+		delete(r.reqCancels, k)
+	}
+	for k := range r.reqCancelIDs {
+		delete(r.reqCancelIDs, k)
 	}
 	r.mu.Unlock()
 
@@ -879,7 +1031,7 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		}
 
 		hitlCtx, hitlCancel := context.WithTimeout(ctx, time.Duration(hitlTimeoutSec)*time.Second)
-		regID, alreadyKilled := in.HITLRegistry.register(hitlCancel)
+		regID, reqMapKey, alreadyKilled := in.HITLRegistry.registerForRequest(in.SessionID, in.RequestID, hitlCancel)
 		if alreadyKilled {
 			hitlCancel()
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
@@ -888,7 +1040,7 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			})
 		}
 		defer func() {
-			in.HITLRegistry.unregister(regID)
+			in.HITLRegistry.unregister(regID, reqMapKey)
 			hitlCancel()
 		}()
 
@@ -1248,75 +1400,654 @@ func marshalDockerToolResult(res *ipc.DockerExecResult) (json.RawMessage, error)
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// evaluateResourcesReadPipeline enforces Step 1 (Kill Switch), Step 2 (ACTIVE session),
-// and Step 4 (file:// Layer 1 path/TOCTOU gate with -32015 BEFORE allow_resources -32012).
-func evaluateResourcesReadPipeline(
-	cfg *config.Config,
-	srv config.ServerConfig,
-	sm *protocol.SessionStateMachine,
-	isKilledFn func() bool,
-	rawParams json.RawMessage,
-) (string, error) {
-	if (sm != nil && sm.SessionState() == protocol.SessionStateKilled) || (isKilledFn != nil && isKilledFn()) {
-		return "", &protocol.ProtocolError{
-			Code:    protocol.ErrKillSwitchActive,
-			Message: "kill switch active",
+type resourcesReadPipelineInput struct {
+	ServerID        string
+	SessionID       string
+	Config          *config.Config
+	Server          config.ServerConfig
+	SM              *protocol.SessionStateMachine
+	Clients         pipelineClients
+	HITLApprover    policy.HITLApprover
+	HITLRegistry    *hitlCancelRegistry
+	LocalTaintCache *taint.LocalTaintCache
+	IsKilled        func() bool
+	StrictDaemon    bool
+	Standalone      bool
+	RequestID       json.RawMessage
+	StartTime       time.Time
+	RawParams       json.RawMessage
+}
+
+type resourcesReadPipelineOutput struct {
+	URI        string
+	RiskLevel  string
+	Decision   string
+	TaintFlags uint32
+	ArgsSHA256 string
+	PreAudited bool
+}
+
+type promptsGetPipelineInput struct {
+	ServerID        string
+	SessionID       string
+	Config          *config.Config
+	Server          config.ServerConfig
+	SM              *protocol.SessionStateMachine
+	Clients         pipelineClients
+	HITLApprover    policy.HITLApprover
+	HITLRegistry    *hitlCancelRegistry
+	LocalTaintCache *taint.LocalTaintCache
+	IsKilled        func() bool
+	StrictDaemon    bool
+	Standalone      bool
+	RequestID       json.RawMessage
+	StartTime       time.Time
+	RawParams       json.RawMessage
+}
+
+type promptsGetPipelineOutput struct {
+	PromptName   string
+	PromptTaints []string
+	RiskLevel    string
+	Decision     string
+	TaintFlags   uint32
+	ArgsSHA256   string
+	PreAudited   bool
+}
+
+// evaluateResourcesReadPipeline enforces Step 1 (Kill Switch), Step 2 (ACTIVE session &
+// DRIFT_BLOCKED), Step 4 (file:// Layer 1 path/TOCTOU gate with -32015 BEFORE
+// allow_resources -32012), optional session taint & HITL governance, and synchronous
+// pre-forward audit (-32019 fail-closed).
+//
+// Ownership invariant: evaluateResourcesReadPipeline emits recordInboundDenialAudit
+// internally on all failures except ErrAuditLedgerUnavailable (-32019). Callers
+// (stdio.go, http_proxy.go) MUST NOT double-audit errors returned by this function.
+func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipelineInput) (resourcesReadPipelineOutput, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	startTime := in.StartTime
+	if startTime.IsZero() {
+		startTime = time.Now()
+	}
+
+	resolvedRiskLevel := "low"
+	var currentTaintFlags uint32
+	if in.LocalTaintCache != nil {
+		if snap, ok := in.LocalTaintCache.Get(in.SessionID); ok {
+			currentTaintFlags = snap.TaintFlags
 		}
 	}
-	if sm != nil {
-		if err := sm.CheckRequestAllowed("resources/read"); err != nil {
-			return "", err
+	argsSHA256 := sha256Hex(in.RawParams)
+
+	auditFail := func(err error) error {
+		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+		if code != protocol.ErrAuditLedgerUnavailable {
+			recordInboundDenialAudit(
+				ctx,
+				in.Clients.audit,
+				in.Standalone,
+				in.SessionID,
+				in.ServerID,
+				"resources/read",
+				"resources/read",
+				in.RawParams,
+				resolvedRiskLevel,
+				currentTaintFlags,
+				false,
+				in.RequestID,
+				code,
+				startTime,
+			)
+		}
+		return err
+	}
+
+	isKilled := func() bool {
+		if in.SM != nil && in.SM.SessionState() == protocol.SessionStateKilled {
+			return true
+		}
+		if in.IsKilled != nil && in.IsKilled() {
+			return true
+		}
+		return false
+	}
+
+	// 1. Kill Switch (-32014) + Session/Drift state check (-32010).
+	if isKilled() {
+		return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrKillSwitchActive,
+			Message: "kill switch active",
+		})
+	}
+	if in.SM != nil {
+		if err := in.SM.CheckRequestAllowed("resources/read"); err != nil {
+			return resourcesReadPipelineOutput{}, auditFail(err)
 		}
 	}
 
-	if len(bytes.TrimSpace(rawParams)) == 0 {
-		return "", &protocol.ProtocolError{
+	// 2. Parse & validate non-empty params.uri (-32600).
+	if len(bytes.TrimSpace(in.RawParams)) == 0 {
+		return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrInvalidRequest,
 			Message: "resources/read requires params object",
-		}
+		})
 	}
 	var params struct {
 		URI string `json:"uri"`
 	}
-	if err := json.Unmarshal(rawParams, &params); err != nil || strings.TrimSpace(params.URI) == "" {
-		return "", &protocol.ProtocolError{
+	if err := json.Unmarshal(in.RawParams, &params); err != nil || strings.TrimSpace(params.URI) == "" {
+		return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrInvalidRequest,
 			Message: "resources/read requires non-empty string params.uri",
-		}
+		})
 	}
 
 	uri := params.URI
 	var allowedRoots []string
-	if cfg != nil {
-		allowedRoots = cfg.Security.AllowedWorkspaceRoots
+	if in.Config != nil {
+		allowedRoots = in.Config.Security.AllowedWorkspaceRoots
 	}
 
-	// For file:// URIs, Layer 1 syntax + symlink/TOCTOU PreForwardCheck MUST run BEFORE allow_resources.
+	// 3. For file:// URIs, Layer 1 syntax + symlink/TOCTOU PreForwardCheck MUST run BEFORE allow_resources.
 	if strings.HasPrefix(strings.ToLower(uri), "file://") {
 		cleanPath, _, err := sandbox.ValidateFileURI(allowedRoots, uri)
 		if err != nil {
 			code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
-			return "", &protocol.ProtocolError{Code: code, Message: msg}
+			return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
 		}
 		if _, err := sandbox.PreForwardCheck(allowedRoots, cleanPath); err != nil {
 			code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
-			return "", &protocol.ProtocolError{Code: code, Message: msg}
+			return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
 		}
 	}
 
+	// 4. Match allow_resources.
 	defaultAction := config.DefaultActionDeny
-	if cfg != nil && cfg.Security.DefaultAction != "" {
-		defaultAction = cfg.Security.DefaultAction
+	if in.Config != nil && in.Config.Security.DefaultAction != "" {
+		defaultAction = in.Config.Security.DefaultAction
 	}
 
-	if _, matched := matchAllowResource(uri, srv.AllowResources); !matched && defaultAction != config.DefaultActionAllow {
-		return "", &protocol.ProtocolError{
+	matchedAR, matched := matchAllowResource(uri, in.Server.AllowResources)
+	if !matched && defaultAction != config.DefaultActionAllow {
+		return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrPolicyDenied,
 			Message: fmt.Sprintf("policy denied: resource URI %q does not match allow_resources", uri),
+		})
+	}
+
+	// 5. Risk / Taint / HITL governance when require_hitl or risk_level is high/critical.
+	resolvedRiskLevel = normalizeAuditRiskLevel(matchedAR.RiskLevel)
+	decision := "ALLOW"
+	if matchedAR.RequireHitl || resolvedRiskLevel == "high" || resolvedRiskLevel == "critical" {
+		taintState, terr := fetchLiveSessionTaint(ctx, in.Clients.taint, in.LocalTaintCache, in.SessionID, in.StrictDaemon, in.Standalone)
+		if terr != nil {
+			return resourcesReadPipelineOutput{}, auditFail(terr)
+		}
+		currentTaintFlags = taintState.TaintFlags
+
+		var taintCfg config.TaintPolicyConfig
+		if in.Config != nil {
+			taintCfg = in.Config.Security.TaintPolicy
+		}
+		synthEval := &policy.EvalResult{
+			Allowed:   true,
+			ServerID:  in.ServerID,
+			ToolName:  "resources/read",
+			RiskLevel: resolvedRiskLevel,
+		}
+		if _, terr := policy.EvaluateTaintForTool(taintState, taintCfg, synthEval); terr != nil {
+			return resourcesReadPipelineOutput{}, auditFail(terr)
+		}
+
+		if herr := runNonToolHITLApproval(ctx, nonToolHITLInput{
+			ServerID:     in.ServerID,
+			SessionID:    in.SessionID,
+			Config:       in.Config,
+			SM:           in.SM,
+			Clients:      in.Clients,
+			HITLApprover: in.HITLApprover,
+			HITLRegistry: in.HITLRegistry,
+			IsKilled:     isKilled,
+			StrictDaemon: in.StrictDaemon,
+			Standalone:   in.Standalone,
+			RequestID:    in.RequestID,
+			ToolName:     "resources/read",
+			RiskLevel:    resolvedRiskLevel,
+			Taint:        taintState,
+			RawParams:    in.RawParams,
+		}); herr != nil {
+			return resourcesReadPipelineOutput{}, auditFail(herr)
+		}
+		decision = "HITL_APPROVE"
+	}
+
+	// 6. Synchronous pre-audit (-32019 fail-closed).
+	preAudited := false
+	requiresSyncPreAudit := resolvedRiskLevel == "medium" ||
+		resolvedRiskLevel == "high" ||
+		resolvedRiskLevel == "critical" ||
+		decision == "HITL_APPROVE"
+	if requiresSyncPreAudit && !in.Standalone && in.Clients.audit != nil {
+		if aerr := emitPreForwardSyncAudit(ctx, in.Clients.audit, in.Standalone, in.StrictDaemon, ipc.AuditRecord{
+			SessionID:     in.SessionID,
+			ServerID:      in.ServerID,
+			ToolName:      "resources/read",
+			ArgsSHA256:    argsSHA256,
+			Decision:      decision,
+			ErrorCode:     0,
+			RiskLevel:     resolvedRiskLevel,
+			TaintFlags:    currentTaintFlags,
+			LatencyUs:     time.Since(startTime).Microseconds(),
+			OperationName: "resources/read",
+			ToolCallID:    canonicalIDKey(in.RequestID),
+		}); aerr != nil {
+			return resourcesReadPipelineOutput{}, aerr
+		}
+		preAudited = true
+	}
+
+	return resourcesReadPipelineOutput{
+		URI:        uri,
+		RiskLevel:  resolvedRiskLevel,
+		Decision:   decision,
+		TaintFlags: currentTaintFlags,
+		ArgsSHA256: argsSHA256,
+		PreAudited: preAudited,
+	}, nil
+}
+
+// evaluatePromptsGetPipeline enforces Step 1 (Kill Switch & DRIFT_BLOCKED),
+// Step 2 (params.name validation), and optional allow_prompts allowlist, taint,
+// HITL, and synchronous pre-audit (-32019) governance. When len(srv.AllowPrompts) == 0,
+// existing M3 backward compatibility is preserved while still enforcing DRIFT_BLOCKED
+// (-32010) and Kill Switch (-32014).
+//
+// Ownership invariant: evaluatePromptsGetPipeline emits recordInboundDenialAudit
+// internally on all failures except ErrAuditLedgerUnavailable (-32019). Callers
+// (stdio.go, http_proxy.go) MUST NOT double-audit errors returned by this function.
+func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput) (promptsGetPipelineOutput, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	startTime := in.StartTime
+	if startTime.IsZero() {
+		startTime = time.Now()
+	}
+
+	resolvedRiskLevel := "low"
+	var currentTaintFlags uint32
+	if in.LocalTaintCache != nil {
+		if snap, ok := in.LocalTaintCache.Get(in.SessionID); ok {
+			currentTaintFlags = snap.TaintFlags
+		}
+	}
+	argsSHA256 := sha256Hex(in.RawParams)
+
+	auditFail := func(err error) error {
+		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+		if code != protocol.ErrAuditLedgerUnavailable {
+			recordInboundDenialAudit(
+				ctx,
+				in.Clients.audit,
+				in.Standalone,
+				in.SessionID,
+				in.ServerID,
+				"prompts/get",
+				"prompts/get",
+				in.RawParams,
+				resolvedRiskLevel,
+				currentTaintFlags,
+				false,
+				in.RequestID,
+				code,
+				startTime,
+			)
+		}
+		return err
+	}
+
+	isKilled := func() bool {
+		if in.SM != nil && in.SM.SessionState() == protocol.SessionStateKilled {
+			return true
+		}
+		if in.IsKilled != nil && in.IsKilled() {
+			return true
+		}
+		return false
+	}
+
+	// 1. Kill Switch (-32014) + Session/Drift state check (-32010).
+	if isKilled() {
+		return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrKillSwitchActive,
+			Message: "kill switch active",
+		})
+	}
+	if in.SM != nil {
+		if err := in.SM.CheckRequestAllowed("prompts/get"); err != nil {
+			return promptsGetPipelineOutput{}, auditFail(err)
 		}
 	}
 
-	return uri, nil
+	// 2. Parse & validate non-empty params.name (-32600).
+	if len(bytes.TrimSpace(in.RawParams)) == 0 {
+		return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrInvalidRequest,
+			Message: "prompts/get requires params object",
+		})
+	}
+	var params struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(in.RawParams, &params); err != nil || strings.TrimSpace(params.Name) == "" {
+		return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrInvalidRequest,
+			Message: "prompts/get requires non-empty string params.name",
+		})
+	}
+	promptName := params.Name
+
+	// 4. Backward compatibility when allow_prompts is unconfigured.
+	if len(in.Server.AllowPrompts) == 0 {
+		return promptsGetPipelineOutput{
+			PromptName:   promptName,
+			PromptTaints: nil,
+			RiskLevel:    "low",
+			Decision:     "ALLOW",
+			TaintFlags:   currentTaintFlags,
+			ArgsSHA256:   argsSHA256,
+			PreAudited:   false,
+		}, nil
+	}
+
+	// 3. Enforce allow_prompts matching, risk/taint/HITL, and sync pre-audit.
+	defaultAction := config.DefaultActionDeny
+	if in.Config != nil && in.Config.Security.DefaultAction != "" {
+		defaultAction = in.Config.Security.DefaultAction
+	}
+	matchedAP, matched := findAllowPromptConfig(in.Server.AllowPrompts, promptName)
+	if !matched && defaultAction != config.DefaultActionAllow {
+		return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrPolicyDenied,
+			Message: fmt.Sprintf("policy denied: prompt %q does not match allow_prompts", promptName),
+		})
+	}
+
+	resolvedRiskLevel = normalizeAuditRiskLevel(matchedAP.RiskLevel)
+	decision := "ALLOW"
+	if matchedAP.RequireHitl || resolvedRiskLevel == "high" || resolvedRiskLevel == "critical" {
+		taintState, terr := fetchLiveSessionTaint(ctx, in.Clients.taint, in.LocalTaintCache, in.SessionID, in.StrictDaemon, in.Standalone)
+		if terr != nil {
+			return promptsGetPipelineOutput{}, auditFail(terr)
+		}
+		currentTaintFlags = taintState.TaintFlags
+
+		var taintCfg config.TaintPolicyConfig
+		if in.Config != nil {
+			taintCfg = in.Config.Security.TaintPolicy
+		}
+		synthEval := &policy.EvalResult{
+			Allowed:   true,
+			ServerID:  in.ServerID,
+			ToolName:  "prompts/get",
+			RiskLevel: resolvedRiskLevel,
+		}
+		if _, terr := policy.EvaluateTaintForTool(taintState, taintCfg, synthEval); terr != nil {
+			return promptsGetPipelineOutput{}, auditFail(terr)
+		}
+
+		if herr := runNonToolHITLApproval(ctx, nonToolHITLInput{
+			ServerID:     in.ServerID,
+			SessionID:    in.SessionID,
+			Config:       in.Config,
+			SM:           in.SM,
+			Clients:      in.Clients,
+			HITLApprover: in.HITLApprover,
+			HITLRegistry: in.HITLRegistry,
+			IsKilled:     isKilled,
+			StrictDaemon: in.StrictDaemon,
+			Standalone:   in.Standalone,
+			RequestID:    in.RequestID,
+			ToolName:     "prompts/get",
+			RiskLevel:    resolvedRiskLevel,
+			Taint:        taintState,
+			RawParams:    in.RawParams,
+		}); herr != nil {
+			return promptsGetPipelineOutput{}, auditFail(herr)
+		}
+		decision = "HITL_APPROVE"
+	}
+
+	preAudited := false
+	requiresSyncPreAudit := resolvedRiskLevel == "medium" ||
+		resolvedRiskLevel == "high" ||
+		resolvedRiskLevel == "critical" ||
+		decision == "HITL_APPROVE"
+	if requiresSyncPreAudit && !in.Standalone && in.Clients.audit != nil {
+		if aerr := emitPreForwardSyncAudit(ctx, in.Clients.audit, in.Standalone, in.StrictDaemon, ipc.AuditRecord{
+			SessionID:     in.SessionID,
+			ServerID:      in.ServerID,
+			ToolName:      "prompts/get",
+			ArgsSHA256:    argsSHA256,
+			Decision:      decision,
+			ErrorCode:     0,
+			RiskLevel:     resolvedRiskLevel,
+			TaintFlags:    currentTaintFlags,
+			LatencyUs:     time.Since(startTime).Microseconds(),
+			OperationName: "prompts/get",
+			ToolCallID:    canonicalIDKey(in.RequestID),
+		}); aerr != nil {
+			return promptsGetPipelineOutput{}, aerr
+		}
+		preAudited = true
+	}
+
+	var promptTaints []string
+	if len(matchedAP.TaintOnRead) > 0 {
+		promptTaints = append([]string(nil), matchedAP.TaintOnRead...)
+	}
+	return promptsGetPipelineOutput{
+		PromptName:   promptName,
+		PromptTaints: promptTaints,
+		RiskLevel:    resolvedRiskLevel,
+		Decision:     decision,
+		TaintFlags:   currentTaintFlags,
+		ArgsSHA256:   argsSHA256,
+		PreAudited:   preAudited,
+	}, nil
+}
+
+func findAllowPromptConfig(prompts []config.AllowPromptConfig, name string) (config.AllowPromptConfig, bool) {
+	for _, p := range prompts {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return config.AllowPromptConfig{}, false
+}
+
+func fetchLiveSessionTaint(
+	ctx context.Context,
+	taintClient TaintClient,
+	localCache *taint.LocalTaintCache,
+	sessionID string,
+	strictDaemon bool,
+	standalone bool,
+) (policy.TaintState, error) {
+	if taintClient == nil {
+		return policy.TaintState{SessionID: sessionID}, nil
+	}
+	taintState, terr := taintClient.GetSessionTaint(ctx, sessionID)
+	if terr != nil {
+		if strictDaemon && !standalone {
+			return policy.TaintState{}, &protocol.ProtocolError{
+				Code:    protocol.ErrControlPlaneUnavailable,
+				Message: fmt.Sprintf("get session taint failed: %v", terr),
+			}
+		}
+		return policy.TaintState{SessionID: sessionID}, nil
+	}
+	if localCache != nil {
+		localCache.ApplyUpdate(taint.Snapshot{
+			SessionID:    taintState.SessionID,
+			TaintFlags:   taintState.TaintFlags,
+			ActiveTaints: append([]string(nil), taintState.ActiveTaints...),
+			TaintEpoch:   taintState.TaintEpoch,
+			TaintReason:  taintState.TaintReason,
+		})
+	}
+	return taintState, nil
+}
+
+type nonToolHITLInput struct {
+	ServerID     string
+	SessionID    string
+	Config       *config.Config
+	SM           *protocol.SessionStateMachine
+	Clients      pipelineClients
+	HITLApprover policy.HITLApprover
+	HITLRegistry *hitlCancelRegistry
+	IsKilled     func() bool
+	StrictDaemon bool
+	Standalone   bool
+	RequestID    json.RawMessage
+	ToolName     string
+	RiskLevel    string
+	Taint        policy.TaintState
+	RawParams    json.RawMessage
+}
+
+func runNonToolHITLApproval(ctx context.Context, in nonToolHITLInput) error {
+	if in.IsKilled != nil && in.IsKilled() {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrKillSwitchActive,
+			Message: "kill switch active",
+		}
+	}
+	if in.HITLApprover == nil && in.Clients.hitl == nil {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrHITLTimeoutOrRejected,
+			Message: fmt.Sprintf("%s requires HITL approval, but no HITL handler is configured", in.ToolName),
+		}
+	}
+	if in.SM != nil {
+		if serr := in.SM.SetSuspendedHITL(); serr != nil {
+			return serr
+		}
+		defer func() { _ = in.SM.ResumeFromHITL() }()
+	}
+
+	hitlTimeoutSec := config.DefaultHitlTimeoutSec
+	if in.Config != nil && in.Config.Daemon.HitlTimeoutSec > 0 {
+		hitlTimeoutSec = in.Config.Daemon.HitlTimeoutSec
+	}
+
+	card := policy.BuildSanitizedHITLCard(policy.HITLCardInput{
+		SessionID: in.SessionID,
+		ServerID:  in.ServerID,
+		ToolName:  in.ToolName,
+		RiskLevel: in.RiskLevel,
+		Taint:     in.Taint,
+		Arguments: in.RawParams,
+		TTLSec:    hitlTimeoutSec,
+	})
+	card.AllowMultiCallLease = false
+	card.SuggestedLeaseScope = nil
+
+	hitlCtx, hitlCancel := context.WithTimeout(ctx, time.Duration(hitlTimeoutSec)*time.Second)
+	regID, reqMapKey, alreadyKilled := in.HITLRegistry.registerForRequest(in.SessionID, in.RequestID, hitlCancel)
+	if alreadyKilled {
+		hitlCancel()
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrKillSwitchActive,
+			Message: "kill switch active",
+		}
+	}
+	defer func() {
+		in.HITLRegistry.unregister(regID, reqMapKey)
+		hitlCancel()
+	}()
+
+	if in.HITLApprover != nil {
+		cardBytes, merr := json.Marshal(card)
+		if merr != nil {
+			return &protocol.ProtocolError{
+				Code:    protocol.ErrHITLTimeoutOrRejected,
+				Message: fmt.Sprintf("marshal HITL card: %v", merr),
+			}
+		}
+		approved, aerr := in.HITLApprover.ApproveReverseRequest(hitlCtx, policy.ReverseRequestInfo{
+			ServerID:  in.ServerID,
+			SessionID: in.SessionID,
+			Method:    in.ToolName,
+			Params:    cardBytes,
+		})
+		if in.IsKilled != nil && in.IsKilled() {
+			return &protocol.ProtocolError{
+				Code:    protocol.ErrKillSwitchActive,
+				Message: "kill switch active",
+			}
+		}
+		if aerr != nil || !approved {
+			return &protocol.ProtocolError{
+				Code:    protocol.ErrHITLTimeoutOrRejected,
+				Message: fmt.Sprintf("HITL approval rejected or timed out for %s", in.ToolName),
+			}
+		}
+		return nil
+	}
+
+	approved, hitlDecision, herr := in.Clients.hitl.RequestHITL(hitlCtx, card, hitlTimeoutSec)
+	if strings.EqualFold(hitlDecision, "killed") || (in.IsKilled != nil && in.IsKilled()) {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrKillSwitchActive,
+			Message: "kill switch active",
+		}
+	}
+	if pe, ok := protocol.AsProtocolError(herr); ok && pe.Code == protocol.ErrKillSwitchActive {
+		return pe
+	}
+	if herr != nil {
+		if in.StrictDaemon && !in.Standalone && errors.Is(herr, ipc.ErrUnavailable) {
+			return &protocol.ProtocolError{
+				Code:    protocol.ErrControlPlaneUnavailable,
+				Message: fmt.Sprintf("HITL control plane unavailable: %v", herr),
+			}
+		}
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrHITLTimeoutOrRejected,
+			Message: fmt.Sprintf("HITL approval failed or timed out for %s: %v", in.ToolName, herr),
+		}
+	}
+	if !approved {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrHITLTimeoutOrRejected,
+			Message: fmt.Sprintf("HITL approval denied for %s", in.ToolName),
+		}
+	}
+	return nil
+}
+
+func emitPreForwardSyncAudit(
+	ctx context.Context,
+	auditClient AuditClient,
+	standalone bool,
+	strictDaemon bool,
+	rec ipc.AuditRecord,
+) error {
+	aerr := emitAuditRecord(ctx, auditClient, standalone, rec, true)
+	if aerr != nil {
+		if pe, ok := protocol.AsProtocolError(aerr); ok && pe.Code == protocol.ErrControlPlaneUnavailable && strictDaemon {
+			return pe
+		}
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrAuditLedgerUnavailable,
+			Message: fmt.Sprintf("audit ledger unavailable: %v", aerr),
+		}
+	}
+	return nil
 }
 
 func matchAllowResource(rawURI string, allowResources []config.AllowResourceConfig) (config.AllowResourceConfig, bool) {

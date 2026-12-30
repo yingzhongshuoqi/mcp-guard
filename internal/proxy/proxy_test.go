@@ -1085,7 +1085,7 @@ func TestHTTPProxy_SessionParityBatchOriginAndSSRF(t *testing.T) {
 		return resp, string(b)
 	}
 
-	// 1. Unknown server -> 404; stdio server -> 400 (-32600); GET without Mcp-Session-Id -> 400; DELETE -> 405
+	// 1. Unknown server -> 404; stdio server -> 400 (-32600); GET/DELETE without Mcp-Session-Id -> 400; PUT -> 405
 	r404, _ := doPost("/mcp/missing", nil, `{}`)
 	if r404.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown server, got %d", r404.StatusCode)
@@ -1105,8 +1105,17 @@ func TestHTTPProxy_SessionParityBatchOriginAndSSRF(t *testing.T) {
 		t.Fatalf("DELETE request failed: %v", delErr)
 	}
 	_ = delResp.Body.Close()
-	if delResp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("expected 405 on DELETE, got %d", delResp.StatusCode)
+	if delResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on DELETE without Mcp-Session-Id, got %d", delResp.StatusCode)
+	}
+	putReq, _ := http.NewRequest(http.MethodPut, proxySrv.URL+"/mcp/allowed_srv", nil)
+	putResp, putErr := http.DefaultClient.Do(putReq)
+	if putErr != nil {
+		t.Fatalf("PUT request failed: %v", putErr)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on PUT, got %d", putResp.StatusCode)
 	}
 
 	// 2. Origin checks (403 on null / subdomain spoof; allowed on chrome-extension)

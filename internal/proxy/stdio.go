@@ -211,9 +211,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	if isSingleConnPipe(ipcClient) {
 		auditIPCClient = nil
 	}
-	clients, effectiveApprover := resolvePipelineClients(
+	clients, effectiveApprover := resolvePipelineClientsWithStateDir(
 		opts.Standalone,
 		auditIPCClient,
+		stateDir,
 		opts.TaintClient,
 		opts.LeaseClient,
 		opts.HITLClient,
@@ -448,83 +449,113 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 	// Handle a single decoded response/notification/reverse-request object from child stdout.
 	handleChildResponse := func(env *protocol.JSONRPCEnvelope) ([]byte, bool) {
-		if env.IsNotification() {
-			if env.Method == "notifications/tools/list_changed" {
-				sm.OnToolsListChanged()
+		// Strict frame direction separation (PROTO-03):
+		// Frames with Method != "" are ALWAYS server->client requests or notifications and
+		// MUST NEVER touch internalInflight or inflight.
+		if env.Method != "" {
+			if !env.IsRequest() {
+				if env.Method == "notifications/tools/list_changed" {
+					sm.OnToolsListChanged()
+				}
+				if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
+					return nil, false
+				}
+				raw, merr := env.MarshalJSON()
+				if merr != nil {
+					return nil, false
+				}
+				return raw, true
 			}
+
+			// Handle governed child -> client reverse requests asynchronously so childOutDone never blocks on HITL.
+			if policy.IsGovernedReverseMethod(env.Method) {
+				reqCopy := cloneEnvelope(env)
+				reverseWg.Add(1)
+				go func() {
+					defer reverseWg.Done()
+					hitlSec := cfg.Daemon.HitlTimeoutSec
+					if hitlSec <= 0 {
+						hitlSec = config.DefaultHitlTimeoutSec
+					}
+					revCtx, revCancel := context.WithTimeout(revRootCtx, time.Duration(hitlSec)*time.Second)
+					defer revCancel()
+
+					revErr := policy.EvaluateReverseRequest(revCtx, srv, opts.ServerID, sessionID, reqCopy.Method, reqCopy.Params, effectiveApprover)
+					if revErr != nil {
+						code, msg := extractProtoErr(revErr, protocol.ErrPolicyDenied)
+						if errResp, merr := protocol.MarshalErrorResponse(reqCopy.ID, code, msg); merr == nil {
+							_ = writeChild(errResp)
+						}
+						return
+					}
+
+					idKey := canonicalIDKey(reqCopy.ID)
+					if idKey == "" {
+						if errResp, merr := protocol.MarshalErrorResponse(reqCopy.ID, protocol.ErrHITLTimeoutOrRejected, "reverse request missing valid id"); merr == nil {
+							_ = writeChild(errResp)
+						}
+						return
+					}
+					reverseMu.Lock()
+					pendingReverseReqs[idKey] = struct{}{}
+					reverseMu.Unlock()
+
+					if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, reqCopy.Method, reqCopy); rerr != nil {
+						reverseMu.Lock()
+						delete(pendingReverseReqs, idKey)
+						reverseMu.Unlock()
+						if errResp, merr := protocol.MarshalErrorResponse(reqCopy.ID, protocol.ErrInvalidRequest, "failed to redact reverse request"); merr == nil {
+							_ = writeChild(errResp)
+						}
+						return
+					}
+
+					raw, merr := reqCopy.MarshalJSON()
+					if merr != nil {
+						reverseMu.Lock()
+						delete(pendingReverseReqs, idKey)
+						reverseMu.Unlock()
+						if errResp, eerr := protocol.MarshalErrorResponse(reqCopy.ID, protocol.ErrInvalidRequest, "failed to marshal reverse request"); eerr == nil {
+							_ = writeChild(errResp)
+						}
+						return
+					}
+					if werr := writeOut(raw); werr != nil {
+						reverseMu.Lock()
+						delete(pendingReverseReqs, idKey)
+						reverseMu.Unlock()
+						if errResp, eerr := protocol.MarshalErrorResponse(reqCopy.ID, protocol.ErrHITLTimeoutOrRejected, "failed to forward reverse request to client"); eerr == nil {
+							_ = writeChild(errResp)
+						}
+					}
+				}()
+				return nil, false
+			}
+
+			// Non-governed server->client requests (e.g., roots/list, ping):
+			// track in pendingReverseReqs, redact, marshal, and forward to client without touching inflight.
+			idKey := canonicalIDKey(env.ID)
+			if idKey == "" {
+				return nil, false
+			}
+			reverseMu.Lock()
+			pendingReverseReqs[idKey] = struct{}{}
+			reverseMu.Unlock()
+
 			if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
+				reverseMu.Lock()
+				delete(pendingReverseReqs, idKey)
+				reverseMu.Unlock()
 				return nil, false
 			}
 			raw, merr := env.MarshalJSON()
 			if merr != nil {
+				reverseMu.Lock()
+				delete(pendingReverseReqs, idKey)
+				reverseMu.Unlock()
 				return nil, false
 			}
 			return raw, true
-		}
-
-		// Handle child -> client reverse requests asynchronously so childOutDone never blocks on HITL.
-		if env.IsRequest() && policy.IsGovernedReverseMethod(env.Method) {
-			reqCopy := cloneEnvelope(env)
-			reverseWg.Add(1)
-			go func() {
-				defer reverseWg.Done()
-				hitlSec := cfg.Daemon.HitlTimeoutSec
-				if hitlSec <= 0 {
-					hitlSec = config.DefaultHitlTimeoutSec
-				}
-				revCtx, revCancel := context.WithTimeout(revRootCtx, time.Duration(hitlSec)*time.Second)
-				defer revCancel()
-
-				revErr := policy.EvaluateReverseRequest(revCtx, srv, opts.ServerID, sessionID, reqCopy.Method, reqCopy.Params, effectiveApprover)
-				if revErr != nil {
-					code, msg := extractProtoErr(revErr, protocol.ErrPolicyDenied)
-					if errResp, merr := protocol.MarshalErrorResponse(reqCopy.ID, code, msg); merr == nil {
-						_ = writeChild(errResp)
-					}
-					return
-				}
-
-				idKey := canonicalIDKey(reqCopy.ID)
-				if idKey == "" {
-					if errResp, merr := protocol.MarshalErrorResponse(reqCopy.ID, protocol.ErrHITLTimeoutOrRejected, "reverse request missing valid id"); merr == nil {
-						_ = writeChild(errResp)
-					}
-					return
-				}
-				reverseMu.Lock()
-				pendingReverseReqs[idKey] = struct{}{}
-				reverseMu.Unlock()
-
-				if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, reqCopy.Method, reqCopy); rerr != nil {
-					reverseMu.Lock()
-					delete(pendingReverseReqs, idKey)
-					reverseMu.Unlock()
-					if errResp, merr := protocol.MarshalErrorResponse(reqCopy.ID, protocol.ErrInvalidRequest, "failed to redact reverse request"); merr == nil {
-						_ = writeChild(errResp)
-					}
-					return
-				}
-
-				raw, merr := reqCopy.MarshalJSON()
-				if merr != nil {
-					reverseMu.Lock()
-					delete(pendingReverseReqs, idKey)
-					reverseMu.Unlock()
-					if errResp, eerr := protocol.MarshalErrorResponse(reqCopy.ID, protocol.ErrInvalidRequest, "failed to marshal reverse request"); eerr == nil {
-						_ = writeChild(errResp)
-					}
-					return
-				}
-				if werr := writeOut(raw); werr != nil {
-					reverseMu.Lock()
-					delete(pendingReverseReqs, idKey)
-					reverseMu.Unlock()
-					if errResp, eerr := protocol.MarshalErrorResponse(reqCopy.ID, protocol.ErrHITLTimeoutOrRejected, "failed to forward reverse request to client"); eerr == nil {
-						_ = writeChild(errResp)
-					}
-				}
-			}()
-			return nil, false
 		}
 
 		idKey := canonicalIDKey(env.ID)
@@ -833,6 +864,48 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		return nil
 	}
 
+	var inboundWg sync.WaitGroup
+	var activeWorkersMu sync.Mutex
+	activeWorkers := make(map[string]chan struct{})
+
+	cancelInboundHITLByRequestID := func(reqID json.RawMessage) {
+		if hitlReg.cancelByRequestID(sessionID, reqID) {
+			return
+		}
+		idKey := canonicalIDKey(reqID)
+		if idKey == "" {
+			return
+		}
+		activeWorkersMu.Lock()
+		doneCh, active := activeWorkers[idKey]
+		activeWorkersMu.Unlock()
+		if !active {
+			return
+		}
+		// Handle pipelined notifications/cancelled arriving before the worker reaches registerForRequest.
+		go func(rawID json.RawMessage, ch <-chan struct{}) {
+			ticker := time.NewTicker(2 * time.Millisecond)
+			defer ticker.Stop()
+			deadline := time.NewTimer(500 * time.Millisecond)
+			defer deadline.Stop()
+			for {
+				if hitlReg.cancelByRequestID(sessionID, rawID) {
+					return
+				}
+				select {
+				case <-ch:
+					_ = hitlReg.cancelByRequestID(sessionID, rawID)
+					return
+				case <-ctx.Done():
+					return
+				case <-deadline.C:
+					return
+				case <-ticker.C:
+				}
+			}
+		}(append(json.RawMessage(nil), reqID...), doneCh)
+	}
+
 	// Process a single inbound JSON-RPC item (for both single frames and batch array items).
 	prepareInboundItem := func(rawItem json.RawMessage) (env protocol.JSONRPCEnvelope, canon []byte, meta outboundCallMeta, trackInflight bool, immediateResp json.RawMessage) {
 		startTime := time.Now()
@@ -1030,17 +1103,87 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			forwardRaw = res.ForwardRaw
 
 		case "resources/read":
-			uri, rerr := evaluateResourcesReadPipeline(cfg, srv, sm, nil, env.Params)
+			rres, rerr := evaluateResourcesReadPipeline(ctx, resourcesReadPipelineInput{
+				ServerID:        opts.ServerID,
+				SessionID:       sessionID,
+				Config:          cfg,
+				Server:          srv,
+				SM:              sm,
+				Clients:         clients,
+				HITLApprover:    opts.HITLApprover,
+				HITLRegistry:    hitlReg,
+				LocalTaintCache: localTaintCache,
+				StrictDaemon:    strictDaemon,
+				Standalone:      opts.Standalone,
+				RequestID:       env.ID,
+				StartTime:       startTime,
+				RawParams:       env.Params,
+			})
 			if rerr != nil {
 				if !env.IsNotification() {
 					code, msg := extractProtoErr(rerr, protocol.ErrPolicyDenied)
-					recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, "resources/read", "resources/read", env.Params, "low", 0, false, env.ID, code, startTime)
 					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
 					return env, nil, meta, false, resp
 				}
 				return env, nil, meta, false, nil
 			}
-			meta.resourceURI = uri
+			meta.resourceURI = rres.URI
+			meta.riskLevel = rres.RiskLevel
+			meta.decision = rres.Decision
+			meta.taintFlags = rres.TaintFlags
+			meta.argsSHA256 = rres.ArgsSHA256
+			meta.preAudited = rres.PreAudited
+
+		case "prompts/get":
+			pres, perr := evaluatePromptsGetPipeline(ctx, promptsGetPipelineInput{
+				ServerID:        opts.ServerID,
+				SessionID:       sessionID,
+				Config:          cfg,
+				Server:          srv,
+				SM:              sm,
+				Clients:         clients,
+				HITLApprover:    opts.HITLApprover,
+				HITLRegistry:    hitlReg,
+				LocalTaintCache: localTaintCache,
+				StrictDaemon:    strictDaemon,
+				Standalone:      opts.Standalone,
+				RequestID:       env.ID,
+				StartTime:       startTime,
+				RawParams:       env.Params,
+			})
+			if perr != nil {
+				if !env.IsNotification() {
+					code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
+					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					return env, nil, meta, false, resp
+				}
+				return env, nil, meta, false, nil
+			}
+			meta.promptTaints = pres.PromptTaints
+			meta.riskLevel = pres.RiskLevel
+			meta.decision = pres.Decision
+			meta.taintFlags = pres.TaintFlags
+			meta.argsSHA256 = pres.ArgsSHA256
+			meta.preAudited = pres.PreAudited
+
+		case "notifications/cancelled":
+			if err := checkAndTransitionInbound(sm, &env); err != nil {
+				if !env.IsNotification() {
+					code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
+					recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
+					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					return env, nil, meta, false, resp
+				}
+				return env, nil, meta, false, nil
+			}
+			var cancelParams struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if len(bytes.TrimSpace(env.Params)) > 0 {
+				if uerr := json.Unmarshal(env.Params, &cancelParams); uerr == nil && len(bytes.TrimSpace(cancelParams.RequestID)) > 0 {
+					cancelInboundHITLByRequestID(cancelParams.RequestID)
+				}
+			}
 
 		case "tasks/get", "tasks/result":
 			if err := checkAndTransitionInbound(sm, &env); err != nil {
@@ -1076,6 +1219,139 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			return env, nil, meta, false, nil
 		}
 		return env, c, meta, env.IsRequest(), nil
+	}
+
+	processSingleItem := func(rawItem json.RawMessage) {
+		env, canon, meta, trackInflight, immResp := prepareInboundItem(rawItem)
+		if immResp != nil {
+			_ = writeOut(immResp)
+			return
+		}
+		if canon == nil {
+			return
+		}
+
+		if trackInflight {
+			idKey := canonicalIDKey(env.ID)
+			if idKey != "" {
+				inflightMu.Lock()
+				inflight[idKey] = inflightEntry{
+					meta:  meta,
+					epoch: sm.CatalogEpoch(),
+				}
+				inflightMu.Unlock()
+			}
+		}
+
+		if werr := writeChild(canon); werr != nil && trackInflight {
+			idKey := canonicalIDKey(env.ID)
+			removed := false
+			if idKey != "" {
+				inflightMu.Lock()
+				if _, exists := inflight[idKey]; exists {
+					delete(inflight, idKey)
+					removed = true
+				}
+				inflightMu.Unlock()
+			}
+			if removed {
+				code := protocol.ErrControlPlaneUnavailable
+				msg := "upstream stdio write failed"
+				if sm.SessionState() == protocol.SessionStateKilled {
+					code = protocol.ErrKillSwitchActive
+					msg = "kill switch active"
+				}
+				if resp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
+					_ = writeOut(resp)
+				}
+			}
+		}
+	}
+
+	processBatchItems := func(items []json.RawMessage) {
+		tracker := &batchTracker{
+			slots: make([]json.RawMessage, len(items)),
+		}
+		type forwardItem struct {
+			slotIdx       int
+			env           protocol.JSONRPCEnvelope
+			canon         []byte
+			meta          outboundCallMeta
+			trackInflight bool
+		}
+		var toForward []forwardItem
+
+		for idx, rawItem := range items {
+			env, canon, meta, trackInflight, immResp := prepareInboundItem(rawItem)
+			if immResp != nil {
+				tracker.slots[idx] = immResp
+				continue
+			}
+			if canon == nil {
+				continue
+			}
+			if trackInflight {
+				tracker.pending++
+			}
+			toForward = append(toForward, forwardItem{
+				slotIdx:       idx,
+				env:           env,
+				canon:         canon,
+				meta:          meta,
+				trackInflight: trackInflight,
+			})
+		}
+
+		if len(toForward) == 0 || tracker.pending == 0 {
+			for _, fw := range toForward {
+				_ = writeChild(fw.canon)
+			}
+			if out, ok := marshalBatchResponses(tracker.slots); ok {
+				_ = writeOut(out)
+			}
+			return
+		}
+
+		for _, fw := range toForward {
+			if fw.trackInflight {
+				idKey := canonicalIDKey(fw.env.ID)
+				if idKey != "" {
+					inflightMu.Lock()
+					inflight[idKey] = inflightEntry{
+						meta:    fw.meta,
+						epoch:   sm.CatalogEpoch(),
+						batch:   tracker,
+						slotIdx: fw.slotIdx,
+					}
+					inflightMu.Unlock()
+				}
+			}
+			if werr := writeChild(fw.canon); werr != nil && fw.trackInflight {
+				idKey := canonicalIDKey(fw.env.ID)
+				removed := false
+				if idKey != "" {
+					inflightMu.Lock()
+					if _, exists := inflight[idKey]; exists {
+						delete(inflight, idKey)
+						removed = true
+					}
+					inflightMu.Unlock()
+				}
+				if removed {
+					code := protocol.ErrControlPlaneUnavailable
+					msg := "upstream stdio write failed"
+					if sm.SessionState() == protocol.SessionStateKilled {
+						code = protocol.ErrKillSwitchActive
+						msg = "kill switch active"
+					}
+					if resp, merr := protocol.MarshalErrorResponse(fw.env.ID, code, msg); merr == nil {
+						if out, ready := completeBatchSlot(tracker, fw.slotIdx, resp); ready {
+							_ = writeOut(out)
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// Read client stdin frames until EOF or ctx cancellation.
@@ -1119,130 +1395,102 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			continue
 		}
 
+		smState := sm.SessionState()
+		canAsyncDispatch := smState == protocol.SessionStateActive || smState == protocol.SessionStateSuspendedHITL
+
 		if !isBatch {
-			env, canon, meta, trackInflight, immResp := prepareInboundItem(items[0])
-			if immResp != nil {
-				_ = writeOut(immResp)
-				continue
-			}
-			if canon == nil {
-				continue
-			}
-
-			if trackInflight {
-				idKey := canonicalIDKey(env.ID)
+			if canAsyncDispatch && isBlockingInboundItem(items[0]) {
+				rawCopy := append(json.RawMessage(nil), items[0]...)
+				idKey := canonicalIDKey(extractTopLevelID(rawCopy))
+				var doneCh chan struct{}
 				if idKey != "" {
-					inflightMu.Lock()
-					inflight[idKey] = inflightEntry{
-						meta:  meta,
-						epoch: sm.CatalogEpoch(),
+					doneCh = make(chan struct{})
+					activeWorkersMu.Lock()
+					activeWorkers[idKey] = doneCh
+					activeWorkersMu.Unlock()
+				}
+				inboundWg.Add(1)
+				go func(item json.RawMessage, reqKey string, ch chan struct{}) {
+					defer inboundWg.Done()
+					if ch != nil {
+						defer func() {
+							activeWorkersMu.Lock()
+							if activeWorkers[reqKey] == ch {
+								delete(activeWorkers, reqKey)
+							}
+							activeWorkersMu.Unlock()
+							close(ch)
+						}()
 					}
-					inflightMu.Unlock()
-				}
+					processSingleItem(item)
+				}(rawCopy, idKey, doneCh)
+				continue
 			}
-
-			if werr := writeChild(canon); werr != nil && trackInflight {
-				idKey := canonicalIDKey(env.ID)
-				if idKey != "" {
-					inflightMu.Lock()
-					delete(inflight, idKey)
-					inflightMu.Unlock()
-				}
-				code := protocol.ErrControlPlaneUnavailable
-				msg := "upstream stdio write failed"
-				if sm.SessionState() == protocol.SessionStateKilled {
-					code = protocol.ErrKillSwitchActive
-					msg = "kill switch active"
-				}
-				if resp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
-					_ = writeOut(resp)
-				}
-			}
+			processSingleItem(items[0])
 			continue
 		}
 
 		// Batch array (< 2025-06-18).
-		tracker := &batchTracker{
-			slots: make([]json.RawMessage, len(items)),
-		}
-		type forwardItem struct {
-			slotIdx       int
-			env           protocol.JSONRPCEnvelope
-			canon         []byte
-			meta          outboundCallMeta
-			trackInflight bool
-		}
-		var toForward []forwardItem
-
-		for idx, rawItem := range items {
-			env, canon, meta, trackInflight, immResp := prepareInboundItem(rawItem)
-			if immResp != nil {
-				tracker.slots[idx] = immResp
-				continue
+		if canAsyncDispatch && batchHasBlockingItem(items) {
+			batchCopy := make([]json.RawMessage, len(items))
+			type workerSlot struct {
+				key string
+				ch  chan struct{}
 			}
-			if canon == nil {
-				continue
+			var slots []workerSlot
+			for i, it := range items {
+				batchCopy[i] = append(json.RawMessage(nil), it...)
+				if isBlockingInboundItem(batchCopy[i]) {
+					if idKey := canonicalIDKey(extractTopLevelID(batchCopy[i])); idKey != "" {
+						ch := make(chan struct{})
+						activeWorkersMu.Lock()
+						activeWorkers[idKey] = ch
+						activeWorkersMu.Unlock()
+						slots = append(slots, workerSlot{key: idKey, ch: ch})
+					}
+				}
 			}
-			if trackInflight {
-				tracker.pending++
-			}
-			toForward = append(toForward, forwardItem{
-				slotIdx:       idx,
-				env:           env,
-				canon:         canon,
-				meta:          meta,
-				trackInflight: trackInflight,
-			})
-		}
-
-		if len(toForward) == 0 || tracker.pending == 0 {
-			for _, fw := range toForward {
-				_ = writeChild(fw.canon)
-			}
-			if out, ok := marshalBatchResponses(tracker.slots); ok {
-				_ = writeOut(out)
-			}
+			inboundWg.Add(1)
+			go func(batch []json.RawMessage, tracked []workerSlot) {
+				defer inboundWg.Done()
+				if len(tracked) > 0 {
+					defer func() {
+						activeWorkersMu.Lock()
+						for _, s := range tracked {
+							if activeWorkers[s.key] == s.ch {
+								delete(activeWorkers, s.key)
+							}
+							close(s.ch)
+						}
+						activeWorkersMu.Unlock()
+					}()
+				}
+				processBatchItems(batch)
+			}(batchCopy, slots)
 			continue
 		}
-
-		for _, fw := range toForward {
-			if fw.trackInflight {
-				idKey := canonicalIDKey(fw.env.ID)
-				if idKey != "" {
-					inflightMu.Lock()
-					inflight[idKey] = inflightEntry{
-						meta:    fw.meta,
-						epoch:   sm.CatalogEpoch(),
-						batch:   tracker,
-						slotIdx: fw.slotIdx,
-					}
-					inflightMu.Unlock()
-				}
-			}
-			if werr := writeChild(fw.canon); werr != nil && fw.trackInflight {
-				idKey := canonicalIDKey(fw.env.ID)
-				if idKey != "" {
-					inflightMu.Lock()
-					delete(inflight, idKey)
-					inflightMu.Unlock()
-				}
-				code := protocol.ErrControlPlaneUnavailable
-				msg := "upstream stdio write failed"
-				if sm.SessionState() == protocol.SessionStateKilled {
-					code = protocol.ErrKillSwitchActive
-					msg = "kill switch active"
-				}
-				if resp, merr := protocol.MarshalErrorResponse(fw.env.ID, code, msg); merr == nil {
-					if out, ready := completeBatchSlot(tracker, fw.slotIdx, resp); ready {
-						_ = writeOut(out)
-					}
-				}
-			}
-		}
+		processBatchItems(items)
 	}
 
 	shuttingDown.Store(true)
 	revRootCancel()
+
+	inboundDone := make(chan struct{})
+	go func() {
+		inboundWg.Wait()
+		close(inboundDone)
+	}()
+	select {
+	case <-inboundDone:
+	case <-ctx.Done():
+		hitlReg.cancelAll()
+		_ = procHandle.Kill()
+		select {
+		case <-inboundDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+
 	_ = childStdin.Close()
 	if ctx.Err() != nil {
 		_ = procHandle.Kill()
@@ -1270,6 +1518,30 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	}
 	sm.Close()
 	return nil
+}
+
+func isBlockingInboundItem(rawItem json.RawMessage) bool {
+	var peek struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(rawItem, &peek); err != nil {
+		return false
+	}
+	switch peek.Method {
+	case "tools/call", "resources/read", "prompts/get":
+		return true
+	default:
+		return false
+	}
+}
+
+func batchHasBlockingItem(items []json.RawMessage) bool {
+	for _, it := range items {
+		if isBlockingInboundItem(it) {
+			return true
+		}
+	}
+	return false
 }
 
 func checkAndTransitionInbound(sm *protocol.SessionStateMachine, env *protocol.JSONRPCEnvelope) error {
@@ -1620,6 +1892,12 @@ func validateAndProcessToolsListWithEpoch(
 						Message: serr.Error(),
 					}
 				}
+				if aerr := policyEngine.RegisterToolAnnotations(serverID, ex.RawName, ex.Annotations); aerr != nil {
+					return nil, nil, &protocol.ProtocolError{
+						Code:    protocol.ErrPolicyDenied,
+						Message: aerr.Error(),
+					}
+				}
 			}
 		}
 
@@ -1637,6 +1915,12 @@ func validateAndProcessToolsListWithEpoch(
 				return nil, nil, &protocol.ProtocolError{
 					Code:    protocol.ErrPolicyDenied,
 					Message: serr.Error(),
+				}
+			}
+			if aerr := policyEngine.RegisterToolAnnotations(serverID, ex.RawName, ex.Annotations); aerr != nil {
+				return nil, nil, &protocol.ProtocolError{
+					Code:    protocol.ErrPolicyDenied,
+					Message: aerr.Error(),
 				}
 			}
 		}

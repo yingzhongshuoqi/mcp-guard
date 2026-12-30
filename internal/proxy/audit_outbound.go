@@ -160,6 +160,7 @@ func (t *taskMetaTracker) Get(taskID string) (taskOriginMeta, bool) {
 type outboundCallMeta struct {
 	method             string
 	resourceURI        string
+	promptTaints       []string
 	toolName           string
 	tags               []string
 	riskLevel          string
@@ -635,6 +636,9 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 			}
 		case "prompts/get":
 			addUnique("TAINT_UNTRUSTED_EXTERNAL")
+			for _, label := range in.Meta.promptTaints {
+				addUnique(label)
+			}
 			reason = fmt.Sprintf("untrusted prompts/get server=%s", in.ServerID)
 		case "tasks/get", "tasks/result":
 			if in.Server.UntrustedSource || hasTagFold(effectiveTags, "untrusted_read") {
