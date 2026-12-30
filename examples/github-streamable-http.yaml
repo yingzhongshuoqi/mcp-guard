@@ -62,6 +62,7 @@ servers:
       sampling: "deny"
       elicitation: "deny"
     # 托管凭据：切勿将真实 Token 提交到版本库；若上游响应意外回显此值，MCP-Guard 会自动脱敏并记录 SECRET_LEAK_ATTEMPT
+    auth_bearer_secret: "GITHUB_TOKEN"
     injected_secrets:
       GITHUB_TOKEN: "ghp_REPLACE_WITH_YOUR_FINE_GRAINED_PAT"
     allow_tools:

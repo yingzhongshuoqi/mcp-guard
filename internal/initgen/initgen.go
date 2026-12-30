@@ -49,6 +49,7 @@ type Options struct {
 	Mode       string
 	Workspace  string
 	ConfigPath string
+	BinaryPath string
 	Client     string
 	Lang       string // "zh" or "en" (defaults to "en")
 }
@@ -257,10 +258,11 @@ func Generate(opts Options) (*Result, error) {
 	}
 
 	configPath := NormalizeDisplayPath(opts.ConfigPath)
+	binaryPath := strings.TrimSpace(opts.BinaryPath)
 	isZH := strings.EqualFold(strings.TrimSpace(opts.Lang), "zh")
 
 	yamlContent := renderYAML(presets, mode, workspace, isZH)
-	snippets, err := renderClientSnippets(presets, client, configPath, workspace, isZH)
+	snippets, err := renderClientSnippets(presets, client, binaryPath, configPath, workspace, isZH)
 	if err != nil {
 		return nil, err
 	}
@@ -410,11 +412,9 @@ func renderFilesystemServer(b *strings.Builder, tofu bool, workspace, fileURI st
 	writeReadTool("read_file")
 	writeReadTool("list_directory")
 	writeReadTool("search_files")
-	if tofu {
-		writeReadTool("read_text_file")
-		writeReadTool("directory_tree")
-		writeReadTool("get_file_info")
-	}
+	writeReadTool("read_text_file")
+	writeReadTool("directory_tree")
+	writeReadTool("get_file_info")
 
 	b.WriteString("      - name: \"write_file\"\n")
 	b.WriteString("        risk_level: \"high\"\n")
@@ -424,15 +424,13 @@ func renderFilesystemServer(b *strings.Builder, tofu bool, workspace, fileURI st
 	fmt.Fprintf(b, "        path_prefixes: [%s]\n", wsQuoted)
 	b.WriteString("        cel_condition: \"!args.path.contains('..')\"\n")
 
-	if tofu {
-		b.WriteString("      - name: \"edit_file\"\n")
-		b.WriteString("        risk_level: \"high\"\n")
-		b.WriteString("        tags: [\"filesystem_write\"]\n")
-		b.WriteString("        require_hitl: true\n")
-		b.WriteString("        path_arg_fields: [\"path\"]\n")
-		fmt.Fprintf(b, "        path_prefixes: [%s]\n", wsQuoted)
-		b.WriteString("        cel_condition: \"!args.path.contains('..')\"\n")
-	}
+	b.WriteString("      - name: \"edit_file\"\n")
+	b.WriteString("        risk_level: \"high\"\n")
+	b.WriteString("        tags: [\"filesystem_write\", \"write_fs\"]\n")
+	b.WriteString("        require_hitl: true\n")
+	b.WriteString("        path_arg_fields: [\"path\"]\n")
+	fmt.Fprintf(b, "        path_prefixes: [%s]\n", wsQuoted)
+	b.WriteString("        cel_condition: \"!args.path.contains('..')\"\n")
 
 	b.WriteString("    allow_resources:\n")
 	fmt.Fprintf(b, "      - uri_prefix: %s\n", strconv.Quote(fileURI))
@@ -509,6 +507,7 @@ func renderGitHubServer(b *strings.Builder, tofu bool) {
 	b.WriteString("    # Resolves from host env var at runtime and registers value for outbound redaction (never hardcode plaintext)\n")
 	b.WriteString("    injected_secrets:\n")
 	b.WriteString("      GITHUB_TOKEN: \"env:GITHUB_TOKEN\"\n")
+	b.WriteString("    auth_bearer_secret: \"GITHUB_TOKEN\"\n")
 	b.WriteString("    allow_tools:\n")
 
 	writeReadTool := func(name string) {
@@ -539,14 +538,18 @@ type snippetServer struct {
 	URL     string
 }
 
-func buildSnippetServers(presets []string, configPath, workspace string) []snippetServer {
+func buildSnippetServers(presets []string, binaryPath, configPath, workspace string) []snippetServer {
+	command := strings.TrimSpace(binaryPath)
+	if command == "" {
+		command = "mcp-guard"
+	}
 	servers := make([]snippetServer, 0, len(presets))
 	for _, p := range presets {
 		switch p {
 		case PresetFilesystem:
 			servers = append(servers, snippetServer{
 				ID:      PresetFilesystem,
-				Command: "mcp-guard",
+				Command: command,
 				Args: []string{
 					"wrap",
 					"--config", configPath,
@@ -559,7 +562,7 @@ func buildSnippetServers(presets []string, configPath, workspace string) []snipp
 		case PresetGit:
 			servers = append(servers, snippetServer{
 				ID:      PresetGit,
-				Command: "mcp-guard",
+				Command: command,
 				Args: []string{
 					"wrap",
 					"--config", configPath,
@@ -579,12 +582,12 @@ func buildSnippetServers(presets []string, configPath, workspace string) []snipp
 	return servers
 }
 
-func renderClientSnippets(presets []string, client, configPath, workspace string, isZH bool) (string, error) {
+func renderClientSnippets(presets []string, client, binaryPath, configPath, workspace string, isZH bool) (string, error) {
 	if client == ClientNone {
 		return "", nil
 	}
 
-	servers := buildSnippetServers(presets, configPath, workspace)
+	servers := buildSnippetServers(presets, binaryPath, configPath, workspace)
 	jsonSnippet, err := renderJSONMCPServers(servers)
 	if err != nil {
 		return "", err
