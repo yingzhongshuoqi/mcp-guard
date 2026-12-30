@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 
 PackageIdentifier: yingzhongshuoqi.MCPGuard
-PackageVersion: 0.1.0
+PackageVersion: 0.2.1
 PackageLocale: en-US
 Publisher: yingzhongshuoqi
 PublisherUrl: https://github.com/yingzhongshuoqi
@@ -26,6 +26,6 @@ Tags:
   - gateway
   - proxy
   - zero-trust
-ReleaseNotesUrl: https://github.com/yingzhongshuoqi/mcp-guard/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/yingzhongshuoqi/mcp-guard/releases/tag/v0.2.1
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

@@ -37,7 +37,7 @@ import (
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
-var version = "0.2.0"
+var version = "0.2.1"
 
 // Injectable hooks for Windows Explorer double-click UX (overridden only in unit tests).
 var (
@@ -173,7 +173,7 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return runUnwrapCommand(rest, stdout, stderr)
 
 	case "hook":
-		return runHookCommandWithIO(ctx, rest, stdin, stdout, stderr)
+		return runHookCommandWithLang(ctx, rest, globalLangFlag, stdin, stdout, stderr)
 
 	case "audit":
 		return runAudit(ctx, rest, stdout, stderr)

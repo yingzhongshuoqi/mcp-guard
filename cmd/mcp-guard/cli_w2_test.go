@@ -37,14 +37,14 @@ func TestWave2VersionAndBilingualHelp(t *testing.T) {
 	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
-	// 1. In-process --version reports 0.2.0
+	// 1. In-process --version reports 0.2.1
 	for _, args := range [][]string{{"--version"}, {"version"}, {"-v"}} {
 		var out, errBuf bytes.Buffer
 		if code := run(args, nil, &out, &errBuf); code != 0 {
 			t.Fatalf("run(%v): exit=%d stderr=%q", args, code, errBuf.String())
 		}
-		if !strings.Contains(out.String(), "mcp-guard 0.2.0 ") {
-			t.Fatalf("run(%v): expected version 0.2.0, got %q", args, out.String())
+		if !strings.Contains(out.String(), "mcp-guard 0.2.1 ") {
+			t.Fatalf("run(%v): expected version 0.2.1, got %q", args, out.String())
 		}
 	}
 
@@ -80,8 +80,8 @@ func TestWave2VersionAndBilingualHelp(t *testing.T) {
 	if err := verCmd.Run(); err != nil {
 		t.Fatalf("compiled binary --version failed: %v stderr=%q", err, verErr.String())
 	}
-	if !strings.Contains(verOut.String(), "mcp-guard 0.2.0 ") {
-		t.Fatalf("compiled binary --version expected 0.2.0, got %q", verOut.String())
+	if !strings.Contains(verOut.String(), "mcp-guard 0.2.1 ") {
+		t.Fatalf("compiled binary --version expected 0.2.1, got %q", verOut.String())
 	}
 }
 
@@ -140,7 +140,7 @@ func TestWave2ScanSARIFAndFailOnExitCodes(t *testing.T) {
 	if cleanSARIF.Version != "2.1.0" || !strings.Contains(cleanSARIF.Schema, "sarif-2.1.0.json") {
 		t.Fatalf("unexpected SARIF version/schema: %+v", cleanSARIF)
 	}
-	if len(cleanSARIF.Runs) != 1 || cleanSARIF.Runs[0].Tool.Driver.Name != "mcp-guard" || cleanSARIF.Runs[0].Tool.Driver.Version != "0.2.0" {
+	if len(cleanSARIF.Runs) != 1 || cleanSARIF.Runs[0].Tool.Driver.Name != "mcp-guard" || cleanSARIF.Runs[0].Tool.Driver.Version != "0.2.1" {
 		t.Fatalf("unexpected SARIF driver: %+v", cleanSARIF.Runs)
 	}
 	if len(cleanSARIF.Runs[0].Tool.Driver.Rules) < 4 || len(cleanSARIF.Runs[0].Results) != 0 {

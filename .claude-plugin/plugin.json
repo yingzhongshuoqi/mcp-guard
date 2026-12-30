@@ -1,9 +1,9 @@
 {
   "name": "mcp-guard",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-trust MCP security gateway hooks for Claude Code (PreToolUse policy, path, and secret checks; PostToolUse redaction, invisible-character stripping, and poisoning fencing).",
   "repository": "https://github.com/yingzhongshuoqi/mcp-guard",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": [
     "mcp",
     "security",

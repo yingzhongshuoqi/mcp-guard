@@ -137,6 +137,7 @@ func TestW2_ClaudePluginManifestValidity(t *testing.T) {
 	var manifest struct {
 		Name        string `json:"name"`
 		Version     string `json:"version"`
+		License     string `json:"license"`
 		Description string `json:"description"`
 		Hooks       map[string][]struct {
 			Matcher string `json:"matcher"`
@@ -149,7 +150,7 @@ func TestW2_ClaudePluginManifestValidity(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatalf("json.Unmarshal(.claude-plugin/plugin.json): %v", err)
 	}
-	if manifest.Name != "mcp-guard" || manifest.Version == "" || manifest.Description == "" {
+	if manifest.Name != "mcp-guard" || manifest.Version != "0.2.1" || manifest.License != "Apache-2.0" || manifest.Description == "" {
 		t.Fatalf("unexpected plugin metadata: %+v", manifest)
 	}
 
@@ -210,10 +211,10 @@ func TestW2_CompiledBinaryBlackBoxE2E(t *testing.T) {
 	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
-	// 1. --version prints 0.2.0
+	// 1. --version prints 0.2.1
 	code, out, errOut := runCompiledBinary(t, binPath, workDir, "", "--version")
-	if code != 0 || !strings.Contains(out, "0.2.0") {
-		t.Fatalf("--version expected exit 0 and 0.2.0, got code=%d out=%q err=%q", code, out, errOut)
+	if code != 0 || !strings.Contains(out, "0.2.1") {
+		t.Fatalf("--version expected exit 0 and 0.2.1, got code=%d out=%q err=%q", code, out, errOut)
 	}
 
 	// 2. scan --format sarif --fail-on high across 7 clients + Lethal Trifecta -> valid SARIF 2.1.0 & exit 1
@@ -414,7 +415,7 @@ args = ["shell-mcp.js", "--cwd", "./work"]
 	if sarifDoc.Version != "2.1.0" || !strings.Contains(sarifDoc.Schema, "sarif-2.1.0.json") {
 		t.Fatalf("invalid SARIF header: version=%q schema=%q", sarifDoc.Version, sarifDoc.Schema)
 	}
-	if len(sarifDoc.Runs) != 1 || sarifDoc.Runs[0].Tool.Driver.Version != "0.2.0" {
+	if len(sarifDoc.Runs) != 1 || sarifDoc.Runs[0].Tool.Driver.Version != "0.2.1" {
 		t.Fatalf("unexpected SARIF runs/driver: %+v", sarifDoc.Runs)
 	}
 	hasTrifecta := false
