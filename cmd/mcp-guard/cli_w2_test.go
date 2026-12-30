@@ -15,6 +15,19 @@ import (
 )
 
 func TestWave2VersionAndBilingualHelp(t *testing.T) {
+	// Build binary BEFORE overriding HOME so `go build` reuses the host Go module cache
+	// instead of downloading read-only modules into t.TempDir() on Linux.
+	binName := "mcp-guard-w2-test"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	configureNoWindowCLICmd(buildCmd)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build cmd/mcp-guard failed: %v\n%s", err, string(out))
+	}
+
 	homeDir := t.TempDir()
 	stateDir := filepath.Join(homeDir, ".mcp-guard")
 	t.Setenv("HOME", homeDir)
@@ -59,17 +72,6 @@ func TestWave2VersionAndBilingualHelp(t *testing.T) {
 	}
 
 	// 3. Compiled binary `--version` check with configureNoWindowCLICmd in same function body.
-	binName := "mcp-guard-w2-test"
-	if runtime.GOOS == "windows" {
-		binName += ".exe"
-	}
-	binPath := filepath.Join(t.TempDir(), binName)
-	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
-	configureNoWindowCLICmd(buildCmd)
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/mcp-guard failed: %v\n%s", err, string(out))
-	}
-
 	verCmd := exec.Command(binPath, "--version")
 	configureNoWindowCLICmd(verCmd)
 	var verOut, verErr bytes.Buffer

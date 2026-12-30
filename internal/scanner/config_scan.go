@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -530,7 +531,8 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 }
 
 func isWrappedWithMCPGuard(command string, args []string) bool {
-	base := strings.ToLower(filepath.Base(strings.TrimSpace(command)))
+	normalized := strings.ReplaceAll(strings.TrimSpace(command), `\`, "/")
+	base := strings.ToLower(path.Base(normalized))
 	if base != "mcp-guard" && base != "mcp-guard.exe" {
 		return false
 	}

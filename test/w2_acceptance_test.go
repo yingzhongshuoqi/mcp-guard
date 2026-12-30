@@ -180,19 +180,8 @@ func TestW2_CompiledBinaryBlackBoxE2E(t *testing.T) {
 		t.Fatalf("FindRepoRoot: %v", err)
 	}
 
-	homeDir := t.TempDir()
-	appDataDir := filepath.Join(homeDir, "AppData", "Roaming")
-	localAppDataDir := filepath.Join(homeDir, "AppData", "Local")
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
-	workDir := t.TempDir()
-
-	t.Setenv("HOME", homeDir)
-	t.Setenv("USERPROFILE", homeDir)
-	t.Setenv("APPDATA", appDataDir)
-	t.Setenv("LOCALAPPDATA", localAppDataDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_CONFIG", "")
-
+	// Build binary BEFORE overriding HOME so `go build` reuses the host Go module cache
+	// instead of downloading read-only modules into t.TempDir() on Linux.
 	binDir := t.TempDir()
 	binName := "mcp-guard"
 	if runtime.GOOS == "windows" {
@@ -207,6 +196,19 @@ func TestW2_CompiledBinaryBlackBoxE2E(t *testing.T) {
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build ./cmd/mcp-guard failed: %v\n%s", err, string(out))
 	}
+
+	homeDir := t.TempDir()
+	appDataDir := filepath.Join(homeDir, "AppData", "Roaming")
+	localAppDataDir := filepath.Join(homeDir, "AppData", "Local")
+	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	workDir := t.TempDir()
+
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("APPDATA", appDataDir)
+	t.Setenv("LOCALAPPDATA", localAppDataDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_CONFIG", "")
 
 	// 1. --version prints 0.2.0
 	code, out, errOut := runCompiledBinary(t, binPath, workDir, "", "--version")
