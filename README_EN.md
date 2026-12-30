@@ -8,13 +8,15 @@
 > - **Neutral context fencing preserved**: `[MCP_UNTRUSTED_DATA ...]` and `[/MCP_UNTRUSTED_DATA]` remain unchanged for cross-agent compatibility.
 > - **Local-first, zero-telemetry**: Zero default outbound connections or analytics; see **[`SECURITY.md`](SECURITY.md)**.
 
-**WardCage** is a local zero-trust MCP (Model Context Protocol) security gateway and policy control plane for AI Coding Agents (Claude Code, Cursor, Codex CLI, Hermes Agent, etc.). Built in pure Go (`CGO_ENABLED=0`) as a single static binary with only 5 direct external dependencies, it provides protocol-level security, dynamic taint tracking, least-privilege sandboxing, and tamper-evident auditing for both local STDIO and remote Streamable HTTP MCP Servers with near-zero intrusion.
+**WardCage** is a local zero-trust MCP (Model Context Protocol) security gateway and policy control plane for AI Coding Agents (Claude Desktop, Claude Code, Cursor, VS Code / Copilot, Windsurf / Devin, Codex CLI, OpenCode, Antigravity, Hermes). Built in pure Go (`CGO_ENABLED=0`) as a single static binary with only 5 direct external dependencies, it provides protocol-level security, dynamic taint tracking, least-privilege sandboxing, and tamper-evident auditing for both local STDIO and remote Streamable HTTP MCP Servers with near-zero intrusion.
+
+Starting with **`v0.3.0 Phase 2B`**, WardCage pairs a **1-command OOBE setup loop** with the **Balanced Guarded (`security.profile: "guarded"`) zero-false-positive architecture**: protecting **all 9 MCP clients** (including Antigravity and Hermes) out of the box while keeping 8 deterministic hard redlines 100% fail-closed and achieving **`Benign FPR = 0.0%` on the 50+ Zero-FP benchmark gate suite**.
 
 ---
 
 ## 30-Second Quickstart
 
-> New to WardCage? Follow the step-by-step **[Getting Started & Observe-then-Converge Guide](docs/getting-started.md)**, the **[Native IDE Hooks & CI/SARIF Integration Guide](docs/hooks-and-ci.md)**, our **[Security Policy & Zero-Telemetry Pledge](SECURITY.md)**, or copy ready-to-run configs from **[`examples/`](examples/)**.
+> New to WardCage? Follow the step-by-step **[Getting Started, 1-Command OOBE & Observe-then-Converge Guide](docs/getting-started.md)**, the **[Native IDE Hooks & CI/SARIF Integration Guide](docs/hooks-and-ci.md)**, our **[Security Policy & Zero-Telemetry Pledge](SECURITY.md)**, or copy ready-to-run configs from **[`examples/`](examples/)**.
 
 ### 1. Install `wardcage`
 
@@ -49,24 +51,52 @@
   CGO_ENABLED=0 go install github.com/yingzhongshuoqi/wardcage/cmd/wardcage@latest
   ```
 
-### 2. Generate Config & Client Snippets (Zero Mutation to Existing Configs)
+### 2. Minimal 1-Command OOBE Loop
+
+Discover and protect all **9 local MCP clients** (Claude Desktop, Claude Code, Cursor, VS Code / Copilot, Windsurf / Devin, Codex CLI, OpenCode, **Antigravity**, and **Hermes**) with a single command:
 
 ```bash
-# Starter "observe first, then converge" mode (or omit --mode for default strict zero-trust)
-wardcage init --preset filesystem --mode observe
+# 1) Audit clients, generate ~/.wardcage/managed.yaml, losslessly wrap JSON/JSONC/TOML & hooks, and run bounded 5s probes
+wardcage setup
 
-# Start the local control plane & open the bilingual (中文 / EN) anti-ASI09 Web Console
-wardcage daemon --config ./wardcage.yaml
+# 2) Run 7 runtime health checks (--fix repairs stale wrapper paths/perms; --probe runs live 5s MCP handshakes)
+wardcage doctor --fix --probe
+
+# 3) Open the Web UI landing "Local MCP Security Audit & One-Click Protection Overview" & anti-ASI09 HITL Console
 wardcage ui --open
+
+# 4) Atomically roll back via SHA-256 snapshot, or reversibly unwrap while keeping managed.yaml & ledger.db
+wardcage rollback [--tx <tx_id>]
+wardcage disable
 ```
 
-- **Bilingual CLI & Web Console**: CLI supports global or subcommand `--lang zh|en` (precedence: `--lang` → `WARDCAGE_LANG` with `MCP_GUARD_LANG` fallback → OS locale `LC_ALL`/`LC_MESSAGES`/`LANG` or Windows `GetUserDefaultUILanguage()`); the embedded Web Console provides a top-header **`中文 / EN`** toggle (auto-detected from `navigator.language`, persisted in `localStorage` `wardcage_lang` with first-read migration from `mcp_guard_lang`).
-- **Windows Explorer Double-Click UX**: Double-clicking `wardcage.exe` with no arguments (detected via Win32 `GetConsoleProcessList == 1`) will not flash-close — it prints a bilingual welcome box (`wardcage init`/`scan`/`ui`), connects to or starts a temporary local daemon, opens the `#token=` Web Console in your default browser via `ShellExecuteW` (no console popup; falls back cleanly to printing the URL), and pauses at `按回车键退出... (Press Enter to exit...)`. Normal terminal/CI/non-Windows no-args runs keep exit code `2` + usage output unchanged.
+- **Transactional & Non-Destructive**: `wardcage setup` (aliases: `onboard`, `enable`) writes its managed policy to `~/.wardcage/managed.yaml` and **never overwrites hand-written `wardcage.yaml` files**. All client edits use lossless JSON/JSONC/TOML transforms backed by **SHA-256 rollback snapshots** (`wardcage rollback`), or can be cleanly unwrapped anytime via `wardcage disable`.
+- **Explicit `wardcage init` Workflow**: For custom standalone configs, `wardcage init --preset filesystem --mode observe` (or `--mode strict`) still generates copy-pasteable client snippets without mutating client files.
+- **Bilingual CLI & Web Console**: CLI supports global or subcommand `--lang zh|en` (precedence: `--lang` → `WARDCAGE_LANG` with `MCP_GUARD_LANG` fallback → OS locale `LC_ALL`/`LC_MESSAGES`/`LANG` or Windows `GetUserDefaultUILanguage()`); the embedded Web Console provides a top-header **`中文 / EN`** toggle (auto-detected from `navigator.language`, persisted in `localStorage` `wardcage_lang` with first-read migration from `mcp_guard_lang`) and a landing **Local MCP Security Audit & One-Click Protection Overview** panel.
+- **Windows Explorer Double-Click UX**: Double-clicking `wardcage.exe` with no arguments (detected via Win32 `GetConsoleProcessList == 1`) will not flash-close — it prints a bilingual welcome box (`wardcage setup`/`init`/`scan`/`ui`), connects to or starts a temporary local daemon, opens the `#token=` Web Console in your default browser via `ShellExecuteW` (no console popup; falls back cleanly to printing the URL), and pauses at `按回车键退出... (Press Enter to exit...)`. Normal terminal/CI/non-Windows no-args runs keep exit code `2` + usage output unchanged.
 - **Ready-to-Run Examples ([`examples/`](examples/))**:
   - [`examples/filesystem-quickstart.yaml`](examples/filesystem-quickstart.yaml) — minimal zero-trust local `filesystem` config
   - [`examples/git-and-filesystem.yaml`](examples/git-and-filesystem.yaml) — daily coding `filesystem` + `git` with HITL on `write_file` and `git_push`
   - [`examples/github-streamable-http.yaml`](examples/github-streamable-http.yaml) — remote Streamable HTTP `github` with `untrusted_source: true`, SSRF protection, secret redaction, and HITL on `create_issue_comment`
   - [`examples/observe-and-converge.yaml`](examples/observe-and-converge.yaml) — beginner-friendly "observe first, then converge" starter config
+
+### 3. One-Prompt Automated Setup for AI Agents (Skill + Machine Contract)
+
+Paste this **3-line Universal Agent Prompt** into Claude Code, Cursor, Codex, Antigravity, or Hermes to onboard and verify WardCage safely:
+
+```text
+1. Run `wardcage scan --non-interactive --json` to audit local MCP clients and risk findings without modifying disk.
+2. Run `wardcage setup --non-interactive --profile guarded --json` to enable Guarded protection transactionally and record the `tx_id` / `rollback_command`.
+3. Run `wardcage doctor --json` to verify all 7 health checks (never hand-edit client configs, never run `--force` trust, and never print `#token=` URLs — tell me `wardcage ui --open` if HITL or `KILLED` needs human review).
+```
+
+- **Built-In Agent Skill & Plugin**: See **[`skills/wardcage-setup/SKILL.md`](skills/wardcage-setup/SKILL.md)** for the full non-interactive workflow and hard safety rules (never hand-edit `.json`/`.jsonc`/`.toml` configs, never auto-run `trust --force`, never expose `#token=` URLs). The Claude Code plugin manifest **[`.claude-plugin/plugin.json`](.claude-plugin/plugin.json)** passes `--default-profile guarded` by default.
+- **Agent Machine Contract (`--non-interactive --json`)**: `scan`, `setup`, `doctor`, `rollback`, `disable`, `wrap-config`, `unwrap`, `policy suggest|converge`, and `daemon stop|resume` emit a structured `agentEnvelope` on `stdout` (`schema_version: "1"`, `command`, `ok`, `exit_code`, `profile`, `tx_id`, `daemon`, `scan_summary`, `changes`, `checks`, `warnings`, `errors`, `rollback_command`, `next_steps`, `data`), scrubbed via `scrubControlToken` for **zero `#token=` leakage on `stdout`**, with deterministic exit codes:
+  - `0`: Healthy / succeeded;
+  - `1`: Runtime, IPC, or SQLite ledger error;
+  - `2`: Invalid CLI flags or arguments;
+  - `3`: Warning, unwrapped server, daemon not running, or non-poisoning probe issue;
+  - `4`: Manual action required (`KILLED` state, malformed config, double-wrapped config, stale wrapper path without `--fix`, tool poisoning on live probe, or `rollback` conflict `ErrTxConflict`).
 
 ---
 
@@ -128,7 +158,50 @@ Package boundary invariants:
 - `internal/protocol` depends strictly on the Go standard library.
 - Strict light packages (`internal/protocol`, `internal/ipc`, `internal/config`, `internal/scanner`, `internal/sandbox`, `internal/taint`, `internal/initgen`, `internal/i18n`) must never import `sqlite`, `cel-go`, `jsonschema`, `daemon`, `dockersandbox`, `observability`, or `embed`.
 - `internal/hook` (lightweight IDE Hook evaluator) is governed by the `policyProxyPkgs` gate: it only imports `config`, `policy`, `protocol`, `sandbox`, `taint`, and `scanner`, never `daemon`, `store`, `dockersandbox`, `observability`, `sqlite`, `docker`, or `embed`.
-- `internal/dockersandbox`, `internal/observability`, and `internal/store` (except offline `trust`/`audit` subcommands in `cmd/wardcage`) are exclusively imported by `internal/daemon`.
+- `internal/dockersandbox`, `internal/observability`, and `internal/store` (except offline `trust`/`audit`/`policy` subcommands in `cmd/wardcage`) are exclusively imported by `internal/daemon`.
+
+### 1.2 Balanced Guarded (`security.profile: "guarded"`) & Zero-FP Architecture
+
+Phase 2B introduces the **`guarded`** posture for frictionless daily development while driving benign false positives to zero (`Benign FPR = 0.0%`):
+
+#### Profile Comparison & Backward-Compatibility Invariant
+
+| Dimension | `guarded` (OOBE Default) | `observe` (Observation) | `strict` (Zero-Trust) |
+| :--- | :--- | :--- | :--- |
+| `default_action` | Defaults to `allow` unless overridden (bounded by 8 hard redlines) | Defaults to `allow` unless overridden | `deny` (`-32012` for unlisted tools) |
+| `trust_on_first_use` | Defaults to `true` (overridable globally/per-server) | Defaults to `true` | Defaults to `false` (requires `wardcage trust`) |
+| `namespace_prefix` | Defaults to `"auto"` (bare names for 1 server, prefixed for multi-server) | Defaults to `"auto"` | `"auto"` / `true` |
+| `auto_workspace_from_args` | `true` (infers workspace roots safely) | `true` | `false` (explicit `allowed_workspace_roots` required) |
+| `allow_intra_workspace_symlinks` | `true` (intra-workspace permitted; escapes still `-32015`) | `true` | `false` (all symlinks blocked) |
+| `classifier_hook.mode` | Defaults to `contextual` (150ms bounded) | Defaults to `contextual` | Disabled unless configured |
+| Known external untrusted servers | Auto-infers `untrusted_source: true` (`github`, `fetch`, `playwright`, etc.) | Explicit config or runtime URI | Explicit config |
+| Tiered JCS Drift | Level 0 auto-refresh / Level 1 per-tool isolate / Level 2 block | Level 0 auto-refresh / Level 1 per-tool isolate / Level 2 block | Any drift triggers `DRIFT_BLOCKED` (`-32010`) |
+
+> **Backward-Compatibility Invariant**: Any config with explicit `security.default_action: "deny"` or `security.profile: "strict"` is **never** downgraded or relaxed to `guarded`/`allow`.
+
+#### 8 Deterministic Hard Redlines (100% Fail-Closed Across All Profiles)
+
+1. **Global/Session Kill Switch** (`-32014`) + managed process-tree termination;
+2. **Static Tool Poisoning** (`-32011`): invisible Unicode `Cf`/Tag blocks or covert instructions in `tools/list`, `resources/list`, `prompts/list`, or `_meta`;
+3. **Cross-Server Tool Shadowing** (`-32018`): non-ASCII tool names, case/homoglyph collisions, or cross-server hijacking descriptions;
+4. **JCS Level 2 High-Risk Drift** (`-32010`): substantive description tampering, high-risk schema changes, or poisoning triggers immediate `DRIFT_BLOCKED`;
+5. **Layer 1 Path Traversal & Out-of-Bounds TOCTOU** (`-32015`): `..` escapes, double percent-encoding, UNC/Win32 device prefixes (`\\.\`, `\\?\`), and out-of-workspace symlink/NTFS Junction escapes;
+6. **Post-DNS Anti-Rebinding SSRF Protection** (`-32017`): private/loopback/link-local/CGNAT (`100.64.0.0/10`)/cloud metadata/IPv4-mapped IPv6/non-canonical literals;
+7. **Dynamic Taint Policy & Context Fencing** (`-32016`): blocks high-risk tags when tainted and enforces `[MCP_UNTRUSTED_DATA]` fencing with obfuscated closing-tag escaping;
+8. **Credential Stripping, Dual-Engine Redaction, Sync Audit & Frame Bounds**: strips host secrets, redacts outbound secrets as `[REDACTED_BY_WARDCAGE]` (`SECRET_LEAK_ATTEMPT`), fails closed on sync audit failure (`-32019`), and rejects malformed/duplicate-key/oversized frames (`-32600`/`-32002`).
+
+#### Zero-FP & Frictionless Lifecycle Primitives
+
+- **`namespace_prefix: auto`**: Keeps native tool names in single-server sessions and automatically enforces `<server_id>__<tool_name>` isolation in multi-server sessions, preventing double-prefixing.
+- **Adaptive Ports, Ref-Counted Idle Reclaim & Decoupled Lifecycle**:
+  - Daemon binds `127.0.0.1:8787`, probes **`8788..8807`** on port conflicts, and falls back to **`:0`** (`--strict-port` disables fallback), persisting its live listener metadata in `0600` `<state-dir>/runtime.json` (**never contains tokens or `#token=` fragments**);
+  - **Reference-Counted Idle Reclaim** (`EnsureDaemon` passes `--idle-timeout 15m`; configurable via `daemon.idle_timeout_sec` or `WARDCAGE_DAEMON_IDLE_TIMEOUT`): shuts down cleanly only when managed PID trees, IPC subscribers, SSE/pending HITL cards, and in-flight HTTP requests are all zero;
+  - **`wardcage daemon stop` / `wardcage daemon resume`**: cleanly decoupled from emergency `wardcage kill` — `stop` shuts down gracefully and cleans up `runtime.json`/IPC, while `resume` clears `KILLED` lock state after human inspection;
+  - **HITL Zero-Subscriber Fail-Fast & Debounced UI Wakeup**: `daemon.hitl_no_sub_fail_fast_ms` (default `1s`) avoids hanging when no Web UI subscriber is connected, while `auto_open_ui_on_hitl` opens the local console with a 5-minute debounce (automatically skipped in CI/SSH/headless hosts).
+- **Observation Learning & Policy Convergence (`policy suggest` / `policy converge`)**: Records runtime tool shapes into SQLite `observations`; `wardcage policy suggest` generates least-privilege `allow_tools` YAML, and `wardcage policy converge --apply` transactionally hardens the policy to `profile: strict` + `default_action: deny` (reversible via `wardcage rollback`).
+- **`ContextualClassifier`**: Zero-dependency field-role-aware classifier (`PROSE_OR_DOC`, `SQL_QUERY`, `SHELL_OR_EXEC`, `NETWORK_URL`, `GENERIC`) with per-tool `field_roles` and `suppress_rules`, confidence scoring (`<40` allow / `40..69` escalate `ask` HITL / `>=70` `deny` / network SSRF `-32017`), eliminating false positives on prose, markdown, and legitimate queries.
+- **3-Tier Taint Lattice & Lossless `structuredContent`**: Separates high-impact blocking taints (`TAINT_UNTRUSTED_EXTERNAL`, `TAINT_SENSITIVE_READ`) from informational documentation taint (`TAINT_PUBLIC_DOCS`, fenced in context without blocking routine tools via `HasAnyBlockingTaint`), with optional `taint_policy.ttl_sec` expiration. Outbound fencing mutates only display text fields, keeping **`structuredContent` 100% lossless** (annotating `_meta.wardcage` taint metadata when present).
+- **JCS Level 0/1/2 Tiered Drift Governance**: Under `guarded`/`observe`, Level 0 (whitespace/non-exec `_meta` version/build/timestamp) auto-refreshes silently (`auto_refresh`); Level 1 (compatible optional non-high-risk properties or `outputSchema` addition) **isolates only that single tool** as `PENDING_TRUST` with preserved baseline diff while sibling tools stay callable; Level 2 (substantive description, high-risk field, or poisoning) triggers immediate `DRIFT_BLOCKED` (`-32010`).
 
 ---
 
@@ -150,17 +223,17 @@ Package boundary invariants:
 
 ### M2: UTF-16 JCS Tool Pinning, Rug-Pull Semantic Diff, Static Poisoning Scanner & 7-Client Audit
 
-- **RFC 8785 §3.2.3 UTF-16 JCS Canonicalization & Rug Pull Semantic Diff Closure**:
+- **RFC 8785 §3.2.3 UTF-16 JCS Canonicalization, Level 0/1/2 Tiered Drift & Rug Pull Semantic Diff Closure**:
   - Sorts object keys by UTF-16 code unit (`uint16`) order, applies ES6 shortest exact number formatting and minimal escaping, and hashes the 9-field `CanonicalToolPayload` with SHA-256 (`pin_hash`);
-  - Maintained atomically by the daemon in SQLite WAL `tool_pins` (`BEGIN IMMEDIATE`, with automatic idempotent migration from v0.1 adding `prev_pin_hash` and `prev_schema_snapshot`); unverified tools remain `PENDING_TRUST` (`-32012`); any `pin_hash` drift immediately transitions to `DRIFT_BLOCKED` (`-32010`) while preserving the last trusted baseline snapshot;
+  - Maintained atomically by the daemon in SQLite WAL `tool_pins` (`BEGIN IMMEDIATE`, with automatic idempotent migration from v0.1 adding `prev_pin_hash` and `prev_schema_snapshot`); under `strict`, unverified tools remain `PENDING_TRUST` (`-32012`) and any drift triggers `DRIFT_BLOCKED` (`-32010`); under `guarded`/`observe`, **Level 0/1/2 tiered drift** auto-refreshes Level 0 metadata, isolates Level 1 compatible additions per tool as `PENDING_TRUST`, and immediately blocks Level 2 drift;
   - Intercepts `notifications/tools/list_changed` into `STALE_REVALIDATING`, synchronously re-fetching and verifying `pin_hash` before the next `tools/call`;
   - Provides pure-stdlib `DiffToolSnapshots` semantic comparison (title, description, added/removed/modified properties, required fields, enums, outputSchema, annotations, `_meta`), `wardcage trust [--diff] <server_id> [--tool <tool_name>] [--force]` (`--diff` previews bilingual semantic diffs read-only without mutating SQLite, or promotes cleanly with `--force`; online IPC or `control.lock`-guarded offline SQLite fallback), and `GET /api/v1/pins` (with `diff_summary`), `POST /api/v1/pins/{server_id}/{tool_name}/trust`.
 - **Static Tool Poisoning & Cross-Server Shadowing Scanner (`internal/scanner`)**:
   - Recursively scans `tools/list`, `resources/list`, `prompts/list`, and `_meta` for invisible Unicode `Cf` characters (`U+200B`), Variation Selectors (`U+FE00`/`U+E0100`), Unicode Tag Block (`U+E0001..U+E007F`), and covert sensitive-path instructions (`-32011`);
   - Enforces ASCII tool name allowlist `^[a-zA-Z0-9_.-]+$`, blocking case collisions, homoglyph spoofing, and cross-server hijacking descriptions (`-32018`);
-  - Performs bidirectional `<server_id>__<tool_name>` namespacing when `namespace_prefix: true`.
-- **7-Client Read-Only Config Scanner, Lethal Trifecta, SARIF 2.1.0 & Atomic `wrap-config` / `unwrap`**:
-  - `wardcage scan` covers **all 7 major AI Coding Clients (+ Hermes)**: Claude Desktop (macOS, Windows `%APPDATA%`, and Windows MSIX sandboxed paths), Claude Code (`~/.claude.json`, `.mcp.json`), Cursor, VS Code / GitHub Copilot (`"servers"` key + `"inputs"` awareness), Windsurf / Devin, OpenAI Codex CLI (`config.toml`), and OpenCode (JSONC comment stripping + `"mcp"` array `"command"` / `"environment"`);
+  - Supports `namespace_prefix: auto` (bare names for single-server sessions; bidirectional `<server_id>__<tool_name>` isolation for multi-server sessions without double-prefixing).
+- **9-Client Read-Only Config Scanner, Lethal Trifecta, SARIF 2.1.0 & Atomic `setup` / `wrap-config` / `unwrap`**:
+  - `wardcage scan` and `wardcage setup` cover **all 9 major AI Coding Clients**: Claude Desktop (macOS, Linux, Windows `%APPDATA%`, and Windows MSIX sandboxed paths), Claude Code (`~/.claude.json`, `~/.claude/settings.json`, `.mcp.json`), Cursor, VS Code / GitHub Copilot (`"servers"` key + `"inputs"` awareness), Windsurf / Devin, OpenAI Codex CLI (`config.toml`), OpenCode (JSONC comment stripping + `"mcp"` array `"command"` / `"environment"`), **Antigravity** (`~/.gemini/antigravity/mcp_config.json`), and **Hermes** (`~/.hermes/config.toml`, `~/.hermes/mcp.json`);
   - **Lethal Trifecta Cross-Server Composition Scoring**: Emits a `CRITICAL` `LETHAL_TRIFECTA_RISK` finding whenever unwrapped servers simultaneously expose Private/Sensitive Data, Untrusted External Content, and Exfiltration/Execution Sinks;
   - Supports `terminal`, `json`, and **OASIS SARIF 2.1.0** (`--format sarif`) output, `--fail-on <none|low|medium|high|critical>` CI exit gates, `--workspace` / `--paths` isolation, and the official composite GitHub Action ([`action.yml`](action.yml));
   - **`wardcage wrap-config` / `wardcage unwrap`**: Supports `--dry-run` diffs, path-hash-isolated timestamped `.wardcage.bak` atomic backups and temp-file rename writes, masked plaintext secret migration warnings (`env:VAR`), and lossless round-trip restoration across JSON, JSONC, and Codex TOML (including legacy `mcp-guard wrap` entries and byte-for-byte `--from-backup` restore across `.wardcage.bak` and `.mcp-guard.bak`).
@@ -173,12 +246,13 @@ Package boundary invariants:
   - Computes canonical `arg_scope_hash` from `path_arg_fields[]` and `filepath.Rel` segment boundaries;
   - Issues bounded leases only on untainted sessions, decrementing `remaining_calls` atomically via single-statement `UPDATE ... RETURNING` with zero over-deduction under concurrency.
 - **Upgraded Anti-ASI09 Out-of-Band Bilingual Web Console (`internal/daemon/static/index.html`)**:
+  - Landing **Local MCP Security Audit & One-Click Protection Overview** panel (`/api/v1/oobe/overview`, `preview`, `apply`, `rollback`) displaying 9-client exposure, Lethal Trifecta & plaintext secret alerts, Profile/Mode selector, unified diff preview, one-click Guarded protection, and transactional rollback;
   - `HITLCard` strips persuasive fields such as tool `description` and `_reason`, sanitizes invisible/BiDi/control characters, and shows only `content_bytes` and `content_sha256` for text payloads;
   - Zero-build-dependency embedded SPA with header **`中文 / EN`** toggle (auto-detected from `navigator.language`, persisted in `localStorage` `wardcage_lang` with legacy `mcp_guard_*` migration), extracts `#token=` into JS memory and immediately clears the URL via `history.replaceState(null, "", "/")`, consumes `GET /api/v1/hitl/stream` via `fetch()` + `ReadableStream` with `Authorization: Bearer` and **`1s -> 2s -> 4s -> 8s -> 15s` exponential-backoff SSE auto-reconnect**;
   - Renders exclusively via `textContent` (DOM-XSS proof) with **Browser Notification API toggle + `(N)` unread title badge**, **live HITL card countdown timers**, **`Y` / `N` keyboard shortcuts**, **one-click `Export as YAML rule` (`allow_tools` snippet generator)**, and a **Tool Pins & Drift Management Panel** displaying `diff_summary` with inline Trust / Force-Trust actions.
 - **Native IDE Lifecycle Hook Mode (`wardcage hook` + `.claude-plugin/plugin.json`)**:
-  - Lightweight zero-daemon evaluator (`internal/hook`) supporting **Claude Code** (`PreToolUse` / `PostToolUse`, wired in [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json)) and **Cursor** (`beforeMCPExecution` / `afterMCPExecution`), enforcing the policy engine, secondary classifier, Layer 1 path guard, inbound secret leak check, and outbound redaction/invisible-char stripping/poisoning fencing with pure single-line JSON output (see [`docs/hooks-and-ci.md`](docs/hooks-and-ci.md)).
-- **Global Emergency Kill Switch**: `wardcage kill`, `POST /api/v1/kill`, or IPC `KillAll` broadcasts `KILL`, rejects all pending HITL requests (`-32014`), terminates all `managed_pid_tree` process trees, and cleans up residual containers.
+  - Lightweight zero-daemon evaluator (`internal/hook`) supporting **Claude Code** (`PreToolUse` / `PostToolUse`, wired in [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json) with `--default-profile guarded`) and **Cursor** (`beforeMCPExecution` / `afterMCPExecution`), enforcing the policy engine, `ContextualClassifier`/Webhook classifier, Layer 1 path guard, inbound secret leak check, and outbound redaction/invisible-char stripping/poisoning fencing with pure single-line JSON output (see [`docs/hooks-and-ci.md`](docs/hooks-and-ci.md)).
+- **Decoupled Kill Switch & Daemon Lifecycle**: `wardcage kill`, `POST /api/v1/kill`, or IPC `KillAll` broadcasts `KILL`, rejects all pending HITL requests (`-32014`), terminates all `managed_pid_tree` process trees, and cleans up residual containers; routine graceful shutdown and post-incident lock recovery use `wardcage daemon stop` and `wardcage daemon resume`.
 
 ### M4: Three-Layer Cross-Platform Adaptive Execution Sandbox
 
@@ -193,21 +267,21 @@ Package boundary invariants:
   - Direct Docker Engine REST API client (Unix Socket / Windows Named Pipe / `DOCKER_HOST`);
   - Hardened baseline: `User: "10001:10001"`, `ReadonlyRootfs: true`, `Tmpfs: {"/tmp": "rw,noexec,nosuid,size=64m"}`, `CapDrop: ["ALL"]`, `SecurityOpt: ["no-new-privileges:true"]`, default `NetworkMode: "none"`, `PidsLimit: 64`, `Memory: 256 MiB` (configurable via `docker_options`), minimal workspace bind mount, and `timeout_ms` enforcement + container cleanup.
 
-### M5: Dynamic Taint Propagation, Tamper-Evident Audit Ledger, Telemetry & Classifier Degradation
+### M5: 3-Tier Taint Lattice, Lossless `structuredContent`, Audit Ledger & `ContextualClassifier`
 
-- **Two-Phase Synchronous Taint Propagation & Context Fencing (`internal/taint`)**:
-  - On `untrusted_source: true` or `allow_resources[].taint_on_read`, blocks until Daemon `SetSessionTaint` ACK advances monotonic `taint_epoch` and broadcasts updates to subscribed proxies (`LocalTaintCache` never regresses epochs);
-  - Disables multi-call `scoped_leases` while tainted; blocks disallowed tags (`-32016`) or escalates high-risk tools to fresh single-call HITL;
-  - Enforces `max_response_bytes` (default `1 MiB`, appending `[TRUNCATED_BY_WARDCAGE]`), wraps untrusted output in `[MCP_UNTRUSTED_DATA server="<id>" tool="<name>"]...[/MCP_UNTRUSTED_DATA]`, and escapes obfuscated closing tag variants as `[\u002fMCP_UNTRUSTED_DATA]`; supports explicit human recovery via `POST /api/v1/sessions/{session_id}/clear-taint` (`confirm: true` + non-empty `reason`).
+- **Two-Phase Synchronous Taint Propagation, 3-Tier Taint Lattice & Lossless `structuredContent` (`internal/taint`)**:
+  - On `untrusted_source: true` (auto-inferred for known external servers under `guarded`) or `allow_resources[].taint_on_read`, blocks until Daemon `SetSessionTaint` ACK advances monotonic `taint_epoch` and broadcasts updates to subscribed proxies (`LocalTaintCache` never regresses epochs);
+  - **3-Tier Taint Lattice**: distinguishes high-impact blocking taints (`TAINT_UNTRUSTED_EXTERNAL`, `TAINT_SENSITIVE_READ`, which disable multi-call `scoped_leases` and block restricted tags `-32016` or require fresh single-call HITL) from informational documentation taint (`TAINT_PUBLIC_DOCS`, fenced in context while `HasAnyBlockingTaint` avoids blocking routine tools), with optional `taint_policy.ttl_sec` expiration;
+  - Enforces `max_response_bytes` (default `1 MiB`, appending `[TRUNCATED_BY_WARDCAGE]`), fences only display text fields in `[MCP_UNTRUSTED_DATA server="<id>" tool="<name>"]...[/MCP_UNTRUSTED_DATA]`, escapes obfuscated closing tag variants as `[\u002fMCP_UNTRUSTED_DATA]`, and **keeps `structuredContent` 100% lossless** (annotating `_meta.wardcage` taint metadata when present); supports explicit human recovery via `POST /api/v1/sessions/{session_id}/clear-taint` (`confirm: true` + non-empty `reason`).
 - **Single-Source SQLite WAL SHA-256 Hash-Chained Audit Ledger (`internal/store`)**:
   - Single `AuditWriter` goroutine serializes `audit_ledger` writes; low-risk `ALLOW` flushes asynchronously (`audit_low_risk_flush_ms`, default `10 ms`), while medium/high/critical and security events (`DENY`/`HITL_*`/`KILL`/`TAINT_CLEARED`/`SECRET_LEAK_ATTEMPT`) flush synchronously via `250 µs` group-commit;
   - Computes chained SHA-256 digests (`prev_hash | seq | ... | entry_hash`) with integer microsecond `latency_us`, verifiable offline via `wardcage audit export --jsonl` and `wardcage audit verify --db | --jsonl`.
 - **Pure-Go OTel GenAI Telemetry & Prometheus `/api/v1/metrics` (`internal/observability`)**:
   - Non-blocking `OTLPExporter` (default `4 MiB`, max `8 MiB` bounded ring buffer; opt-in only when `otel_endpoint` is explicitly configured) exporting `gen_ai.*` and `wardcage.*` attributes; drops oldest spans on backend outage without ever blocking proxy traffic;
   - Exposes Prometheus 0.0.4 metrics on `GET /api/v1/metrics`: `wardcage_requests_total`, `wardcage_audit_writes_total`, `wardcage_otel_exported_spans_total`, `wardcage_otel_dropped_spans_total`, `wardcage_otel_export_errors_total`, `wardcage_taint_blocks_total`, `wardcage_classifier_timeouts_total`.
-- **150 ms Semantic Classifier Timeout Degradation (`internal/policy/classifier.go`)**:
-  - Invoked after static policy passes when `security.classifier_hook.enabled: true`, bounded by a hard deadline (default `150 ms`);
-  - Low-risk (`low`) calls degrade to allow with a `CLASSIFIER_TIMEOUT` audit event and metric; medium/high/critical calls fail closed by escalating to human HITL approval.
+- **150 ms `ContextualClassifier` & Timeout Degradation (`internal/policy/classifier.go`)**:
+  - Invoked after static policy passes when `security.classifier_hook.enabled: true` (`guarded` defaults to `mode: "contextual"`; supports `heuristic` | `contextual` | `webhook`), bounded by a hard deadline (default `150 ms`);
+  - `ContextualClassifier` scores across `PROSE_OR_DOC`, `SQL_QUERY`, `SHELL_OR_EXEC`, `NETWORK_URL`, and `GENERIC` with per-tool `field_roles` and `suppress_rules` (`<40` allow, `40..69` escalate `ask` HITL, `>=70` `deny`, SSRF `-32017`); low-risk timeouts degrade to allow with `CLASSIFIER_TIMEOUT`, while medium/high/critical timeouts fail closed to human HITL approval.
 
 ---
 
@@ -224,23 +298,28 @@ CGO_ENABLED=0 go build -o wardcage ./cmd/wardcage
 # or ./wardcage --version / ./wardcage -v
 ```
 
-### 3.2 CLI Subcommands Overview (Aligned with `cmd/wardcage/main.go`)
+### 3.2 CLI Subcommands Overview (Aligned with `cmd/wardcage/*.go`)
 
 - **Global language flag**: `--lang zh|en` (precedence: `--lang` → `WARDCAGE_LANG` with `MCP_GUARD_LANG` fallback → OS locale `LC_ALL`/`LC_MESSAGES`/`LANG` or Windows `GetUserDefaultUILanguage()`).
-- **Auto config discovery order** (when `--config` is omitted): `WARDCAGE_CONFIG` (fallback `MCP_GUARD_CONFIG`) → `./wardcage.yaml` → `./.wardcage.yaml` → `./mcp-guard.yaml` → `./.mcp-guard.yaml` → `<state-dir>/wardcage.yaml` → `<state-dir>/mcp-guard.yaml` → `~/.mcp-guard/mcp-guard.yaml` → built-in secure defaults (`default_action: deny`).
+- **Auto config discovery order** (when `--config` is omitted): `WARDCAGE_CONFIG` (fallback `MCP_GUARD_CONFIG`) → `./wardcage.yaml` → `./.wardcage.yaml` → `./mcp-guard.yaml` → `./.mcp-guard.yaml` → `<state-dir>/wardcage.yaml` → `<state-dir>/mcp-guard.yaml` → `~/.mcp-guard/mcp-guard.yaml` → `<state-dir>/managed.yaml` → built-in secure defaults (`default_action: deny`).
 
 | Subcommand | Usage & Flags | Description |
 | :--- | :--- | :--- |
-| `init` | `wardcage init [--preset <list>] [--mode strict\|observe] [--workspace <dir>] [--output <path>] [--binary-path <path>] [--stdout] [--force] [--client claude\|cursor\|codex\|all\|none] [--lang zh\|en]` | Generate a ready-to-run `wardcage.yaml` and copy-pasteable client snippets without modifying existing client configs (defaults: `--preset filesystem --mode strict --output ./wardcage.yaml --client all`) |
+| `setup` | `wardcage setup [--client claude\|cursor\|vscode\|windsurf\|codex\|opencode\|antigravity\|hermes\|all] [--profile guarded\|observe\|strict] [--mode auto\|wrap\|hook\|hybrid] [--agent <id>] [--workspace <dir>] [--config <path>] [--state-dir <dir>] [--home <dir>] [--binary-path <path>] [--yes] [--non-interactive] [--dry-run] [--include-diff] [--skip-daemon] [--skip-probe] [--json]` | One-command OOBE onboarding across all 9 MCP clients (aliases: `onboard`, `enable`); generates `managed.yaml`, losslessly updates JSON/JSONC/TOML & native hooks, records SHA-256 snapshots, and runs bounded 5s live probes |
+| `doctor` | `wardcage doctor [--fix] [--probe] [--config <path>] [--state-dir <dir>] [--home <dir>] [--workspace <dir>] [--non-interactive] [--json]` | Run 7 health checks (`binary_path`, `daemon_health`, `policy_config`, `client_configs`, `windows_compat`, `live_probe`, `audit_ledger`); `--fix` repairs stale wrapper paths & permissions, `--probe` runs 5s MCP handshakes |
+| `rollback` | `wardcage rollback [--tx <tx_id>] [--list] [--dry-run] [--force] [--state-dir <dir>] [--non-interactive] [--json]` | Atomically restore a SHA-256 transaction snapshot from `setup`/`doctor --fix`/`policy converge`/`disable` (`--list` shows history; `--force` overrides post-tx edits) |
+| `disable` | `wardcage disable [--client <...>] [--state-dir <dir>] [--home <dir>] [--workspace <dir>] [--dry-run] [--include-diff] [--non-interactive] [--json]` | Reversibly unwrap client configs and remove WardCage-managed native hooks while preserving `managed.yaml` and `ledger.db` |
+| `policy` | `wardcage policy suggest [--server-id <id>] [--since <dur>] [--state-dir <dir>] [--config <path>] [--non-interactive] [--json]`<br/>`wardcage policy converge [--config <path>] [--server-id <id>] [--apply] [--state-dir <dir>] [--non-interactive] [--json]` | Generate least-privilege `allow_tools` YAML from `observations` (`suggest`), or preview/transactionally converge policy to `profile: strict` + `default_action: deny` (`converge --apply`) |
+| `init` | `wardcage init [--preset <list>] [--mode strict\|observe] [--profile guarded\|observe\|strict] [--workspace <dir>] [--output <path>] [--binary-path <path>] [--stdout] [--force] [--client claude\|cursor\|codex\|all\|none] [--lang zh\|en]` | Generate a ready-to-run `wardcage.yaml` and copy-pasteable client snippets without modifying existing client configs (defaults: `--preset filesystem --mode strict --output ./wardcage.yaml --client all`) |
 | `version` | `wardcage version` (or `--version` / `-v`) | Print version and Go OS/Arch info |
-| `daemon` | `wardcage daemon [--config <path>] [--state-dir <dir>] [--listen <addr>] [--write-token-file]` | Start the control plane daemon, secure IPC, SQLite WAL, and HTTP server |
+| `daemon` | `wardcage daemon [--config <path>] [--state-dir <dir>] [--listen <addr>] [--strict-port] [--idle-timeout <dur>] [--write-token-file]`<br/>`wardcage daemon stop [--state-dir <dir>] [--non-interactive] [--json]`<br/>`wardcage daemon resume [--state-dir <dir>] [--non-interactive] [--json]` | Start the control-plane daemon (adaptive port `8787..8807`/`:0` & idle reclaim); `stop` shuts down gracefully, `resume` clears `KILLED` lock state after review |
 | `wrap` | `wardcage wrap [--server-id <id>] [--config <path>] [--state-dir <dir>] [--session-key <key>] [--workspace-root <dir>] [--pass-env <vars>] [--strict-daemon] [--standalone] -- <cmd> [args...]` | Wrap a local STDIO MCP Server with zero server modifications (`--pass-env` forwards non-secret env vars; `--strict-daemon` and `--standalone` are mutually exclusive) |
 | `proxy` | `wardcage proxy [--config <path>] [--state-dir <dir>] [--listen <addr>] [--strict-daemon] [--standalone]` | Start the Streamable HTTP proxy endpoint `/mcp/{server_id}` |
 | `trust` | `wardcage trust [--diff] <server_id> [--tool <name>] [--force] [--state-dir <dir>] [--config <path>] [--lang zh\|en]` | Promote `PENDING_TRUST` tool pins to `TRUSTED`; `--diff` previews semantic drift diffs read-only (combine with `--force` to promote) |
-| `scan` | `wardcage scan [--format terminal\|json\|sarif] [--fail-on none\|low\|medium\|high\|critical] [--home <dir>] [--workspace <dir>] [--paths <p1,p2>]` | Read-only security audit of 7-client & workspace MCP configs (with Lethal Trifecta scoring and SARIF 2.1.0 CI exit gates) |
-| `wrap-config` | `wardcage wrap-config [--path <file> \| --client claude\|cursor\|vscode\|windsurf\|codex\|opencode\|all] [--home <dir>] [--workspace <dir>] [--config <path>] [--binary-path <path>] [--dry-run] [--backup-dir <dir>]` | Atomically wrap bare STDIO MCP client configs into `wardcage wrap` with timestamped `.wardcage.bak` backups (skips legacy `mcp-guard wrap`) |
-| `unwrap` | `wardcage unwrap [--path <file> \| --client <...>] [--home <dir>] [--workspace <dir>] [--from-backup] [--backup-dir <dir>] [--dry-run]` | Deterministically unwrap `wardcage wrap` or legacy `mcp-guard wrap` client configs, or restore verbatim from `--from-backup` |
-| `hook` | `wardcage hook <claude-code\|cursor> [--event <name>] [--config <path>] [--lang zh\|en]` | Native IDE lifecycle hook evaluator (reads stdin JSON, emits pure single-line JSON verdict/redaction) |
+| `scan` | `wardcage scan [--format terminal\|json\|sarif] [--fail-on none\|low\|medium\|high\|critical] [--home <dir>] [--workspace <dir>] [--paths <p1,p2>] [--summary] [--non-interactive] [--json]` | Read-only security audit across all 9 clients & workspace MCP configs (`--summary`, `--non-interactive --json`, Lethal Trifecta scoring, and SARIF 2.1.0 CI exit gates) |
+| `wrap-config` | `wardcage wrap-config [--path <file> \| --client claude\|cursor\|vscode\|windsurf\|codex\|opencode\|antigravity\|hermes\|all] [--home <dir>] [--workspace <dir>] [--config <path>] [--state-dir <dir>] [--binary-path <path>] [--dry-run] [--backup-dir <dir>] [--non-interactive] [--json]` | Atomically wrap bare STDIO MCP client configs into `wardcage wrap` with timestamped `.wardcage.bak` backups (skips legacy `mcp-guard wrap`) |
+| `unwrap` | `wardcage unwrap [--path <file> \| --client <...>] [--home <dir>] [--workspace <dir>] [--from-backup] [--backup-dir <dir>] [--dry-run] [--non-interactive] [--json]` | Deterministically unwrap `wardcage wrap` or legacy `mcp-guard wrap` client configs, or restore verbatim from `--from-backup` |
+| `hook` | `wardcage hook <claude-code\|cursor> [--event <name>] [--config <path>] [--default-profile guarded\|observe\|strict] [--lang zh\|en]` | Native IDE lifecycle hook evaluator (reads stdin JSON, emits pure single-line JSON verdict/redaction) |
 | `audit export` | `wardcage audit export --jsonl <path> [--db <path>] [--state-dir <dir>] [--config <path>]` | Atomically export `audit_ledger` to JSONL (`--jsonl` required) |
 | `audit verify` | `wardcage audit verify [--db <path> \| --jsonl <path>] [--state-dir <dir>] [--config <path>]` | Verify SHA-256 hash-chain integrity of SQLite DB or JSONL export (`--db` and `--jsonl` are mutually exclusive) |
 | `ui` | `wardcage ui [--config <path>] [--state-dir <dir>] [--open]` | Print (and optionally open in browser) the in-memory `#token=` Web Console URL |
@@ -249,25 +328,41 @@ CGO_ENABLED=0 go build -o wardcage ./cmd/wardcage
 
 ### 3.3 Common Integration Examples
 
-**1. Generate config, audit all 7 clients, and atomically wrap/unwrap client configs:**
+**1. 1-command OOBE protection, 7-point diagnostics, policy convergence, and rollback:**
 
 ```bash
-# Read-only scan across 7 AI clients + workspace (with Lethal Trifecta detection)
+# Discover 9 clients, generate ~/.wardcage/managed.yaml, wrap configs & hooks, and run 5s live probes
+wardcage setup --non-interactive --profile guarded --json
+
+# Run 7 health checks (auto-repair stale wrapper paths + live MCP handshakes)
+wardcage doctor --fix --probe
+
+# After observing real tool traffic, generate suggestions and converge to strict least-privilege
+wardcage policy suggest
+wardcage policy converge --apply
+
+# Inspect and roll back any SHA-256 transaction snapshot, or disable cleanly
+wardcage rollback --list
+wardcage rollback --tx <tx_id>
+wardcage disable
+```
+
+**2. Read-only audit, CI SARIF gate, and per-client wrap/unwrap:**
+
+```bash
+# Read-only scan across 9 AI clients + workspace (with Lethal Trifecta detection)
 wardcage scan --format terminal
 
 # Emit OASIS SARIF 2.1.0 for CI Code Scanning and fail on HIGH/CRITICAL findings
 wardcage scan --workspace . --format sarif --fail-on high > wardcage.sarif
 
-# Generate a starter config + copy-paste snippets (observe mode for smooth onboarding)
-wardcage init --preset filesystem,git --mode observe --output ./wardcage.yaml
-
-# Preview and atomically wrap client configs (reversible anytime with unwrap)
-wardcage wrap-config --client cursor --config ./wardcage.yaml --dry-run
-wardcage wrap-config --client cursor --config ./wardcage.yaml
-wardcage unwrap --client cursor
+# Preview and atomically wrap a specific client config (reversible anytime with unwrap)
+wardcage wrap-config --client antigravity --config ./wardcage.yaml --dry-run
+wardcage wrap-config --client antigravity --config ./wardcage.yaml
+wardcage unwrap --client antigravity
 ```
 
-**2. Wrap a STDIO MCP Server in your Agent client config (or use `wrap-config`):**
+**3. Wrap a STDIO MCP Server in your Agent client config (or use `setup` / `wrap-config`):**
 
 ```json
 {
@@ -288,11 +383,11 @@ wardcage unwrap --client cursor
 }
 ```
 
-**3. Review tool diffs (`--diff`), verify audit logs, and connect IDE Hooks / GitHub Action:**
+**4. Review tool diffs (`--diff`), verify audit logs, and manage daemon lifecycle:**
 
 ```bash
-# 1) Start the control plane daemon and open the anti-ASI09 Web Console (#token kept in memory only)
-wardcage daemon --config ./wardcage.yaml
+# 1) Start the control plane daemon (with 15m idle reclaim) and open the anti-ASI09 Web Console (#token in memory only)
+wardcage daemon --config ./wardcage.yaml --idle-timeout 15m
 wardcage ui --open
 
 # 2) Trust initial pins, preview semantic drift diffs read-only, then force-approve after review
@@ -305,38 +400,48 @@ wardcage audit export --jsonl ./audit-backup.jsonl
 wardcage audit verify --jsonl ./audit-backup.jsonl
 wardcage audit verify --db ~/.wardcage/ledger.db
 
-# 4) Emergency global kill switch
+# 4) Graceful stop vs. emergency global kill switch & post-incident resume
+wardcage daemon stop
 wardcage kill
+wardcage daemon resume
 ```
 
 > For Claude Code Plugin (`.claude-plugin/plugin.json`), Cursor `hooks.json`, and GitHub Actions SARIF CI (`uses: yingzhongshuoqi/wardcage@v0.3.0` + `upload-sarif@v4`), see **[`docs/hooks-and-ci.md`](docs/hooks-and-ci.md)**.
 
-### 3.4 Minimal `wardcage.yaml` Reference
+### 3.4 `wardcage.yaml` Reference (`guarded` & `strict` Fields)
 
-All fields and defaults match `internal/config/config.go` verbatim (see [`examples/`](examples/) for 4 complete scenario templates):
+All fields and defaults match `internal/config/config.go` verbatim (see [`examples/`](examples/) for complete scenario templates):
 
 ```yaml
 version: 1
 
 daemon:
-  listen: "127.0.0.1:8787"
+  listen: "127.0.0.1:8787"       # Adapts across 8788..8807 or :0 on conflict (--strict-port disables)
   strict_daemon: true
   write_token_file: false
   hitl_timeout_sec: 60
+  idle_timeout_sec: 900          # Auto-exit after 15m continuous idle with zero active refs (0 disables)
+  hitl_no_sub_fail_fast_ms: 1000 # Fast fail timeout when 0 Web UI subscribers are connected
+  # auto_open_ui_on_hitl: true   # 5m debounced local UI wakeup (skipped on CI/SSH/headless hosts)
   # When allowed_origins is empty, defaults dynamically to http://127.0.0.1:<port> and http://localhost:<port>
 
 security:
-  default_action: "deny"
+  profile: "guarded"             # "guarded" | "observe" | "strict" (explicit default_action: deny never relaxes)
+  default_action: "allow"        # "deny" under strict
   max_frame_bytes: 4194304       # 4 MiB
   max_response_bytes: 1048576    # 1 MiB
   max_json_depth: 64
-  namespace_prefix: true
+  namespace_prefix: "auto"       # "auto" (bare on 1 server, prefixed on multi-server) | true | false
+  auto_workspace_from_args: true
+  allow_intra_workspace_symlinks: true
   allowed_workspace_roots:
     - "/path/to/workspace"
   classifier_hook:
-    enabled: false
+    enabled: true
+    mode: "contextual"           # "heuristic" | "contextual" | "webhook"
     timeout_ms: 150              # Low-risk degrades to allow + CLASSIFIER_TIMEOUT; medium+ escalates to HITL
   taint_policy:
+    ttl_sec: 0                   # Optional session taint TTL in seconds
     block_tags_when_tainted:
       - "shell"
       - "network_egress"
@@ -373,6 +478,9 @@ servers:
         require_hitl: true
         path_arg_fields: ["path"]
         cel_condition: "!args.path.contains('..')"
+        field_roles:
+          content: "PROSE_OR_DOC"
+        suppress_rules: []
     allow_resources:
       - uri_prefix: "file:///path/to/workspace"
 
@@ -409,6 +517,12 @@ servers:
 | `/api/v1/hitl/{approval_id}/decision` | `POST` | Submit `decision` (`approve_once` \| `approve_lease` \| `deny`), `max_calls`, `ttl_sec`, `lease_scope` |
 | `/api/v1/sessions/{session_id}/taint` | `GET`, `POST` | Query or apply session taint (`taint_flags` / `active_taints` / `reason`) |
 | `/api/v1/sessions/{session_id}/clear-taint` | `POST` | Human taint clearance (requires `confirm: true` and non-empty `reason`) |
+| `/api/v1/oobe/overview` | `GET` | Read-only 9-client security audit, risk score, and OOBE overview |
+| `/api/v1/oobe/preview` | `POST` | Simulate `managed.yaml`, client config wraps, and hook diffs without writing disk |
+| `/api/v1/oobe/apply` | `POST` | Transactionally apply OOBE protection (`managed.yaml` + configs + hooks) returning `tx_id` |
+| `/api/v1/oobe/rollback` | `POST` | Roll back a committed OOBE transaction via SHA-256 snapshot |
+| `/api/v1/observations` | `GET` | List observed tool invocations (`?server_id=` / `?since_unix_ms=`) |
+| `/api/v1/policy/converge` | `POST` | Preview or transactionally converge observed rules to `strict` least-privilege |
 | `/mcp/{server_id}` | `GET`, `POST` | Streamable HTTP proxy endpoint (`?session_key=` / `X-WardCage-Session-Key` with `X-MCP-Guard-Session-Key` fallback, `Mcp-Session-Id`, `MCP-Protocol-Version`) |
 
 ### 4.2 Unified JSON-RPC 2.0 & HTTP Error Codes (`internal/protocol/errors.go`)
@@ -483,6 +597,14 @@ The suite comprises **36 adversarial cases** (`ATK-01`–`ATK-12`, 3 variants ea
 | **Ramp** | Concurrency `10 -> 40 -> 80 -> 100` | `conc=10`: `9,737` reqs, `12,969.0 RPS`, `P50=518.8µs, P95=2.0772ms, P99=3.0946ms`<br/>`conc=40`: `12,257` reqs, `16,281.4 RPS`, `P50=1.1394ms, P95=7.9364ms, P99=16.6977ms`<br/>`conc=80`: `13,426` reqs, `17,354.8 RPS`, `P50=1.0918ms, P95=16.1057ms, P99=30.2053ms`<br/>`conc=100`: `17,347` reqs, **`22,827.0 RPS`**, `P50=1.0731ms, P95=18.8132ms, P99=32.0476ms` (`0` errors) |
 | **Spike** (Burst + OTLP Outage) | `48` burst workers + closed OTLP + `4 MiB` ring buffer | `pre_P95=637.3µs` → burst `2,880` reqs @ **`14,684.0 RPS`** (`P95=6.2947ms, P99=8.4154ms`, `dropped_spans=744`, **`0` proxy errors**) → `post_P95=609.6µs` |
 | **Soak** (Leak Observation) | `1.0s` warmup + `2.513s` steady load | `25,990` reqs @ **`10,343.0 RPS`** · `daemonRSS`: `idle=18.81MiB -> settled=31.77MiB -> mid=33.91MiB -> end=34.10MiB (delta=+2.33MiB)` · `FDs/Handles`: `idle=156 -> settled=340 -> mid=340 -> end=348 (slope=+8, total=+8)` · `goroutines`: `12 -> 12 -> 12 (delta=+0)` |
+
+### 5.4 Phase 2B 50+ Zero-FP Benchmark Gate (`Benign FPR = 0.0%`)
+
+Beyond the 48-case adversarial baseline above, WardCage v0.3.0 Phase 2B validates a **50+ Zero-FP Benchmark Gate suite (`Benign FPR = 0.0%`)** under Balanced Guarded (`security.profile: "guarded"`), covering everyday benign developer workloads:
+
+- **Field-Role-Aware Classification**: accurate separation of `PROSE_OR_DOC` (code snippets, markdown prose, doc queries), `SQL_QUERY`, `SHELL_OR_EXEC`, and `NETWORK_URL` plus per-tool `field_roles` / `suppress_rules`;
+- **3-Tier Taint Lattice & Lossless Payloads**: `TAINT_PUBLIC_DOCS` never blocks routine tools, `structuredContent` remains 100% lossless, and `taint_policy.ttl_sec` expires cleanly;
+- **Paths, Tiered Drift & 9-Client Configs**: literal `%` filenames, `allow_intra_workspace_symlinks: true`, JCS Level 0 auto-refresh & Level 1 per-tool isolation (sibling tools unaffected), `namespace_prefix: auto` without double-prefixing, and lossless JSON/JSONC/TOML round-trips across **all 9 clients (including Antigravity and Hermes)**.
 
 ---
 
