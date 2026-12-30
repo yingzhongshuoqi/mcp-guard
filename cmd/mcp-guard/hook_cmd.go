@@ -1,0 +1,181 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/yingzhongshuoqi/mcp-guard/internal/hook"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
+)
+
+const maxHookStdinBytes = 4 * 1024 * 1024 // 4 MiB
+
+// runHookCommand is the CLI entry point for `mcp-guard hook <claude-code|cursor>`.
+func runHookCommand(args []string) int {
+	return runHookCommandWithIO(context.Background(), args, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runHookCommandWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+
+	const usageHeader = "Usage: mcp-guard hook <claude-code|cursor> [--event <name>] [--config <path>] [--lang <zh|en>]"
+
+	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
+	var (
+		eventFlag  string
+		configPath string
+		langFlag   string
+	)
+	fs.StringVar(&eventFlag, "event", "", "Hook event name (PreToolUse|PostToolUse for claude-code; beforeMCPExecution|afterMCPExecution for cursor)")
+	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&langFlag, "lang", "", "Output language: zh or en")
+
+	if len(args) > 0 && args[0] == "help" {
+		fmt.Fprint(stdout, formatUsage(usageHeader, fs))
+		return 0
+	}
+
+	flagArgs, positional := reorderHookArgs(args)
+	_, code, ok := parseSubcommandFlags(fs, flagArgs, usageHeader, stdout, stderr)
+	if !ok {
+		return code
+	}
+
+	if strings.TrimSpace(langFlag) != "" {
+		if _, err := i18n.Resolve(langFlag); err != nil {
+			fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)
+			return 2
+		}
+	}
+
+	allPositional := append(positional, fs.Args()...)
+	if len(allPositional) != 1 || strings.TrimSpace(allPositional[0]) == "" {
+		if len(allPositional) == 0 {
+			fmt.Fprintln(stderr, "mcp-guard hook: missing target client (expected \"claude-code\" or \"cursor\")")
+		} else {
+			fmt.Fprintf(stderr, "mcp-guard hook: expected 1 target client, got %d (%s)\n", len(allPositional), strings.Join(allPositional, " "))
+		}
+		fmt.Fprint(stderr, formatUsage(usageHeader, fs))
+		return 2
+	}
+
+	target := strings.ToLower(strings.TrimSpace(allPositional[0]))
+	eventName := strings.TrimSpace(eventFlag)
+
+	switch target {
+	case "claude-code":
+		if eventName != "" && eventName != hook.EventPreToolUse && eventName != hook.EventPostToolUse {
+			fmt.Fprintf(stderr, "mcp-guard hook: invalid --event %q for claude-code (expected PreToolUse or PostToolUse)\n", eventName)
+			return 2
+		}
+	case "cursor":
+		if eventName != "" && eventName != hook.EventBeforeMCPExec && eventName != hook.EventAfterMCPExec {
+			fmt.Fprintf(stderr, "mcp-guard hook: invalid --event %q for cursor (expected beforeMCPExecution or afterMCPExecution)\n", eventName)
+			return 2
+		}
+	default:
+		fmt.Fprintf(stderr, "mcp-guard hook: unsupported target %q (expected \"claude-code\" or \"cursor\")\n", allPositional[0])
+		fmt.Fprint(stderr, formatUsage(usageHeader, fs))
+		return 2
+	}
+
+	rawStdin, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes+1))
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard hook: read stdin: %v\n", err)
+		return 1
+	}
+	if len(rawStdin) > maxHookStdinBytes {
+		fmt.Fprintf(stderr, "mcp-guard hook: stdin payload exceeds %d bytes limit\n", maxHookStdinBytes)
+		return 2
+	}
+	trimmedStdin := bytes.TrimSpace(rawStdin)
+	if len(trimmedStdin) == 0 {
+		fmt.Fprintln(stderr, "mcp-guard hook: empty stdin JSON payload")
+		return 2
+	}
+	if !json.Valid(trimmedStdin) {
+		fmt.Fprintln(stderr, "mcp-guard hook: malformed stdin JSON payload")
+		return 2
+	}
+
+	cfg, _, err := loadConfigOrDefault(configPath, "")
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)
+		return 1
+	}
+
+	engine, err := policy.NewEngine(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)
+		return 1
+	}
+
+	var out []byte
+	switch target {
+	case "claude-code":
+		out, err = hook.EvaluateClaudeCodeHook(ctx, cfg, engine, eventName, trimmedStdin)
+	case "cursor":
+		out, err = hook.EvaluateCursorHook(ctx, cfg, engine, eventName, trimmedStdin)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)
+		if errors.Is(err, hook.ErrInvalidHookInput) {
+			return 2
+		}
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "%s\n", out)
+	return 0
+}
+
+func reorderHookArgs(args []string) (flagArgs []string, positional []string) {
+	valueFlags := map[string]bool{
+		"--event":  true,
+		"-event":   true,
+		"--config": true,
+		"-config":  true,
+		"--lang":   true,
+		"-lang":    true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if valueFlags[a] {
+			flagArgs = append(flagArgs, a)
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flagArgs = append(flagArgs, a)
+			continue
+		}
+		positional = append(positional, a)
+	}
+	return flagArgs, positional
+}

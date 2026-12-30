@@ -37,7 +37,7 @@ import (
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
-var version = "0.1.0"
+var version = "0.2.0"
 
 // Injectable hooks for Windows Explorer double-click UX (overridden only in unit tests).
 var (
@@ -161,10 +161,19 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return runKill(ctx, rest, stdout, stderr)
 
 	case "trust":
-		return runTrust(ctx, rest, stdout, stderr)
+		return runTrust(ctx, rest, globalLangFlag, stdout, stderr)
 
 	case "scan":
-		return runScan(rest, stdout, stderr)
+		return runScanCommand(rest, stdout, stderr)
+
+	case "wrap-config":
+		return runWrapConfigCommand(rest, stdout, stderr)
+
+	case "unwrap":
+		return runUnwrapCommand(rest, stdout, stderr)
+
+	case "hook":
+		return runHookCommandWithIO(ctx, rest, stdin, stdout, stderr)
 
 	case "audit":
 		return runAudit(ctx, rest, stdout, stderr)
@@ -239,9 +248,15 @@ func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout
 	case "kill":
 		return runKill(context.Background(), []string{"--help"}, stdout, stderr)
 	case "trust":
-		return runTrust(context.Background(), []string{"--help"}, stdout, stderr)
+		return runTrust(context.Background(), []string{"--help"}, globalLangFlag, stdout, stderr)
 	case "scan":
-		return runScan([]string{"--help"}, stdout, stderr)
+		return runScanCommand([]string{"--help"}, stdout, stderr)
+	case "wrap-config":
+		return runWrapConfigCommand([]string{"--help"}, stdout, stderr)
+	case "unwrap":
+		return runUnwrapCommand([]string{"--help"}, stdout, stderr)
+	case "hook":
+		return runHookCommandWithIO(context.Background(), []string{"help"}, strings.NewReader(""), stdout, stderr)
 	case "audit":
 		return runAudit(context.Background(), []string{"--help"}, stdout, stderr)
 	default:
@@ -259,17 +274,20 @@ func printTopLevelUsage(w io.Writer, lang i18n.Lang) {
   mcp-guard [--lang zh|en] <command> [flags]
 
 命令 (Commands):
-  init       生成零信任入门配置 mcp-guard.yaml 及客户端接入片段（不修改本机配置）
-  version    输出版本号与运行平台信息
-  daemon     启动控制面守护进程与防 CSRF HTTP 控制台
-  wrap       零侵入包装本地 STDIO MCP Server
-  proxy      启动 Streamable HTTP POST/GET SSE 代理 (/mcp/{server_id})
-  trust      晋升 PENDING_TRUST（或 --force 确认 DRIFT_BLOCKED）工具指纹为 TRUSTED
-  scan       只读安全体检本机 Claude / Cursor / Codex MCP 客户端配置
-  audit      导出或验真防篡改 SQLite WAL SHA-256 哈希链审计账本
-  ui         输出（或打开）带内存态 #token= 的本地控制面 URL
-  kill       立即触发全局 Kill Switch 熔断并终止全部受管进程树
-  help       查看指定子命令帮助
+  init         生成零信任入门配置 mcp-guard.yaml 及客户端接入片段（不修改本机配置）
+  version      输出版本号与运行平台信息
+  daemon       启动控制面守护进程与防 CSRF HTTP 控制台
+  wrap         零侵入包装本地 STDIO MCP Server
+  proxy        启动 Streamable HTTP POST/GET SSE 代理 (/mcp/{server_id})
+  trust        晋升 PENDING_TRUST（或 --force 确认 DRIFT_BLOCKED）工具指纹；--diff 预览语义差异
+  scan         只读安全体检本机 7 大客户端 / 工作区 MCP 配置（支持 --format sarif、--fail-on、--workspace、--paths）
+  wrap-config  原子、可逆地批量包装本地或工作区 MCP 客户端配置（支持 --dry-run 与自动备份）
+  unwrap       确定性还原被 wrap-config 包装的客户端配置（支持 --from-backup）
+  hook         原生 IDE 生命周期 Hook 评估模式（支持 claude-code / cursor，纯 JSON 标准输出）
+  audit        导出或验真防篡改 SQLite WAL SHA-256 哈希链审计账本
+  ui           输出（或打开）带内存态 #token= 的本地控制面 URL
+  kill         立即触发全局 Kill Switch 熔断并终止全部受管进程树
+  help         查看指定子命令帮助
 
 全局参数 (Global Flags):
   --lang zh|en   指定输出语言（默认读取 MCP_GUARD_LANG 或系统语言）
@@ -285,17 +303,20 @@ Usage:
   mcp-guard [--lang zh|en] <command> [flags]
 
 Commands:
-  init       Generate a starter mcp-guard.yaml and client integration snippets
-  version    Print version and runtime information
-  daemon     Run the control-plane daemon and anti-CSRF HTTP server
-  wrap       Wrap a local STDIO MCP server over zero-trust stdio proxy
-  proxy      Run the Streamable HTTP POST proxy (/mcp/{server_id})
-  trust      Promote PENDING_TRUST (or --force DRIFT_BLOCKED) tool pins to TRUSTED
-  scan       Run a read-only security audit on local MCP client configurations
-  audit      Export or verify the tamper-evident SQLite WAL audit ledger
-  ui         Print (or open) the localhost control-plane UI launch URL
-  kill       Trigger the global kill switch across all managed servers
-  help       Show help for a subcommand
+  init         Generate a starter mcp-guard.yaml and client integration snippets
+  version      Print version and runtime information
+  daemon       Run the control-plane daemon and anti-CSRF HTTP server
+  wrap         Wrap a local STDIO MCP server over zero-trust stdio proxy
+  proxy        Run the Streamable HTTP POST proxy (/mcp/{server_id})
+  trust        Promote PENDING_TRUST (or --force DRIFT_BLOCKED) tool pins; --diff previews semantic diff
+  scan         Audit local 7-client / workspace MCP configs (--format sarif, --fail-on, --workspace, --paths)
+  wrap-config  Atomically wrap bare MCP client configs with reversible backups (--dry-run supported)
+  unwrap       Deterministically restore wrapped client configs (or --from-backup)
+  hook         Native IDE lifecycle hook evaluator (claude-code / cursor, pure JSON stdout)
+  audit        Export or verify the tamper-evident SQLite WAL audit ledger
+  ui           Print (or open) the localhost control-plane UI launch URL
+  kill         Trigger the global kill switch across all managed servers
+  help         Show help for a subcommand
 
 Global Flags:
   --lang zh|en   Display language (defaults to MCP_GUARD_LANG or OS locale)
@@ -1029,23 +1050,34 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runTrust(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runTrust(ctx context.Context, args []string, defaultLangFlag string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
 	var (
 		toolName     string
 		force        bool
+		diffFlag     bool
 		stateDirFlag string
 		configPath   string
+		langFlag     string
 	)
 	fs.StringVar(&toolName, "tool", "", "Specific tool name to trust (omit to trust all tools of server_id)")
 	fs.BoolVar(&force, "force", false, "Force promotion of DRIFT_BLOCKED pins after inspection")
+	fs.BoolVar(&diffFlag, "diff", false, "Preview semantic diff for tool pins (read-only unless combined with --force)")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en (defaults to MCP_GUARD_LANG or OS locale)")
 
-	flagArgs, positional := reorderTrustArgs(args)
-	_, code, ok := parseSubcommandFlags(fs, flagArgs, "Usage: mcp-guard trust <server_id> [flags]", stdout, stderr)
+	flagArgs, positional := ReorderTrustArgsWithDiff(args)
+	_, code, ok := parseSubcommandFlags(fs, flagArgs, "Usage: mcp-guard trust [--diff] <server_id> [flags]", stdout, stderr)
 	if !ok {
 		return code
+	}
+
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", lerr)
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard trust [--diff] <server_id> [flags]", fs))
+		return 2
 	}
 
 	allPositional := append(positional, fs.Args()...)
@@ -1055,7 +1087,7 @@ func runTrust(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		} else {
 			fmt.Fprintf(stderr, "mcp-guard trust: expected exactly 1 <server_id>, got %d (%s)\n", len(allPositional), strings.Join(allPositional, " "))
 		}
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard trust <server_id> [flags]", fs))
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard trust [--diff] <server_id> [flags]", fs))
 		return 2
 	}
 
@@ -1072,6 +1104,10 @@ func runTrust(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
 		return 1
+	}
+
+	if diffFlag {
+		return RunTrustDiffCommand(ctx, cfg, stateDir, serverID, toolName, force, lang, stdout, stderr)
 	}
 
 	updated, err := trustViaIPC(ctx, stateDir, serverID, toolName, force)
@@ -1104,38 +1140,6 @@ func runTrust(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	fmt.Fprintln(stdout, string(out))
 	return 0
-}
-
-func reorderTrustArgs(args []string) (flagArgs []string, positional []string) {
-	valueFlags := map[string]bool{
-		"--tool":      true,
-		"-tool":       true,
-		"--state-dir": true,
-		"-state-dir":  true,
-		"--config":    true,
-		"-config":     true,
-	}
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			positional = append(positional, args[i+1:]...)
-			break
-		}
-		if valueFlags[a] {
-			flagArgs = append(flagArgs, a)
-			if i+1 < len(args) {
-				i++
-				flagArgs = append(flagArgs, args[i])
-			}
-			continue
-		}
-		if strings.HasPrefix(a, "-") && a != "-" {
-			flagArgs = append(flagArgs, a)
-			continue
-		}
-		positional = append(positional, a)
-	}
-	return flagArgs, positional
 }
 
 func trustViaIPC(ctx context.Context, stateDir, serverID, toolName string, force bool) (int, error) {
@@ -1383,65 +1387,6 @@ func writeInitConfigFile(outputPath string, data []byte, force bool) error {
 	}
 	committed = true
 	return nil
-}
-
-func runScan(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
-	var (
-		formatFlag string
-		homeDir    string
-		pathsFlag  string
-	)
-	fs.StringVar(&formatFlag, "format", "terminal", "Output format: terminal or json")
-	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
-	fs.StringVar(&pathsFlag, "paths", "", "Comma-separated list of explicit config file paths to scan")
-
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard scan [flags]", stdout, stderr)
-	if !ok {
-		return code
-	}
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard scan: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
-		return 2
-	}
-
-	format := strings.TrimSpace(formatFlag)
-	if format != "terminal" && format != "json" {
-		fmt.Fprintf(stderr, "mcp-guard scan: invalid --format %q (expected \"terminal\" or \"json\")\n", formatFlag)
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard scan [flags]", fs))
-		return 2
-	}
-
-	var paths []string
-	if strings.TrimSpace(pathsFlag) != "" {
-		for _, part := range strings.Split(pathsFlag, ",") {
-			if p := strings.TrimSpace(part); p != "" {
-				paths = append(paths, p)
-			}
-		}
-	}
-
-	report, err := scanner.ScanConfig(scanner.ConfigScanOptions{
-		HomeDir: homeDir,
-		Paths:   paths,
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard scan: %v\n", err)
-		return 1
-	}
-
-	if format == "json" {
-		data, err := scanner.FormatReportJSON(report)
-		if err != nil {
-			fmt.Fprintf(stderr, "mcp-guard scan: format json: %v\n", err)
-			return 1
-		}
-		fmt.Fprintln(stdout, string(data))
-		return 0
-	}
-
-	fmt.Fprint(stdout, scanner.FormatReportTerminal(report))
-	return 0
 }
 
 func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
