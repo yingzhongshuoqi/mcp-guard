@@ -1,0 +1,150 @@
+# MCP-Guard 新手平滑上手示例：「先观察，再收敛」（Observe-and-Converge）
+# 适用场景：刚接触 MCP-Guard，还不确定日常工作流具体会调用哪些工具，希望先低摩擦跑起来，
+#           同时保留完整的路径边界、环境变量剥离、密钥脱敏、污点隔离、写操作 HITL 与防篡改审计。
+#
+# ==============================================================================
+# 四步平滑收敛路线（推荐在运行 1–3 天后完成收敛）：
+#   Step 1 [体检现状]：运行 `mcp-guard scan` 查看本机已有 MCP 客户端配置的风险点。
+#   Step 2 [观察运行]：使用本模板（trust_on_first_use: true）启动，首次见到的工具会自动钉扎，
+#                      后续若上游篡改工具定义仍会被 JCS 钉扎立即阻断（-32010 DRIFT_BLOCKED）。
+#   Step 3 [复盘审计]：打开 `mcp-guard ui --open` 查看已钉扎工具列表，并运行
+#                      `mcp-guard audit verify --db ~/.mcp-guard/ledger.db` 核验调用记录。
+#   Step 4 [收紧到零信任]：
+#          a) 将下方所有 `trust_on_first_use: true` 改为 `false`（新增工具必须显式 `mcp-guard trust <server_id>`）；
+#          b) 从 `allow_tools` 中删除实际未用到的工具，最小化授权面；
+#          c) 为关键写工具补充 `cel_condition`，并对不可信黑盒 Server 启用 `sandbox.mode: "docker"`。
+# ==============================================================================
+
+version: 1
+
+daemon:
+  listen: "127.0.0.1:8787"
+  strict_daemon: true
+  write_token_file: false
+  hitl_timeout_sec: 60
+
+security:
+  # 保持默认拒绝未声明工具：即使在观察期，也只放行下方显式列出的常用安全工具集
+  default_action: "deny"
+  max_frame_bytes: 4194304
+  max_response_bytes: 1048576
+  max_json_depth: 64
+  namespace_prefix: true
+  # Layer 1 路径守门：所有带路径参数的工具严格限制在此目录边界内（禁止 ../、符号链接与设备路径穿越）
+  allowed_workspace_roots:
+    - "/path/to/workspace"
+  classifier_hook:
+    enabled: false
+    timeout_ms: 150
+  # 即使在观察期也完整启用动态污点阻断，防止外部不可信内容触发高危外发
+  taint_policy:
+    block_tags_when_tainted:
+      - "shell"
+      - "network_egress"
+    require_hitl_tags_when_tainted:
+      - "filesystem_write"
+      - "git_write"
+
+observability:
+  # 全量调用写入 SHA-256 哈希链审计账本，便于观察期结束后复盘并收敛白名单
+  sqlite_path: "~/.mcp-guard/ledger.db"
+  sqlite_synchronous: "NORMAL"
+  audit_low_risk_flush_ms: 10
+
+servers:
+  filesystem:
+    transport: "stdio"
+    # [观察期配置] 首次自动钉扎工具指纹以减少冷启动阻断；
+    # 完成观察后请改为 false，改用 `mcp-guard trust filesystem` 显式审批新工具！
+    trust_on_first_use: true
+    timeout_ms: 5000
+    reverse_requests:
+      sampling: "deny"
+      elicitation: "deny"
+    sandbox:
+      mode: "os"
+    # 环境变量默认自动剥离宿主机敏感变量（如 AWS/1Password Token）；
+    # 若子进程确需特定凭据，请仅在此显式注入，网关会自动在出站流中脱敏防泄漏。
+    # injected_secrets:
+    #   MY_TOOL_TOKEN: "replace-with-scoped-token"
+    allow_tools:
+      - name: "read_file"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "list_directory"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "search_files"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "write_file"
+        risk_level: "high"
+        tags: ["filesystem_write"]
+        # 观察期同样对高危写操作保留 HITL 人工审批，守住底线
+        require_hitl: true
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+        cel_condition: "!args.path.contains('..') && !args.path.endsWith('.env')"
+
+      - name: "edit_file"
+        risk_level: "high"
+        tags: ["filesystem_write"]
+        require_hitl: true
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+        cel_condition: "!args.path.contains('..') && !args.path.endsWith('.env')"
+
+    allow_resources:
+      - uri_prefix: "file:///path/to/workspace"
+
+  git:
+    transport: "stdio"
+    # [观察期配置] 观察完成后请改为 false，并执行 `mcp-guard trust git`
+    trust_on_first_use: true
+    timeout_ms: 8000
+    reverse_requests:
+      sampling: "deny"
+      elicitation: "deny"
+    sandbox:
+      mode: "os"
+    allow_tools:
+      - name: "git_status"
+        risk_level: "low"
+        tags: ["git_read"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_diff"
+        risk_level: "low"
+        tags: ["git_read"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_log"
+        risk_level: "low"
+        tags: ["git_read"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_commit"
+        risk_level: "medium"
+        tags: ["git_write"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_push"
+        risk_level: "critical"
+        tags: ["git_write", "network_egress"]
+        require_hitl: true
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+        cel_condition: "!('force' in args && args.force == true)"

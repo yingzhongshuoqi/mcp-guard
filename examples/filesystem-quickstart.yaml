@@ -1,0 +1,90 @@
+# MCP-Guard 最小零信任示例：本地 Filesystem MCP Server
+# 适用场景：首次体验 MCP-Guard，将本地文件系统 MCP Server 限制在单一工作区目录内，
+#           读操作默认放行，写操作强制经由本地 Web 控制台人工审批（HITL）。
+#
+# 使用步骤：
+#   1. 将下方所有 "/path/to/workspace" 替换为你的实际项目目录（Windows 可用 "D:/workspace/my-app"）。
+#   2. 启动控制面守护进程：mcp-guard daemon --config ./examples/filesystem-quickstart.yaml
+#   3. 在 Claude Code / Cursor / Codex 中通过 `mcp-guard wrap --server-id filesystem --config ... -- npx -y @modelcontextprotocol/server-filesystem <目录>` 接入。
+#   4. 首次调用前执行 `mcp-guard trust filesystem` 锁定工具指纹（防 Rug Pull 漂移）。
+
+version: 1
+
+daemon:
+  # 控制面仅监听本机回环地址，禁止暴露到公网或局域网
+  listen: "127.0.0.1:8787"
+  # 严格要求控制面在线（Fail-Closed），控制面不可用时拒绝工具调用
+  strict_daemon: true
+  # 默认不将访问令牌写入明文文件，通过 `mcp-guard ui` 获取内存态 #token URL
+  write_token_file: false
+  # HITL 人工审批超时时间（秒），超时自动拒绝并返回 -32013
+  hitl_timeout_sec: 60
+
+security:
+  # 零信任基线：未在 allow_tools 显式声明的工具一律拒绝（-32012）
+  default_action: "deny"
+  max_frame_bytes: 4194304       # 单帧最大 4 MiB（超限返回 -32002）
+  max_response_bytes: 1048576    # 单次响应最大 1 MiB（超限截断）
+  max_json_depth: 64             # 防止超深 JSON 嵌套攻击（-32002）
+  # 开启命名空间前缀（filesystem__read_file），防范跨 Server 工具劫持与同名碰撞
+  namespace_prefix: true
+  # Layer 1 路径守门：全局允许访问的工作区根目录白名单
+  allowed_workspace_roots:
+    - "/path/to/workspace"
+  taint_policy:
+    block_tags_when_tainted:
+      - "shell"
+      - "network_egress"
+    require_hitl_tags_when_tainted:
+      - "filesystem_write"
+
+observability:
+  # 本地防篡改 SHA-256 哈希链审计账本（SQLite WAL）
+  sqlite_path: "~/.mcp-guard/ledger.db"
+  sqlite_synchronous: "NORMAL"   # 高合规零丢尾场景可改为 "FULL"
+  audit_low_risk_flush_ms: 10
+
+servers:
+  filesystem:
+    transport: "stdio"
+    # 关闭首次自动信任：新增工具默认 PENDING_TRUST，需人工执行 `mcp-guard trust filesystem` 放行
+    trust_on_first_use: false
+    timeout_ms: 5000
+    # 默认拒绝上游 Server 反向发起的采样与交互请求
+    reverse_requests:
+      sampling: "deny"
+      elicitation: "deny"
+    # Layer 2 跨平台 OS 隔离（Linux Setpgid/Landlock，Windows JobObject，macOS Setpgid）
+    sandbox:
+      mode: "os"
+    allow_tools:
+      - name: "read_file"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "list_directory"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "search_files"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "write_file"
+        risk_level: "high"
+        tags: ["filesystem_write"]
+        # 写入文件前必须通过带外 Web 控制台人工审批
+        require_hitl: true
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+        # 参数级 CEL 策略：禁止路径穿越及直接覆写 .env 密钥文件
+        cel_condition: "!args.path.contains('..') && !args.path.endsWith('.env')"
+
+    allow_resources:
+      - uri_prefix: "file:///path/to/workspace"

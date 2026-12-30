@@ -1,0 +1,159 @@
+# MCP-Guard 日常研发双 Server 示例：Filesystem + Git
+# 适用场景：日常使用 Claude Code / Cursor / Codex 协作开发时，同时托管本地文件系统与 Git MCP Server。
+#           - 只读检索类工具自动放行并记录审计日志；
+#           - 写入文件（write_file / edit_file）与远端推送（git_push）强制触发 HITL 审批；
+#           - 通过 CEL 规则硬阻断 `git_push` 的强制推送（force=true）与写入敏感 `.env` 文件。
+#
+# 使用提示：
+#   两个 Server 共用同一份配置文件与同一个本地 Daemon，在客户端配置中分别指定
+#   `--server-id filesystem` 与 `--server-id git` 即可复用统一审计账本与全局 Kill Switch。
+
+version: 1
+
+daemon:
+  listen: "127.0.0.1:8787"
+  strict_daemon: true
+  write_token_file: false
+  hitl_timeout_sec: 60
+
+security:
+  default_action: "deny"
+  max_frame_bytes: 4194304
+  max_response_bytes: 1048576
+  max_json_depth: 64
+  namespace_prefix: true
+  allowed_workspace_roots:
+    - "/path/to/workspace"
+  classifier_hook:
+    enabled: false
+    timeout_ms: 150
+  taint_policy:
+    # 一旦会话被外部不可信数据污染，直接阻断外发网络与 Shell 标签工具（-32016）
+    block_tags_when_tainted:
+      - "shell"
+      - "network_egress"
+    # 污点态下跳过历史租约，强制单次人工审批所有写文件与写仓库操作
+    require_hitl_tags_when_tainted:
+      - "filesystem_write"
+      - "git_write"
+
+observability:
+  sqlite_path: "~/.mcp-guard/ledger.db"
+  sqlite_synchronous: "NORMAL"
+  audit_low_risk_flush_ms: 10
+
+servers:
+  filesystem:
+    transport: "stdio"
+    trust_on_first_use: false
+    timeout_ms: 5000
+    reverse_requests:
+      sampling: "deny"
+      elicitation: "deny"
+    sandbox:
+      mode: "os"
+    allow_tools:
+      - name: "read_file"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "read_multiple_files"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["paths"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "list_directory"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "directory_tree"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "search_files"
+        risk_level: "low"
+        tags: ["filesystem_read"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "write_file"
+        risk_level: "high"
+        tags: ["filesystem_write"]
+        require_hitl: true
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+        cel_condition: "!args.path.contains('..') && !args.path.endsWith('.env')"
+
+      - name: "edit_file"
+        risk_level: "high"
+        tags: ["filesystem_write"]
+        require_hitl: true
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+        cel_condition: "!args.path.contains('..') && !args.path.endsWith('.env')"
+
+    allow_resources:
+      - uri_prefix: "file:///path/to/workspace"
+
+  git:
+    transport: "stdio"
+    trust_on_first_use: false
+    timeout_ms: 8000
+    reverse_requests:
+      sampling: "deny"
+      elicitation: "deny"
+    sandbox:
+      mode: "os"
+    allow_tools:
+      - name: "git_status"
+        risk_level: "low"
+        tags: ["git_read"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_diff"
+        risk_level: "low"
+        tags: ["git_read"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_log"
+        risk_level: "low"
+        tags: ["git_read"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_show"
+        risk_level: "low"
+        tags: ["git_read"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_add"
+        risk_level: "medium"
+        tags: ["git_write"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_commit"
+        risk_level: "medium"
+        tags: ["git_write"]
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+
+      - name: "git_push"
+        risk_level: "critical"
+        tags: ["git_write", "network_egress"]
+        # 推送到远端仓库前强制人工确认
+        require_hitl: true
+        path_arg_fields: ["repo_path"]
+        path_prefixes: ["/path/to/workspace"]
+        # 硬性禁止 force push，防止历史被覆盖
+        cel_condition: "!('force' in args && args.force == true)"
