@@ -191,6 +191,21 @@ func runWithArgv0(ctx context.Context, argv0 string, args []string, stdin io.Rea
 	case "init":
 		return runInit(rest, globalLangFlag, stdout, stderr)
 
+	case "setup", "onboard", "enable":
+		return runSetupCommand(ctx, rest, stdout, stderr)
+
+	case "doctor":
+		return runDoctorCommand(ctx, rest, stdout, stderr)
+
+	case "rollback":
+		return runRollbackCommand(ctx, rest, stdout, stderr)
+
+	case "disable":
+		return runDisableCommand(ctx, rest, stdout, stderr)
+
+	case "policy":
+		return runPolicyCommand(ctx, rest, stdout, stderr)
+
 	case "daemon":
 		return runDaemon(ctx, rest, stdout, stderr)
 
@@ -283,6 +298,16 @@ func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout
 		return 0
 	case "init":
 		return runInit([]string{"--help"}, globalLangFlag, stdout, stderr)
+	case "setup", "onboard", "enable":
+		return runSetupCommand(context.Background(), []string{"--help"}, stdout, stderr)
+	case "doctor":
+		return runDoctorCommand(context.Background(), []string{"--help"}, stdout, stderr)
+	case "rollback":
+		return runRollbackCommand(context.Background(), []string{"--help"}, stdout, stderr)
+	case "disable":
+		return runDisableCommand(context.Background(), []string{"--help"}, stdout, stderr)
+	case "policy":
+		return runPolicyCommand(context.Background(), []string{"--help"}, stdout, stderr)
 	case "daemon":
 		return runDaemon(context.Background(), []string{"--help"}, stdout, stderr)
 	case "wrap":
@@ -320,13 +345,18 @@ func printTopLevelUsage(w io.Writer, lang i18n.Lang) {
   wardcage [--lang zh|en] <command> [flags]
 
 命令 (Commands):
+  setup        一键自动化接入与加固本机 9 大 MCP 客户端（alias: onboard, enable）
+  doctor       7 项系统健康检查与自愈（--fix 修复包装路径，--probe 实时握手探测）
+  rollback     按 SHA-256 事务快照原子回滚配置变更（--list, --tx, --dry-run, --force）
+  disable      无损解除客户端包装与原生 Hook 注入（保留策略与审计账本）
+  policy       基于运行时观测生成或收敛最小权限策略（suggest / converge）
   init         生成零信任入门配置 wardcage.yaml 及客户端接入片段（不修改本机配置）
   version      输出版本号与运行平台信息
-  daemon       启动控制面守护进程与防 CSRF HTTP 控制台
+  daemon       启动或管理控制面守护进程（支持 stop / resume 与防 CSRF HTTP 控制台）
   wrap         零侵入包装本地 STDIO MCP Server
   proxy        启动 Streamable HTTP POST/GET SSE 代理 (/mcp/{server_id})
   trust        晋升 PENDING_TRUST（或 --force 确认 DRIFT_BLOCKED）工具指纹；--diff 预览语义差异
-  scan         只读安全体检本机 7 大客户端 / 工作区 MCP 配置（支持 --format sarif、--fail-on、--workspace、--paths）
+  scan         只读安全体检本机 9 大客户端 / 工作区 MCP 配置（支持 --summary、--format sarif、--fail-on、--workspace、--paths）
   wrap-config  原子、可逆地批量包装本地或工作区 MCP 客户端配置（支持 --dry-run 与自动备份）
   unwrap       确定性还原被 wrap-config 包装的客户端配置（支持 --from-backup）
   hook         原生 IDE 生命周期 Hook 评估模式（支持 claude-code / cursor，纯 JSON 标准输出）
@@ -349,13 +379,18 @@ Usage:
   wardcage [--lang zh|en] <command> [flags]
 
 Commands:
+  setup        One-command OOBE setup & protection across 9 MCP clients (aliases: onboard, enable)
+  doctor       Run 7 runtime health checks (--fix repairs paths, --probe runs live handshakes)
+  rollback     Atomically restore a SHA-256 transaction snapshot (--list, --tx, --dry-run, --force)
+  disable      Reversibly unwrap client configs and remove WardCage hooks (keeps policy & ledger)
+  policy       Suggest or converge least-privilege policies from observations (suggest / converge)
   init         Generate a starter wardcage.yaml and client integration snippets
   version      Print version and runtime information
-  daemon       Run the control-plane daemon and anti-CSRF HTTP server
+  daemon       Run or manage the control-plane daemon (supports stop / resume)
   wrap         Wrap a local STDIO MCP server over zero-trust stdio proxy
   proxy        Run the Streamable HTTP POST proxy (/mcp/{server_id})
   trust        Promote PENDING_TRUST (or --force DRIFT_BLOCKED) tool pins; --diff previews semantic diff
-  scan         Audit local 7-client / workspace MCP configs (--format sarif, --fail-on, --workspace, --paths)
+  scan         Audit local 9-client / workspace MCP configs (--summary, --format sarif, --fail-on, --workspace, --paths)
   wrap-config  Atomically wrap bare MCP client configs with reversible backups (--dry-run supported)
   unwrap       Deterministically restore wrapped client configs (or --from-backup)
   hook         Native IDE lifecycle hook evaluator (claude-code / cursor, pure JSON stdout)
@@ -379,9 +414,10 @@ func runExplorerDoubleClick(ctx context.Context, lang i18n.Lang, stdin io.Reader
 提示：WardCage 是命令行工具，推荐在终端（PowerShell / Terminal）中使用。
 
 30 秒快速上手命令：
-  1. 生成配置与客户端片段：wardcage init --preset filesystem,git
-  2. 只读体检现有配置：    wardcage scan --format terminal
-  3. 打开本地 HITL 控制台：wardcage ui --open
+  1. 一键自动化防护接入：  wardcage setup
+  2. 生成配置与客户端片段：wardcage init --preset filesystem,git
+  3. 只读体检现有配置：    wardcage scan --format terminal
+  4. 打开本地 HITL 控制台：wardcage ui --open
 
 `, version)
 	} else {
@@ -391,11 +427,17 @@ func runExplorerDoubleClick(ctx context.Context, lang i18n.Lang, stdin io.Reader
 Note: WardCage is a CLI tool designed to run from a terminal (PowerShell / Terminal).
 
 30-second quickstart commands:
-  1. Generate starter config & snippets: wardcage init --preset filesystem,git
-  2. Run read-only config audit:         wardcage scan --format terminal
-  3. Open local HITL Web Console:        wardcage ui --open
+  1. One-command OOBE setup:             wardcage setup
+  2. Generate starter config & snippets: wardcage init --preset filesystem,git
+  3. Run read-only config audit:         wardcage scan --format terminal
+  4. Open local HITL Web Console:        wardcage ui --open
 
 `, version)
+	}
+
+	if rep, serr := scanner.ScanConfig(scanner.ConfigScanOptions{}); serr == nil && rep != nil {
+		fmt.Fprint(stdout, scanner.FormatReportSummary(rep))
+		fmt.Fprintln(stdout)
 	}
 
 	launchURL, cleanup, err := ensureDoubleClickConsoleFn(ctx)
@@ -521,12 +563,18 @@ func defaultEnsureDoubleClickConsole(ctx context.Context) (string, func(), error
 			}
 			return false
 		},
+		OnActiveRequestChange: func(delta int64) {
+			if cur := dPtr.Load(); cur != nil {
+				cur.OnActiveRequestChange(delta)
+			}
+		},
 	})
 
 	d, err := daemon.New(daemon.Options{
 		Config:     cfg,
 		StateDir:   stateDir,
 		MCPHandler: mcpHandler,
+		Version:    version,
 	})
 	if err != nil {
 		return "", nil, err
@@ -540,24 +588,51 @@ func defaultEnsureDoubleClickConsole(ctx context.Context) (string, func(), error
 }
 
 func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "stop":
+			return runDaemonStop(ctx, args[1:], stdout, stderr)
+		case "resume":
+			return runDaemonResume(ctx, args[1:], stdout, stderr)
+		case "help":
+			if len(args) > 1 {
+				switch args[1] {
+				case "stop":
+					return runDaemonStop(ctx, []string{"--help"}, stdout, stderr)
+				case "resume":
+					return runDaemonResume(ctx, []string{"--help"}, stdout, stderr)
+				}
+			}
+		}
+	}
+
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	var (
 		configPath     string
 		stateDirFlag   string
 		listenFlag     string
 		writeTokenFile bool
+		strictPort     bool
+		idleTimeout    time.Duration
 	)
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&listenFlag, "listen", "", "HTTP listen address (default from config or 127.0.0.1:8787)")
 	fs.BoolVar(&writeTokenFile, "write-token-file", false, "Write control token to <state-dir>/control.token (0600)")
+	fs.BoolVar(&strictPort, "strict-port", false, "Fail immediately if the configured port is in use without adaptive fallback")
+	fs.DurationVar(&idleTimeout, "idle-timeout", 0, "Automatically exit after continuous idle duration (e.g. 15m; 0 disables)")
 
-	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage daemon [flags]", stdout, stderr)
+	const daemonUsageHeader = "Usage: wardcage daemon [flags] | wardcage daemon <stop|resume> [flags]"
+	visited, code, ok := parseSubcommandFlags(fs, args, daemonUsageHeader, stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "wardcage daemon: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if visited["idle-timeout"] && idleTimeout < 0 {
+		fmt.Fprintf(stderr, "wardcage daemon: invalid --idle-timeout %s (must be >= 0)\n", idleTimeout)
 		return 2
 	}
 
@@ -615,14 +690,22 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			}
 			return false
 		},
+		OnActiveRequestChange: func(delta int64) {
+			if cur := dPtr.Load(); cur != nil {
+				cur.OnActiveRequestChange(delta)
+			}
+		},
 	})
 
 	d, err := daemon.New(daemon.Options{
 		Config:         cfg,
 		StateDir:       stateDir,
 		ListenAddr:     listenFlag,
+		StrictPort:     strictPort,
 		WriteTokenFile: writeTokenFile,
+		IdleTimeout:    idleTimeout,
 		MCPHandler:     mcpHandler,
+		Version:        version,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
@@ -637,12 +720,36 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	fmt.Fprintf(stderr, "wardcage daemon listening ipc=%s http=%s\n", d.Addr(), d.HTTPAddr())
 
-	<-ctx.Done()
-	if err := d.Close(); err != nil {
-		fmt.Fprintf(stderr, "wardcage daemon: close error: %v\n", err)
-		return 1
+	rtPath := ipc.RuntimeInfoPath(stateDir)
+	pollInterval := 250 * time.Millisecond
+	if d.IdleTimeout() > 0 && d.IdleTimeout()/2 < pollInterval {
+		pollInterval = d.IdleTimeout() / 2
+		if pollInterval < 25*time.Millisecond {
+			pollInterval = 25 * time.Millisecond
+		}
 	}
-	return 0
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			if err := d.Close(); err != nil {
+				fmt.Fprintf(stderr, "wardcage daemon: close error: %v\n", err)
+				return 1
+			}
+			return 0
+		case <-ticker.C:
+			if _, serr := os.Stat(rtPath); errors.Is(serr, os.ErrNotExist) {
+				if conn, derr := net.DialTimeout("tcp", d.HTTPAddr(), 50*time.Millisecond); derr != nil {
+					_ = d.Close()
+					return 0
+				} else {
+					_ = conn.Close()
+				}
+			}
+		}
+	}
 }
 
 func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -1012,7 +1119,7 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	tracker := newCompatNoticeTracker(stderr)
-	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage ui: %v\n", err)
 		return 1
@@ -1024,17 +1131,28 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ensureCfgPath := resolvedCfgPath
+	if ensureCfgPath != "" {
+		if absCfg, aerr := filepath.Abs(ensureCfgPath); aerr == nil {
+			ensureCfgPath = absCfg
+		}
+	}
+
+	ensureCtx, cancel := context.WithTimeout(ctx, ipc.DefaultEnsureTimeout+time.Second)
 	defer cancel()
 
-	client, err := ipc.Dial(dialCtx, stateDir)
+	client, err := ipc.EnsureDaemon(ensureCtx, ipc.EnsureOptions{
+		StateDir:       stateDir,
+		ConfigPath:     ensureCfgPath,
+		WriteTokenFile: cfg.Daemon.WriteTokenFile,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage ui: connect daemon: %v\n", err)
 		return 1
 	}
 	defer func() { _ = client.Close() }()
 
-	launchURL, err := client.GetUILaunchURL(dialCtx)
+	launchURL, err := client.GetUILaunchURL(ensureCtx)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage ui: get launch url: %v\n", err)
 		return 1
@@ -1043,7 +1161,7 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, launchURL)
 
 	if openBrowser {
-		if err := openURLInBrowser(launchURL); err != nil {
+		if err := openBrowserFn(launchURL); err != nil {
 			fmt.Fprintf(stderr, "wardcage ui: warning: failed to launch browser: %v\n", err)
 		}
 	}
@@ -1264,6 +1382,7 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 	var (
 		presetFlag     string
 		modeFlag       string
+		profileFlag    string
 		workspaceFlag  string
 		outputFlag     string
 		binaryPathFlag string
@@ -1274,6 +1393,7 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 	)
 	fs.StringVar(&presetFlag, "preset", initgen.DefaultPreset, "Comma-separated presets: filesystem, git, github, or all")
 	fs.StringVar(&modeFlag, "mode", initgen.DefaultMode, "Starter security mode: strict or observe")
+	fs.StringVar(&profileFlag, "profile", "", "Starter security profile: guarded, observe, or strict")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Workspace root path (default: current working directory)")
 	fs.StringVar(&outputFlag, "output", initgen.DefaultOutput, "Output YAML file path (refuses overwrite unless --force)")
 	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override wardcage executable path in generated client snippets")
@@ -1282,7 +1402,7 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 	fs.StringVar(&clientFlag, "client", initgen.DefaultClient, "Client integration snippets: claude, cursor, codex, all, or none")
 	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage init [flags]", stdout, stderr)
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage init [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
@@ -1305,11 +1425,24 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 		return 2
 	}
 
-	mode, err := initgen.NormalizeMode(modeFlag)
-	if err != nil {
-		fmt.Fprintf(stderr, "wardcage init: %v\n", err)
-		fmt.Fprint(stderr, formatUsage("Usage: wardcage init [flags]", fs))
-		return 2
+	var profile string
+	if strings.TrimSpace(profileFlag) != "" {
+		profile, err = initgen.NormalizeProfile(profileFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "wardcage init: %v\n", err)
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage init [flags]", fs))
+			return 2
+		}
+	}
+
+	var mode string
+	if visited["mode"] || profile == "" {
+		mode, err = initgen.NormalizeMode(modeFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "wardcage init: %v\n", err)
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage init [flags]", fs))
+			return 2
+		}
 	}
 
 	client, err := initgen.NormalizeClient(clientFlag)
@@ -1348,6 +1481,7 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 	res, err := initgen.Generate(initgen.Options{
 		Presets:    presets,
 		Mode:       mode,
+		Profile:    profile,
 		Workspace:  workspaceFlag,
 		ConfigPath: displayConfigPath,
 		BinaryPath: binaryPath,
@@ -2054,6 +2188,15 @@ func loadConfigOrDefaultWithTracker(configPath, stateDirFlag string, tracker *co
 					return cfg, legacyHomeCfg, nil
 				}
 			}
+		}
+
+		managedStateCfg := filepath.Join(resolvedStateDir, "managed.yaml")
+		if fi, serr := os.Stat(managedStateCfg); serr == nil && fi.Mode().IsRegular() {
+			cfg, err := config.Load(managedStateCfg)
+			if err != nil {
+				return nil, "", err
+			}
+			return cfg, managedStateCfg, nil
 		}
 	}
 

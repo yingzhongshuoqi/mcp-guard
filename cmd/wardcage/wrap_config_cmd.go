@@ -4,8 +4,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/yingzhongshuoqi/wardcage/internal/oobe"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 )
 
@@ -44,38 +47,106 @@ func parseFailOnThreshold(raw string) (int, error) {
 func runScanCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	var (
-		formatFlag    string
-		failOnFlag    string
-		homeDir       string
-		workspaceFlag string
-		pathsFlag     string
+		formatFlag     string
+		failOnFlag     string
+		homeDir        string
+		workspaceFlag  string
+		pathsFlag      string
+		summaryFlag    bool
+		nonInteractive bool
+		jsonFlag       bool
 	)
 	fs.StringVar(&formatFlag, "format", "terminal", "Output format: terminal, json, or sarif")
 	fs.StringVar(&failOnFlag, "fail-on", "none", "Exit with code 1 if any finding meets or exceeds severity: none, low, medium, high, critical")
 	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Scan project-local MCP configs under workspace root")
 	fs.StringVar(&pathsFlag, "paths", "", "Comma-separated list of explicit config file paths to scan")
+	fs.BoolVar(&summaryFlag, "summary", false, "Print a concise <=5-line scan summary")
+	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage scan [flags]", stdout, stderr)
+	wantJSON := argsWantJSON(args)
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage scan [flags]", stdout, stderr)
 	if !ok {
+		if code == 2 && wantJSON {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "scan",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{"invalid CLI flags for wardcage scan"},
+			})
+		}
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "wardcage scan: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage scan: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "scan",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
+	_ = nonInteractive
 
 	format := strings.ToLower(strings.TrimSpace(formatFlag))
 	if format != "terminal" && format != "json" && format != "sarif" {
-		fmt.Fprintf(stderr, "wardcage scan: invalid --format %q (expected \"terminal\", \"json\", or \"sarif\")\n", formatFlag)
-		fmt.Fprint(stderr, formatUsage("Usage: wardcage scan [flags]", fs))
+		msg := fmt.Sprintf("invalid --format %q (expected \"terminal\", \"json\", or \"sarif\")", formatFlag)
+		fmt.Fprintf(stderr, "wardcage scan: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "scan",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		} else {
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage scan [flags]", fs))
+		}
+		return 2
+	}
+	if jsonFlag && visited["format"] && format == "sarif" {
+		msg := "--json cannot be combined with --format sarif"
+		fmt.Fprintf(stderr, "wardcage scan: %s\n", msg)
+		_ = writeAgentEnvelope(stdout, agentEnvelope{
+			Command:  "scan",
+			OK:       false,
+			ExitCode: 2,
+			Errors:   []string{msg},
+		})
+		return 2
+	}
+	if summaryFlag && (format == "sarif" || format == "json") {
+		msg := fmt.Sprintf("--summary cannot be combined with --format %s", format)
+		fmt.Fprintf(stderr, "wardcage scan: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "scan",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
 
 	failRank, err := parseFailOnThreshold(failOnFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage scan: %v\n", err)
-		fmt.Fprint(stderr, formatUsage("Usage: wardcage scan [flags]", fs))
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "scan",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{err.Error()},
+			})
+		} else {
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage scan [flags]", fs))
+		}
 		return 2
 	}
 
@@ -88,25 +159,82 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	var localAppData string
+	if strings.TrimSpace(homeDir) != "" {
+		localAppData = filepath.Join(filepath.Clean(homeDir), "AppData", "Local")
+	}
+
 	report, err := scanner.ScanConfig(scanner.ConfigScanOptions{
 		HomeDir:      homeDir,
+		LocalAppData: localAppData,
 		WorkspaceDir: workspaceFlag,
 		Paths:        paths,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage scan: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "scan",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
-	switch format {
-	case "json":
+	exitCode := 0
+	if failRank > 0 {
+		for _, f := range report.Findings {
+			if scanSeverityRank(f.Severity) >= failRank {
+				exitCode = 1
+				break
+			}
+		}
+	}
+
+	if jsonFlag {
+		warnings := make([]any, 0, len(report.Findings))
+		for _, f := range report.Findings {
+			warnings = append(warnings, oobe.WarningItem{
+				Code:       f.RuleID,
+				Severity:   f.Severity,
+				ServerName: f.ServerName,
+				FilePath:   f.FilePath,
+				Message:    f.Description,
+			})
+		}
+		var next []string
+		if report.Summary.TotalFindings > 0 {
+			next = []string{"Run 'wardcage setup --non-interactive --profile guarded --json' to protect detected MCP servers"}
+		}
+		env := agentEnvelope{
+			Command:     "scan",
+			OK:          exitCode == 0,
+			ExitCode:    exitCode,
+			ScanSummary: scanReportToAgentScanSummary(report),
+			Warnings:    warnings,
+			NextSteps:   next,
+			Data:        report,
+		}
+		if err := writeAgentEnvelope(stdout, env); err != nil {
+			fmt.Fprintf(stderr, "wardcage scan: format json: %v\n", err)
+			return 1
+		}
+		return exitCode
+	}
+
+	switch {
+	case summaryFlag:
+		fmt.Fprint(stdout, scanner.FormatReportSummary(report))
+	case format == "json":
 		data, err := scanner.FormatReportJSON(report)
 		if err != nil {
 			fmt.Fprintf(stderr, "wardcage scan: format json: %v\n", err)
 			return 1
 		}
 		fmt.Fprintln(stdout, string(data))
-	case "sarif":
+	case format == "sarif":
 		data, err := scanner.FormatReportSARIF(report, version)
 		if err != nil {
 			fmt.Fprintf(stderr, "wardcage scan: format sarif: %v\n", err)
@@ -117,14 +245,27 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, scanner.FormatReportTerminal(report))
 	}
 
-	if failRank > 0 {
-		for _, f := range report.Findings {
-			if scanSeverityRank(f.Severity) >= failRank {
-				return 1
+	return exitCode
+}
+
+func resolveWrapConfigPathLock(configPath, stateDirFlag, homeDir string, tracker *compatNoticeTracker) string {
+	if strings.TrimSpace(configPath) != "" {
+		return scanner.ResolveWrapConfigPath(configPath)
+	}
+	if _, foundPath, err := loadConfigOrDefaultWithTracker("", stateDirFlag, tracker); err == nil && strings.TrimSpace(foundPath) != "" {
+		return scanner.ResolveWrapConfigPath(foundPath)
+	}
+	if strings.TrimSpace(homeDir) != "" {
+		for _, cand := range []string{
+			filepath.Join(filepath.Clean(homeDir), ".wardcage", "wardcage.yaml"),
+			filepath.Join(filepath.Clean(homeDir), ".wardcage", "managed.yaml"),
+		} {
+			if fi, err := os.Stat(cand); err == nil && fi.Mode().IsRegular() {
+				return scanner.ResolveWrapConfigPath(cand)
 			}
 		}
 	}
-	return 0
+	return ""
 }
 
 func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
@@ -135,60 +276,147 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 		homeDir        string
 		workspaceFlag  string
 		configPath     string
+		stateDirFlag   string
 		binaryPathFlag string
 		dryRun         bool
 		backupDir      string
+		nonInteractive bool
+		jsonFlag       bool
 	)
 	fs.StringVar(&pathFlag, "path", "", "Explicit client config file path to wrap")
-	fs.StringVar(&clientFlag, "client", "", "Target client: claude, cursor, vscode, windsurf, codex, opencode, or all")
+	fs.StringVar(&clientFlag, "client", "", "Target client: claude, cursor, vscode, windsurf, codex, opencode, antigravity, hermes, or all")
 	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Override workspace directory used for project-local configs")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml passed to wrapped servers")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override wardcage executable path written into client configs")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview planned changes without modifying any file")
 	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .wardcage.bak files are stored")
+	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
+	wantJSON := argsWantJSON(args)
 	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage wrap-config [flags]", stdout, stderr)
 	if !ok {
+		if code == 2 && wantJSON {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "wrap-config",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{"invalid CLI flags for wardcage wrap-config"},
+			})
+		}
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "wardcage wrap-config: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage wrap-config: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "wrap-config",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
+	_ = nonInteractive
 
 	if strings.TrimSpace(pathFlag) != "" && strings.TrimSpace(clientFlag) != "" {
-		fmt.Fprintln(stderr, "wardcage wrap-config: --path and --client cannot be used together")
-		fmt.Fprint(stderr, formatUsage("Usage: wardcage wrap-config [flags]", fs))
+		msg := "--path and --client cannot be used together"
+		fmt.Fprintf(stderr, "wardcage wrap-config: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "wrap-config",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		} else {
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage wrap-config [flags]", fs))
+		}
 		return 2
 	}
 	if strings.TrimSpace(clientFlag) != "" {
 		if _, err := scanner.NormalizeConfigClient(clientFlag); err != nil {
 			fmt.Fprintf(stderr, "wardcage wrap-config: %v\n", err)
-			fmt.Fprint(stderr, formatUsage("Usage: wardcage wrap-config [flags]", fs))
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "wrap-config",
+					OK:       false,
+					ExitCode: 2,
+					Errors:   []string{err.Error()},
+				})
+			} else {
+				fmt.Fprint(stderr, formatUsage("Usage: wardcage wrap-config [flags]", fs))
+			}
 			return 2
 		}
+	}
+
+	tracker := newCompatNoticeTracker(stderr)
+	lockedConfigPath := resolveWrapConfigPathLock(configPath, stateDirFlag, homeDir, tracker)
+
+	var localAppData string
+	if strings.TrimSpace(homeDir) != "" {
+		localAppData = filepath.Join(filepath.Clean(homeDir), "AppData", "Local")
 	}
 
 	report, err := scanner.WrapConfig(scanner.WrapConfigOptions{
 		Path:         pathFlag,
 		Client:       clientFlag,
 		HomeDir:      homeDir,
+		LocalAppData: localAppData,
 		WorkspaceDir: workspaceFlag,
-		ConfigPath:   configPath,
+		ConfigPath:   lockedConfigPath,
 		BinaryPath:   binaryPathFlag,
 		DryRun:       dryRun,
 		BackupDir:    backupDir,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage wrap-config: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "wrap-config",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
+	var secretWarnings []any
 	for _, f := range report.Files {
 		for _, w := range f.SecretWarnings {
 			fmt.Fprintf(stderr, "wardcage wrap-config: WARNING (%s): %s\n", f.FilePath, w)
+			secretWarnings = append(secretWarnings, oobe.WarningItem{
+				Code:     scanner.ConfigRulePlaintextSecret,
+				Severity: scanner.SeverityCritical,
+				FilePath: f.FilePath,
+				Message:  w,
+			})
 		}
+	}
+
+	if jsonFlag {
+		env := agentEnvelope{
+			Command:  "wrap-config",
+			OK:       true,
+			ExitCode: 0,
+			Changes:  report.Files,
+			Warnings: secretWarnings,
+			Data: map[string]any{
+				"dry_run":            report.DryRun,
+				"locked_config_path": lockedConfigPath,
+			},
+		}
+		if err := writeAgentEnvelope(stdout, env); err != nil {
+			fmt.Fprintf(stderr, "wardcage wrap-config: encode json: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	if len(report.Files) == 0 {
@@ -218,48 +446,96 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("unwrap", flag.ContinueOnError)
 	var (
-		pathFlag      string
-		clientFlag    string
-		homeDir       string
-		workspaceFlag string
-		fromBackup    bool
-		backupDir     string
-		dryRun        bool
+		pathFlag       string
+		clientFlag     string
+		homeDir        string
+		workspaceFlag  string
+		fromBackup     bool
+		backupDir      string
+		dryRun         bool
+		nonInteractive bool
+		jsonFlag       bool
 	)
 	fs.StringVar(&pathFlag, "path", "", "Explicit client config file path to unwrap")
-	fs.StringVar(&clientFlag, "client", "", "Target client: claude, cursor, vscode, windsurf, codex, opencode, or all")
+	fs.StringVar(&clientFlag, "client", "", "Target client: claude, cursor, vscode, windsurf, codex, opencode, antigravity, hermes, or all")
 	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Override workspace directory used for project-local configs")
 	fs.BoolVar(&fromBackup, "from-backup", false, "Restore original configuration from the latest .wardcage.bak (or legacy .mcp-guard.bak) backup")
 	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .wardcage.bak files are stored")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview planned unwrap changes without modifying any file")
+	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
+	wantJSON := argsWantJSON(args)
 	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage unwrap [flags]", stdout, stderr)
 	if !ok {
+		if code == 2 && wantJSON {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "unwrap",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{"invalid CLI flags for wardcage unwrap"},
+			})
+		}
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "wardcage unwrap: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage unwrap: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "unwrap",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
+	_ = nonInteractive
 
 	if strings.TrimSpace(pathFlag) != "" && strings.TrimSpace(clientFlag) != "" {
-		fmt.Fprintln(stderr, "wardcage unwrap: --path and --client cannot be used together")
-		fmt.Fprint(stderr, formatUsage("Usage: wardcage unwrap [flags]", fs))
+		msg := "--path and --client cannot be used together"
+		fmt.Fprintf(stderr, "wardcage unwrap: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "unwrap",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		} else {
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage unwrap [flags]", fs))
+		}
 		return 2
 	}
 	if strings.TrimSpace(clientFlag) != "" {
 		if _, err := scanner.NormalizeConfigClient(clientFlag); err != nil {
 			fmt.Fprintf(stderr, "wardcage unwrap: %v\n", err)
-			fmt.Fprint(stderr, formatUsage("Usage: wardcage unwrap [flags]", fs))
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "unwrap",
+					OK:       false,
+					ExitCode: 2,
+					Errors:   []string{err.Error()},
+				})
+			} else {
+				fmt.Fprint(stderr, formatUsage("Usage: wardcage unwrap [flags]", fs))
+			}
 			return 2
 		}
+	}
+
+	var localAppData string
+	if strings.TrimSpace(homeDir) != "" {
+		localAppData = filepath.Join(filepath.Clean(homeDir), "AppData", "Local")
 	}
 
 	report, err := scanner.UnwrapConfig(scanner.UnwrapConfigOptions{
 		Path:         pathFlag,
 		Client:       clientFlag,
 		HomeDir:      homeDir,
+		LocalAppData: localAppData,
 		WorkspaceDir: workspaceFlag,
 		FromBackup:   fromBackup,
 		BackupDir:    backupDir,
@@ -267,7 +543,32 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage unwrap: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "unwrap",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
+	}
+
+	if jsonFlag {
+		env := agentEnvelope{
+			Command:  "unwrap",
+			OK:       true,
+			ExitCode: 0,
+			Changes:  report.Files,
+			Data: map[string]any{
+				"dry_run": report.DryRun,
+			},
+		}
+		if err := writeAgentEnvelope(stdout, env); err != nil {
+			fmt.Fprintf(stderr, "wardcage unwrap: encode json: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
 	if len(report.Files) == 0 {

@@ -220,9 +220,12 @@ main() {
     printf '  Need a temporary "mcp-guard" command alias? Re-run with --legacy-shim (or WARDCAGE_LEGACY_SHIM=1).\n'
   fi
 
+  printf '\nInitial MCP config scan:\n'
+  "${INSTALL_DIR}/${BIN_NAME}" scan --summary || true
+
   printf '\nNext steps:\n'
   printf '  %s --version\n' "${INSTALL_DIR}/${BIN_NAME}"
-  printf '  %s init --preset filesystem --mode observe\n' "$BIN_NAME"
+  printf '  %s setup\n' "$BIN_NAME"
 }
 
 main "$@"

@@ -41,16 +41,18 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 		stdin = strings.NewReader("")
 	}
 
-	const usageHeader = "Usage: wardcage hook <claude-code|cursor> [--event <name>] [--config <path>] [--lang <zh|en>]"
+	const usageHeader = "Usage: wardcage hook <claude-code|cursor> [--event <name>] [--config <path>] [--default-profile <guarded|observe|strict>] [--lang <zh|en>]"
 
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	var (
-		eventFlag  string
-		configPath string
-		langFlag   string
+		eventFlag          string
+		configPath         string
+		defaultProfileFlag string
+		langFlag           string
 	)
 	fs.StringVar(&eventFlag, "event", "", "Hook event name (PreToolUse|PostToolUse for claude-code; beforeMCPExecution|afterMCPExecution for cursor)")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
+	fs.StringVar(&defaultProfileFlag, "default-profile", "", "Default security posture when no wardcage.yaml is configured: guarded, observe, or strict")
 	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en")
 
 	if len(args) > 0 && args[0] == "help" {
@@ -67,6 +69,14 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 	lang, lerr := i18n.Resolve(langFlag)
 	if lerr != nil {
 		fmt.Fprintf(stderr, "wardcage hook: %v\n", lerr)
+		return 2
+	}
+
+	defaultProfile := strings.ToLower(strings.TrimSpace(defaultProfileFlag))
+	switch defaultProfile {
+	case "", "guarded", "observe", "strict":
+	default:
+		fmt.Fprintf(stderr, "wardcage hook: invalid --default-profile %q (expected guarded, observe, or strict)\n", defaultProfileFlag)
 		return 2
 	}
 
@@ -121,24 +131,32 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 	}
 
 	tracker := newCompatNoticeTracker(stderr)
-	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, "", tracker)
+	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, "", tracker)
+	if err != nil {
+		fmt.Fprintf(stderr, "wardcage hook: %v\n", err)
+		return 1
+	}
+	if resolvedCfgPath == "" && defaultProfile != "" {
+		cfg = nil
+	}
+	effectiveCfg := hook.ResolveHookConfig(cfg, defaultProfile)
+
+	engine, err := policy.NewEngine(effectiveCfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage hook: %v\n", err)
 		return 1
 	}
 
-	engine, err := policy.NewEngine(cfg)
-	if err != nil {
-		fmt.Fprintf(stderr, "wardcage hook: %v\n", err)
-		return 1
+	hookOpts := hook.HookOptions{
+		Lang:           lang,
+		DefaultProfile: defaultProfile,
 	}
-
 	var out []byte
 	switch target {
 	case "claude-code":
-		out, err = hook.EvaluateClaudeCodeHookWithLang(ctx, cfg, engine, eventName, trimmedStdin, lang)
+		out, err = hook.EvaluateClaudeCodeHookWithOptions(ctx, effectiveCfg, engine, eventName, trimmedStdin, hookOpts)
 	case "cursor":
-		out, err = hook.EvaluateCursorHookWithLang(ctx, cfg, engine, eventName, trimmedStdin, lang)
+		out, err = hook.EvaluateCursorHookWithOptions(ctx, effectiveCfg, engine, eventName, trimmedStdin, hookOpts)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage hook: %v\n", err)
@@ -154,12 +172,14 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 
 func reorderHookArgs(args []string) (flagArgs []string, positional []string) {
 	valueFlags := map[string]bool{
-		"--event":  true,
-		"-event":   true,
-		"--config": true,
-		"-config":  true,
-		"--lang":   true,
-		"-lang":    true,
+		"--event":           true,
+		"-event":            true,
+		"--config":          true,
+		"-config":           true,
+		"--default-profile": true,
+		"-default-profile":  true,
+		"--lang":            true,
+		"-lang":             true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]

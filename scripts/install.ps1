@@ -236,9 +236,17 @@ try {
     }
 
     Write-Host ""
+    Write-Host "Initial MCP config scan:"
+    try {
+        & $targetExe scan --summary
+    } catch {
+        # Non-blocking initial scan
+    }
+
+    Write-Host ""
     Write-Host "Next steps:"
     Write-Host "  & `"$targetExe`" --version"
-    Write-Host "  wardcage init --preset filesystem --mode observe"
+    Write-Host "  wardcage setup"
 } finally {
     if (Test-Path $tmpDir) {
         Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
