@@ -465,6 +465,7 @@ func TestM3_TC10_AuditHashChainGroupCommitAndVerify(t *testing.T) {
 	}, nil)
 
 	httpClient := testutil.KeepAliveHTTPClient(5 * time.Second)
+	defer httpClient.CloseIdleConnections()
 	mcpSID := initHTTPSession(t, httpClient, baseURL+"/mcp/tc10")
 
 	// Execute 30 concurrent mixed calls: low-risk async + medium-risk shared WAL group-commit + denied calls.
@@ -508,6 +509,7 @@ func TestM3_TC10_AuditHashChainGroupCommitAndVerify(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	httpClient.CloseIdleConnections()
 	close(errCh)
 	for e := range errCh {
 		t.Fatal(e)

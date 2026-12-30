@@ -30,7 +30,7 @@ import (
 const (
 	tokenByteLen           = 32
 	tokenFileName          = "control.token"
-	defaultShutdownTimeout = 5 * time.Second
+	defaultShutdownTimeout = 10 * time.Second
 	maxIPCRequestBytes     = 1024 * 1024
 	subWriteTimeout        = 25 * time.Millisecond
 )
@@ -66,6 +66,7 @@ type Daemon struct {
 	ipcLn          ipc.Listener
 	httpLn         net.Listener
 	httpSrv        *http.Server
+	httpCancel     context.CancelFunc
 	httpPort       string
 	allowedOrigins map[string]struct{}
 	tokenFilePath  string
@@ -286,14 +287,18 @@ func (d *Daemon) Start(ctx context.Context) error {
 		}
 	}
 
+	httpBaseCtx, httpCancel := context.WithCancel(context.Background())
 	srv := &http.Server{
 		Handler:           d.httpHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return httpBaseCtx },
 	}
 
 	d.ipcLn = ipcLn
 	d.httpLn = httpLn
 	d.httpSrv = srv
+	d.httpCancel = httpCancel
 	d.httpPort = port
 	d.allowedOrigins = allowedOrigins
 	d.tokenFilePath = tokenFilePath
@@ -319,6 +324,8 @@ func (d *Daemon) Close() error {
 		ipcLn := d.ipcLn
 		httpLn := d.httpLn
 		httpSrv := d.httpSrv
+		httpCancel := d.httpCancel
+		d.httpCancel = nil
 		tokenPath := d.tokenFilePath
 
 		conns := make([]ipc.Conn, 0, len(d.conns))
@@ -332,6 +339,9 @@ func (d *Daemon) Close() error {
 
 		if d.hitl != nil {
 			d.hitl.CancelAllKilled()
+		}
+		if httpCancel != nil {
+			httpCancel()
 		}
 
 		if httpSrv != nil {
