@@ -131,20 +131,20 @@ func TestMetricsConcurrencyAndPrometheus004(t *testing.T) {
 	}
 
 	requiredSnippets := []string{
-		"# HELP mcp_guard_requests_total",
-		"# TYPE mcp_guard_requests_total counter",
-		`mcp_guard_requests_total{decision="ALLOW",risk_level="low"} 400`,
-		`mcp_guard_requests_total{decision="DENY",risk_level="high"} 200`,
-		`mcp_guard_requests_total{decision="DENY\"quote\\slash\nline",risk_level="critical"} 1`,
-		"# TYPE mcp_guard_audit_writes_total counter",
-		`mcp_guard_audit_writes_total{mode="async",status="ok"} 200`,
-		`mcp_guard_audit_writes_total{mode="sync",status="error"} 1`,
-		`mcp_guard_audit_writes_total{mode="sync",status="ok"} 200`,
-		"mcp_guard_otel_exported_spans_total 800",
-		"mcp_guard_otel_dropped_spans_total 400",
-		"mcp_guard_otel_export_errors_total 400",
-		"mcp_guard_taint_blocks_total 400",
-		"mcp_guard_classifier_timeouts_total 400",
+		"# HELP wardcage_requests_total",
+		"# TYPE wardcage_requests_total counter",
+		`wardcage_requests_total{decision="ALLOW",risk_level="low"} 400`,
+		`wardcage_requests_total{decision="DENY",risk_level="high"} 200`,
+		`wardcage_requests_total{decision="DENY\"quote\\slash\nline",risk_level="critical"} 1`,
+		"# TYPE wardcage_audit_writes_total counter",
+		`wardcage_audit_writes_total{mode="async",status="ok"} 200`,
+		`wardcage_audit_writes_total{mode="sync",status="error"} 1`,
+		`wardcage_audit_writes_total{mode="sync",status="ok"} 200`,
+		"wardcage_otel_exported_spans_total 800",
+		"wardcage_otel_dropped_spans_total 400",
+		"wardcage_otel_export_errors_total 400",
+		"wardcage_taint_blocks_total 400",
+		"wardcage_classifier_timeouts_total 400",
 	}
 	for _, want := range requiredSnippets {
 		if !strings.Contains(out1, want) {
@@ -223,7 +223,7 @@ func TestOTLPExporter_RingBufferOverflowBounded(t *testing.T) {
 	// Flood 100 normal spans into 4 KiB buffer; oldest must be evicted and RingUsedBytes <= RingCapBytes ALWAYS.
 	for i := 0; i < 100; i++ {
 		ok := exp.Enqueue(OtelSpan{
-			Name:              "mcp.guard.tool_call",
+			Name:              "wardcage.tool_call",
 			StartTimeUnixNano: int64(1000 + i),
 			EndTimeUnixNano:   int64(2000 + i),
 			OperationName:     "execute_tool",
@@ -408,7 +408,7 @@ func TestOTLPExporter_JSONSchemaAndGenAIAttributes(t *testing.T) {
 		TraceID:           traceID,
 		SpanID:            spanID,
 		ParentSpanID:      parentID,
-		Name:              "mcp.guard.tools_call",
+		Name:              "wardcage.tools_call",
 		StartTimeUnixNano: 1700000000000000123,
 		EndTimeUnixNano:   1700000000001500456,
 		OperationName:     "execute_tool",
@@ -455,6 +455,14 @@ func TestOTLPExporter_JSONSchemaAndGenAIAttributes(t *testing.T) {
 		t.Fatalf("unexpected OTLP envelope shape: %+v", parsed)
 	}
 
+	resAttrs := parsed.ResourceSpans[0].Resource.Attributes
+	if len(resAttrs) == 0 || resAttrs[0].Key != "service.name" || resAttrs[0].Value.StringValue == nil || *resAttrs[0].Value.StringValue != "wardcage" {
+		t.Fatalf("unexpected resource attributes: %+v", resAttrs)
+	}
+	if gotScope := parsed.ResourceSpans[0].ScopeSpans[0].Scope.Name; gotScope != "github.com/yingzhongshuoqi/wardcage/internal/observability" {
+		t.Fatalf("unexpected scope name: %q", gotScope)
+	}
+
 	sp := parsed.ResourceSpans[0].ScopeSpans[0].Spans[0]
 	if sp.TraceID != traceID || sp.SpanID != spanID || sp.ParentSpanID != parentID {
 		t.Fatalf("unexpected trace/span IDs: %+v", sp)
@@ -487,18 +495,18 @@ func TestOTLPExporter_JSONSchemaAndGenAIAttributes(t *testing.T) {
 	assertStr("gen_ai.operation.name", "execute_tool")
 	assertStr("gen_ai.tool.name", "write_file")
 	assertStr("gen_ai.tool.call.id", "jsonrpc-42")
-	assertStr("mcp.guard.decision", "CLASSIFIER_TIMEOUT")
-	assertInt("mcp.guard.taint_flags", "3")
-	assertInt("mcp.guard.error_code", "-32016")
-	assertStr("mcp.guard.server_id", "fs")
-	assertStr("mcp.guard.session_id", "sess-xyz")
-	assertStr("mcp.guard.audit_entry_hash", "deadbeefcafe")
+	assertStr("wardcage.decision", "CLASSIFIER_TIMEOUT")
+	assertInt("wardcage.taint_flags", "3")
+	assertInt("wardcage.error_code", "-32016")
+	assertStr("wardcage.server_id", "fs")
+	assertStr("wardcage.session_id", "sess-xyz")
+	assertStr("wardcage.audit_entry_hash", "deadbeefcafe")
 
-	if v, ok := attrMap["mcp.guard.overhead_ms"]; !ok || v.DoubleValue == nil || *v.DoubleValue != 1.5 {
-		t.Fatalf("attr mcp.guard.overhead_ms = %+v, want 1.5", v)
+	if v, ok := attrMap["wardcage.overhead_ms"]; !ok || v.DoubleValue == nil || *v.DoubleValue != 1.5 {
+		t.Fatalf("attr wardcage.overhead_ms = %+v, want 1.5", v)
 	}
-	if v, ok := attrMap["mcp.guard.classifier_timeout"]; !ok || v.BoolValue == nil || !*v.BoolValue {
-		t.Fatalf("attr mcp.guard.classifier_timeout = %+v, want true", v)
+	if v, ok := attrMap["wardcage.classifier_timeout"]; !ok || v.BoolValue == nil || !*v.BoolValue {
+		t.Fatalf("attr wardcage.classifier_timeout = %+v, want true", v)
 	}
 }
 

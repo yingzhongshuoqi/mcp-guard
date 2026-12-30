@@ -7,14 +7,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 func boolPtr(v bool) *bool {
@@ -425,7 +425,8 @@ func TestM2_Layer3DockerLiveEnforcement(t *testing.T) {
 		t.Skipf("docker daemon runs %q containers; hardened Layer 3 live test requires a Linux container engine", osType)
 	}
 
-	image := strings.TrimSpace(os.Getenv("MCP_GUARD_TEST_DOCKER_IMAGE"))
+	imageRaw, _ := protocol.GetenvCompat("WARDCAGE_TEST_DOCKER_IMAGE", "MCP_GUARD_TEST_DOCKER_IMAGE")
+	image := strings.TrimSpace(imageRaw)
 	if image == "" {
 		image = DefaultImage
 	}

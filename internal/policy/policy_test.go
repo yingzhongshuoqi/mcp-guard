@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 func envSliceToMap(env []string) map[string]string {
@@ -33,8 +33,8 @@ func TestBuildChildEnv_StripsHostSecretsAndResolvesPerServer(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
 	t.Setenv("TEST_DOWNSTREAM_KEY", "sk-prod-real-987654321")
 	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
-	t.Setenv("MCP_GUARD_TESTUTIL_STDIO_HELPER", "server")
-	t.Setenv("MCP_GUARD_M0_ACC_HELPER", "echo")
+	t.Setenv("WARDCAGE_TESTUTIL_STDIO_HELPER", "server")
+	t.Setenv("WARDCAGE_M0_ACC_HELPER", "echo")
 
 	cfg := config.DefaultConfig()
 	cfg.Servers["srvA"] = config.ServerConfig{
@@ -93,11 +93,11 @@ func TestBuildChildEnv_StripsHostSecretsAndResolvesPerServer(t *testing.T) {
 	if envMap["GO_WANT_HELPER_PROCESS"] != "1" {
 		t.Fatalf("GO_WANT_HELPER_PROCESS = %q, want 1", envMap["GO_WANT_HELPER_PROCESS"])
 	}
-	if envMap["MCP_GUARD_TESTUTIL_STDIO_HELPER"] != "server" {
-		t.Fatalf("MCP_GUARD_TESTUTIL_STDIO_HELPER = %q, want server", envMap["MCP_GUARD_TESTUTIL_STDIO_HELPER"])
+	if envMap["WARDCAGE_TESTUTIL_STDIO_HELPER"] != "server" {
+		t.Fatalf("WARDCAGE_TESTUTIL_STDIO_HELPER = %q, want server", envMap["WARDCAGE_TESTUTIL_STDIO_HELPER"])
 	}
-	if envMap["MCP_GUARD_M0_ACC_HELPER"] != "echo" {
-		t.Fatalf("MCP_GUARD_M0_ACC_HELPER = %q, want echo", envMap["MCP_GUARD_M0_ACC_HELPER"])
+	if envMap["WARDCAGE_M0_ACC_HELPER"] != "echo" {
+		t.Fatalf("WARDCAGE_M0_ACC_HELPER = %q, want echo", envMap["WARDCAGE_M0_ACC_HELPER"])
 	}
 	if envMap["EXPLICIT_OPT"] != "hello" {
 		t.Fatalf("EXPLICIT_OPT = %q, want hello", envMap["EXPLICIT_OPT"])

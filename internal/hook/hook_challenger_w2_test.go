@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
 func TestW2Challenger_HookBypassAndFenceEscapeProbes(t *testing.T) {
@@ -158,8 +158,8 @@ func TestW2Challenger_HookBypassAndFenceEscapeProbes(t *testing.T) {
 			if err := json.Unmarshal(out, &post); err != nil {
 				t.Fatal(err)
 			}
-			if !post.MCPGuard.PoisoningDetected {
-				t.Fatalf("expected poisoning_detected=true for closing fence %q, got findings=%v", tc.payload, post.MCPGuard.PoisoningFindings)
+			if !post.WardCage.PoisoningDetected {
+				t.Fatalf("expected poisoning_detected=true for closing fence %q, got findings=%v", tc.payload, post.WardCage.PoisoningFindings)
 			}
 			if strings.Count(post.HookSpecificOutput.AdditionalContext, taint.UntrustedCloseTag) != 1 {
 				t.Fatalf("closing fence breakout in additionalContext:\n%s", post.HookSpecificOutput.AdditionalContext)
@@ -181,8 +181,8 @@ func TestW2Challenger_HookBypassAndFenceEscapeProbes(t *testing.T) {
 			if err := json.Unmarshal(out, &post); err != nil {
 				t.Fatal(err)
 			}
-			if !post.MCPGuard.PoisoningDetected {
-				t.Fatalf("expected poisoning_detected=true for closing fence %q, got findings=%v", tc.payload, post.MCPGuard.PoisoningFindings)
+			if !post.WardCage.PoisoningDetected {
+				t.Fatalf("expected poisoning_detected=true for closing fence %q, got findings=%v", tc.payload, post.WardCage.PoisoningFindings)
 			}
 			if strings.Count(post.AgentMessage, taint.UntrustedCloseTag) != 1 {
 				t.Fatalf("closing fence breakout in agent_message:\n%s", post.AgentMessage)

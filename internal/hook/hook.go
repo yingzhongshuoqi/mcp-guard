@@ -13,13 +13,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
 const (
@@ -83,7 +83,7 @@ type claudePreResponse struct {
 
 type claudePostResponse struct {
 	HookSpecificOutput claudeHookSpecificPostOutput `json:"hookSpecificOutput"`
-	MCPGuard           OutboundMetadata             `json:"mcpGuard"`
+	WardCage           OutboundMetadata             `json:"wardcage"`
 }
 
 type cursorPreResponse struct {
@@ -96,7 +96,7 @@ type cursorPostResponse struct {
 	Continue     bool                   `json:"continue"`
 	UserMessage  string                 `json:"user_message,omitempty"`
 	AgentMessage string                 `json:"agent_message,omitempty"`
-	MCPGuard     CursorOutboundMetadata `json:"mcpGuard"`
+	WardCage     CursorOutboundMetadata `json:"wardcage"`
 }
 
 var commonPathKeys = map[string]struct{}{
@@ -201,7 +201,7 @@ func EvaluateClaudeCodeHookWithLang(ctx context.Context, cfg *config.Config, eng
 			HookEventName:     EventPostToolUse,
 			AdditionalContext: outRes.contextText,
 		},
-		MCPGuard: OutboundMetadata{
+		WardCage: OutboundMetadata{
 			Redacted:               outRes.redacted,
 			SecretLeaks:            outRes.secretLeaks,
 			InvisibleCharsStripped: outRes.invisibleStripped,
@@ -268,8 +268,8 @@ func EvaluateCursorHookWithLang(ctx context.Context, cfg *config.Config, engine 
 			return marshalSingleLineJSON(cursorPreResponse{
 				Permission: DecisionDeny,
 				UserMessage: i18n.Pick(lang,
-					fmt.Sprintf("MCP-Guard 已拦截 %s：无效的 tool_input（%v）", rawToolName, ierr),
-					fmt.Sprintf("MCP-Guard blocked %s: invalid tool_input (%v)", rawToolName, ierr),
+					fmt.Sprintf("WardCage 已拦截 %s：无效的 tool_input（%v）", rawToolName, ierr),
+					fmt.Sprintf("WardCage blocked %s: invalid tool_input (%v)", rawToolName, ierr),
 				),
 				AgentMessage: i18n.Pick(lang,
 					fmt.Sprintf("已拦截：无效的 tool_input 载荷：%v", ierr),
@@ -310,7 +310,7 @@ func EvaluateCursorHookWithLang(ctx context.Context, cfg *config.Config, engine 
 		Continue:     true,
 		UserMessage:  userMsg,
 		AgentMessage: agentMsg,
-		MCPGuard: CursorOutboundMetadata{
+		WardCage: CursorOutboundMetadata{
 			Redacted:               outRes.redacted,
 			SecretLeaks:            outRes.secretLeaks,
 			InvisibleCharsStripped: outRes.invisibleStripped,
@@ -573,8 +573,8 @@ func evaluatePreExecution(
 			risk = "high"
 		}
 		reason := i18n.Pick(lang,
-			fmt.Sprintf("MCP-Guard 需要人工确认工具 %q（server=%q, risk_level=%s）", rawToolName, serverID, risk),
-			fmt.Sprintf("MCP-Guard requires human confirmation for tool %q (server=%q, risk_level=%s)", rawToolName, serverID, risk),
+			fmt.Sprintf("WardCage 需要人工确认工具 %q（server=%q, risk_level=%s）", rawToolName, serverID, risk),
+			fmt.Sprintf("WardCage requires human confirmation for tool %q (server=%q, risk_level=%s)", rawToolName, serverID, risk),
 		)
 		if evalRes.RequireHITL {
 			reason += " [require_hitl=true]"
@@ -598,8 +598,8 @@ func evaluatePreExecution(
 	return HookVerdict{
 		Permission: DecisionAllow,
 		Reason: i18n.Pick(lang,
-			fmt.Sprintf("已通过 MCP-Guard 策略放行（server=%q, tool=%q）", serverID, rawToolName),
-			fmt.Sprintf("allowed by MCP-Guard policy (server=%q, tool=%q)", serverID, rawToolName),
+			fmt.Sprintf("已通过 WardCage 策略放行（server=%q, tool=%q）", serverID, rawToolName),
+			fmt.Sprintf("allowed by WardCage policy (server=%q, tool=%q)", serverID, rawToolName),
 		),
 		ServerID: serverID,
 		ToolName: rawToolName,
@@ -914,20 +914,20 @@ func evaluateOutboundPayload(
 		if res.redacted {
 			ruleIDs := uniqueLeakRuleIDs(res.secretLeaks)
 			warnings = append(warnings, i18n.Pick(lang,
-				fmt.Sprintf("MCP-Guard 已脱敏密钥泄露（%s）", strings.Join(ruleIDs, ", ")),
-				fmt.Sprintf("MCP-Guard redacted secret leak (%s)", strings.Join(ruleIDs, ", ")),
+				fmt.Sprintf("WardCage 已脱敏密钥泄露（%s）", strings.Join(ruleIDs, ", ")),
+				fmt.Sprintf("WardCage redacted secret leak (%s)", strings.Join(ruleIDs, ", ")),
 			))
 		}
 		if res.invisibleStripped {
 			warnings = append(warnings, i18n.Pick(lang,
-				"MCP-Guard 已剥离危险的不可见/双向控制 Unicode 字符",
-				"MCP-Guard stripped dangerous invisible/Bidi Unicode characters",
+				"WardCage 已剥离危险的不可见/双向控制 Unicode 字符",
+				"WardCage stripped dangerous invisible/Bidi Unicode characters",
 			))
 		}
 		if res.poisoningDetected {
 			warnings = append(warnings, i18n.Pick(lang,
-				fmt.Sprintf("MCP-Guard 检测到潜在投毒/提示词注入模式（%s）", strings.Join(res.poisoningFindings, "; ")),
-				fmt.Sprintf("MCP-Guard detected potential poisoning/injection pattern (%s)", strings.Join(res.poisoningFindings, "; ")),
+				fmt.Sprintf("WardCage 检测到潜在投毒/提示词注入模式（%s）", strings.Join(res.poisoningFindings, "; ")),
+				fmt.Sprintf("WardCage detected potential poisoning/injection pattern (%s)", strings.Join(res.poisoningFindings, "; ")),
 			))
 		}
 		if len(warnings) > 0 {

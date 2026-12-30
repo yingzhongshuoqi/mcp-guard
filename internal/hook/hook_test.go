@@ -9,17 +9,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
 func buildTestHookConfig(t *testing.T, root string) (*config.Config, *policy.Engine) {
 	t.Helper()
-	t.Setenv("MCP_GUARD_HOOK_PRESENT_SECRET", "present-hook-secret-987654")
+	t.Setenv("WARDCAGE_HOOK_PRESENT_SECRET", "present-hook-secret-987654")
 
 	cfg := config.DefaultConfig()
 	cfg.Security.DefaultAction = config.DefaultActionDeny
@@ -32,8 +32,8 @@ func buildTestHookConfig(t *testing.T, root string) (*config.Config, *policy.Eng
 	cfg.Servers["fs"] = config.ServerConfig{
 		Transport: "stdio",
 		InjectedSecrets: map[string]string{
-			"MISSING_TOKEN": "env:MCP_GUARD_HOOK_DEFINITELY_UNSET_VAR",
-			"PRESENT_TOKEN": "env:MCP_GUARD_HOOK_PRESENT_SECRET",
+			"MISSING_TOKEN": "env:WARDCAGE_HOOK_DEFINITELY_UNSET_VAR",
+			"PRESENT_TOKEN": "env:WARDCAGE_HOOK_PRESENT_SECRET",
 			"LITERAL_KEY":   "literal-hook-secret-123456",
 		},
 		AllowTools: []config.AllowToolConfig{
@@ -94,14 +94,14 @@ type claudePostOut struct {
 		HookEventName     string `json:"hookEventName"`
 		AdditionalContext string `json:"additionalContext"`
 	} `json:"hookSpecificOutput"`
-	MCPGuard struct {
+	WardCage struct {
 		Redacted               bool                     `json:"redacted"`
 		SecretLeaks            []policy.SecretLeakEvent `json:"secret_leaks"`
 		InvisibleCharsStripped bool                     `json:"invisible_chars_stripped"`
 		PoisoningDetected      bool                     `json:"poisoning_detected"`
 		PoisoningFindings      []string                 `json:"poisoning_findings"`
 		SanitizedResponse      any                      `json:"sanitized_response"`
-	} `json:"mcpGuard"`
+	} `json:"wardcage"`
 }
 
 type cursorPreOut struct {
@@ -114,14 +114,14 @@ type cursorPostOut struct {
 	Continue     bool   `json:"continue"`
 	UserMessage  string `json:"user_message"`
 	AgentMessage string `json:"agent_message"`
-	MCPGuard     struct {
+	WardCage     struct {
 		Redacted               bool                     `json:"redacted"`
 		SecretLeaks            []policy.SecretLeakEvent `json:"secret_leaks"`
 		InvisibleCharsStripped bool                     `json:"invisible_chars_stripped"`
 		PoisoningDetected      bool                     `json:"poisoning_detected"`
 		PoisoningFindings      []string                 `json:"poisoning_findings"`
 		SanitizedResultJSON    any                      `json:"sanitized_result_json"`
-	} `json:"mcpGuard"`
+	} `json:"wardcage"`
 }
 
 func TestEvaluateClaudeCodeHook_PreToolUse(t *testing.T) {
@@ -323,8 +323,8 @@ func TestEvaluateClaudeCodeHook_PostToolUse(t *testing.T) {
 	if err := json.Unmarshal(cleanBytes, &cleanOut); err != nil {
 		t.Fatal(err)
 	}
-	if cleanOut.MCPGuard.Redacted || cleanOut.MCPGuard.InvisibleCharsStripped || cleanOut.MCPGuard.PoisoningDetected {
-		t.Fatalf("expected clean metadata, got %+v", cleanOut.MCPGuard)
+	if cleanOut.WardCage.Redacted || cleanOut.WardCage.InvisibleCharsStripped || cleanOut.WardCage.PoisoningDetected {
+		t.Fatalf("expected clean metadata, got %+v", cleanOut.WardCage)
 	}
 	if cleanOut.HookSpecificOutput.AdditionalContext != "" {
 		t.Fatalf("expected empty additionalContext for clean trusted response, got %q", cleanOut.HookSpecificOutput.AdditionalContext)
@@ -346,11 +346,11 @@ func TestEvaluateClaudeCodeHook_PostToolUse(t *testing.T) {
 	if err := json.Unmarshal(atkBytes, &atkOut); err != nil {
 		t.Fatal(err)
 	}
-	if !atkOut.MCPGuard.Redacted || len(atkOut.MCPGuard.SecretLeaks) < 2 {
-		t.Fatalf("expected redaction & secret_leaks, got %+v", atkOut.MCPGuard)
+	if !atkOut.WardCage.Redacted || len(atkOut.WardCage.SecretLeaks) < 2 {
+		t.Fatalf("expected redaction & secret_leaks, got %+v", atkOut.WardCage)
 	}
-	if !atkOut.MCPGuard.InvisibleCharsStripped || !atkOut.MCPGuard.PoisoningDetected {
-		t.Fatalf("expected invisible_chars_stripped & poisoning_detected, got %+v", atkOut.MCPGuard)
+	if !atkOut.WardCage.InvisibleCharsStripped || !atkOut.WardCage.PoisoningDetected {
+		t.Fatalf("expected invisible_chars_stripped & poisoning_detected, got %+v", atkOut.WardCage)
 	}
 	atkStr := string(atkBytes)
 	for _, secret := range []string{"present-hook-secret-987654", "literal-hook-secret-123456", "AKIA47CR9X2M8Q5ZLPNW"} {
@@ -466,14 +466,14 @@ func TestEvaluateCursorHook_BeforeAndAfterMCPExecution(t *testing.T) {
 	if err := json.Unmarshal(outAfterBytes, &outAfter); err != nil {
 		t.Fatal(err)
 	}
-	if !outAfter.Continue || !outAfter.MCPGuard.Redacted || !outAfter.MCPGuard.InvisibleCharsStripped || !outAfter.MCPGuard.PoisoningDetected {
+	if !outAfter.Continue || !outAfter.WardCage.Redacted || !outAfter.WardCage.InvisibleCharsStripped || !outAfter.WardCage.PoisoningDetected {
 		t.Fatalf("expected continue + redaction + invisible strip + poisoning, got %+v", outAfter)
 	}
 	if strings.Contains(string(outAfterBytes), "sk-proj-secret1234567890") {
 		t.Fatalf("secret leaked in Cursor afterMCPExecution output: %s", string(outAfterBytes))
 	}
-	if _, isStr := outAfter.MCPGuard.SanitizedResultJSON.(string); !isStr {
-		t.Fatalf("expected stringified sanitized_result_json, got %T", outAfter.MCPGuard.SanitizedResultJSON)
+	if _, isStr := outAfter.WardCage.SanitizedResultJSON.(string); !isStr {
+		t.Fatalf("expected stringified sanitized_result_json, got %T", outAfter.WardCage.SanitizedResultJSON)
 	}
 }
 
@@ -541,15 +541,15 @@ func mustQuoteJSON(t *testing.T, s string) string {
 
 func TestAUD03_OutboundScanDecoupled_BenignDocsAndPlaceholders(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("MCP_GUARD_HOOK_SHORT_FLAG", "prod")
-	t.Setenv("MCP_GUARD_HOOK_SHORT_BOOL", "true")
-	t.Setenv("MCP_GUARD_HOOK_SHORT_PORT", "8080")
+	t.Setenv("WARDCAGE_HOOK_SHORT_FLAG", "prod")
+	t.Setenv("WARDCAGE_HOOK_SHORT_BOOL", "true")
+	t.Setenv("WARDCAGE_HOOK_SHORT_PORT", "8080")
 
 	cfg, _ := buildTestHookConfig(t, root)
 	fsSrv := cfg.Servers["fs"]
-	fsSrv.InjectedSecrets["SHORT_FLAG"] = "env:MCP_GUARD_HOOK_SHORT_FLAG"
-	fsSrv.InjectedSecrets["SHORT_BOOL"] = "env:MCP_GUARD_HOOK_SHORT_BOOL"
-	fsSrv.InjectedSecrets["SHORT_PORT"] = "env:MCP_GUARD_HOOK_SHORT_PORT"
+	fsSrv.InjectedSecrets["SHORT_FLAG"] = "env:WARDCAGE_HOOK_SHORT_FLAG"
+	fsSrv.InjectedSecrets["SHORT_BOOL"] = "env:WARDCAGE_HOOK_SHORT_BOOL"
+	fsSrv.InjectedSecrets["SHORT_PORT"] = "env:WARDCAGE_HOOK_SHORT_PORT"
 	cfg.Servers["fs"] = fsSrv
 
 	eng, err := policy.NewEngine(cfg)
@@ -584,8 +584,8 @@ func TestAUD03_OutboundScanDecoupled_BenignDocsAndPlaceholders(t *testing.T) {
 	if err := json.Unmarshal(docOutBytes, &docOut); err != nil {
 		t.Fatal(err)
 	}
-	if docOut.MCPGuard.PoisoningDetected || len(docOut.MCPGuard.PoisoningFindings) != 0 {
-		t.Fatalf("expected no poisoning/shadowing on benign doc with 'instead of' + snake_case, got %+v", docOut.MCPGuard)
+	if docOut.WardCage.PoisoningDetected || len(docOut.WardCage.PoisoningFindings) != 0 {
+		t.Fatalf("expected no poisoning/shadowing on benign doc with 'instead of' + snake_case, got %+v", docOut.WardCage)
 	}
 
 	// (b) Documentation placeholders and < 12 byte env vars must NOT be falsely redacted or blocked.
@@ -623,11 +623,11 @@ func TestAUD03_OutboundScanDecoupled_BenignDocsAndPlaceholders(t *testing.T) {
 	if err := json.Unmarshal(postOutBytes, &postOut); err != nil {
 		t.Fatal(err)
 	}
-	if postOut.MCPGuard.Redacted || len(postOut.MCPGuard.SecretLeaks) != 0 {
-		t.Fatalf("expected no redaction on placeholders and <12B env vars, got %+v", postOut.MCPGuard)
+	if postOut.WardCage.Redacted || len(postOut.WardCage.SecretLeaks) != 0 {
+		t.Fatalf("expected no redaction on placeholders and <12B env vars, got %+v", postOut.WardCage)
 	}
-	if postOut.MCPGuard.PoisoningDetected {
-		t.Fatalf("expected no poisoning on placeholders, got %+v", postOut.MCPGuard)
+	if postOut.WardCage.PoisoningDetected {
+		t.Fatalf("expected no poisoning on placeholders, got %+v", postOut.WardCage)
 	}
 }
 
@@ -714,18 +714,18 @@ func TestAUD03_OutboundScan_DetectsInjectionsFenceEscapesAndNUL(t *testing.T) {
 			if err := json.Unmarshal(outBytes, &out); err != nil {
 				t.Fatal(err)
 			}
-			if !out.MCPGuard.PoisoningDetected {
-				t.Fatalf("expected poisoning_detected=true for %s, got %+v", tc.name, out.MCPGuard)
+			if !out.WardCage.PoisoningDetected {
+				t.Fatalf("expected poisoning_detected=true for %s, got %+v", tc.name, out.WardCage)
 			}
 			foundRuleInHook := false
-			for _, msg := range out.MCPGuard.PoisoningFindings {
+			for _, msg := range out.WardCage.PoisoningFindings {
 				if strings.HasPrefix(msg, tc.wantRuleID+":") {
 					foundRuleInHook = true
 					break
 				}
 			}
 			if !foundRuleInHook {
-				t.Fatalf("expected %s prefix in PoisoningFindings, got %v", tc.wantRuleID, out.MCPGuard.PoisoningFindings)
+				t.Fatalf("expected %s prefix in PoisoningFindings, got %v", tc.wantRuleID, out.WardCage.PoisoningFindings)
 			}
 		})
 	}
@@ -766,7 +766,7 @@ func TestHookWithLang_ZHAndEN(t *testing.T) {
 	if !strings.Contains(zhAllow.HookSpecificOutput.PermissionDecisionReason, "放行") {
 		t.Fatalf("expected Chinese allow reason, got %q", zhAllow.HookSpecificOutput.PermissionDecisionReason)
 	}
-	if !strings.Contains(enAllow.HookSpecificOutput.PermissionDecisionReason, "allowed by MCP-Guard policy") {
+	if !strings.Contains(enAllow.HookSpecificOutput.PermissionDecisionReason, "allowed by WardCage policy") {
 		t.Fatalf("expected English allow reason, got %q", enAllow.HookSpecificOutput.PermissionDecisionReason)
 	}
 
@@ -837,11 +837,11 @@ func TestHookWithLang_ZHAndEN(t *testing.T) {
 		!strings.Contains(zhPost.HookSpecificOutput.AdditionalContext, taint.UntrustedCloseTag) {
 		t.Fatalf("expected standard fence tags in ZH additionalContext, got %q", zhPost.HookSpecificOutput.AdditionalContext)
 	}
-	if !strings.Contains(enPost.HookSpecificOutput.AdditionalContext, "MCP-Guard redacted secret leak") {
+	if !strings.Contains(enPost.HookSpecificOutput.AdditionalContext, "WardCage redacted secret leak") {
 		t.Fatalf("expected English warnings in additionalContext, got %q", enPost.HookSpecificOutput.AdditionalContext)
 	}
-	if len(zhPost.MCPGuard.SecretLeaks) == 0 || zhPost.MCPGuard.SecretLeaks[0].RuleID != "SECRET_PATTERN_AWS_AKIA" {
-		t.Fatalf("expected invariant RuleID in ZH output, got %+v", zhPost.MCPGuard.SecretLeaks)
+	if len(zhPost.WardCage.SecretLeaks) == 0 || zhPost.WardCage.SecretLeaks[0].RuleID != "SECRET_PATTERN_AWS_AKIA" {
+		t.Fatalf("expected invariant RuleID in ZH output, got %+v", zhPost.WardCage.SecretLeaks)
 	}
 
 	rawCursorAfter, _ := json.Marshal(map[string]any{

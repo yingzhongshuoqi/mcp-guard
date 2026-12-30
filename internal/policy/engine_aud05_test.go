@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 func TestAUD05_InferUndeclaredToolRiskSQLPrecision(t *testing.T) {

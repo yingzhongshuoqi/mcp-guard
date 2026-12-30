@@ -20,20 +20,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/dockersandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
 const (
-	envHelperMode       = "MCP_GUARD_DAEMON_TEST_HELPER"
-	envHelperStateDir   = "MCP_GUARD_DAEMON_TEST_STATE_DIR"
-	envHelperTCPAddr    = "MCP_GUARD_DAEMON_TEST_TCP_ADDR"
-	envHelperResultFile = "MCP_GUARD_DAEMON_TEST_RESULT_FILE"
+	envHelperMode       = "WARDCAGE_DAEMON_TEST_HELPER"
+	envHelperStateDir   = "WARDCAGE_DAEMON_TEST_STATE_DIR"
+	envHelperTCPAddr    = "WARDCAGE_DAEMON_TEST_TCP_ADDR"
+	envHelperResultFile = "WARDCAGE_DAEMON_TEST_RESULT_FILE"
 )
 
 func TestMain(m *testing.M) {

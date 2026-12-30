@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 )
 
 func TestDaemonW2Challenger_PinsAntiCSRFAndXSSSafety(t *testing.T) {

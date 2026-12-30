@@ -22,11 +22,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 )
 
 // TestHelperProcess acts as a pure-Go mock STDIO MCP server when GO_WANT_HELPER_PROCESS=1.
@@ -1212,8 +1212,8 @@ func TestHTTPProxy_SessionParityBatchOriginAndSSRF(t *testing.T) {
 		t.Fatalf("session_id parity mismatch: got %q, want %q", derivedSID, wantSID)
 	}
 
-	// Also test X-MCP-Guard-Session-Key parity.
-	rInitHdr, _ := doPost("/mcp/allowed_srv", map[string]string{"X-MCP-Guard-Session-Key": "shared-key-2"}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`)
+	// Also test X-WardCage-Session-Key parity.
+	rInitHdr, _ := doPost("/mcp/allowed_srv", map[string]string{"X-WardCage-Session-Key": "shared-key-2"}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`)
 	if rInitHdr.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on second initialize, got %d", rInitHdr.StatusCode)
 	}
@@ -1257,6 +1257,22 @@ func TestHTTPProxy_SessionParityBatchOriginAndSSRF(t *testing.T) {
 	var batchResps []protocol.JSONRPCEnvelope
 	if err := json.Unmarshal([]byte(bodyBatch2024), &batchResps); err != nil || len(batchResps) != 2 {
 		t.Fatalf("expected 2 batch responses, got %q (err=%v)", bodyBatch2024, err)
+	}
+
+	// Also verify legacy X-MCP-Guard-Session-Key fallback and X-WardCage-Session-Key precedence.
+	rInitLegacyHdr, _ := doPost("/mcp/allowed_srv", map[string]string{"X-MCP-Guard-Session-Key": "shared-key-legacy"}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`)
+	if rInitLegacyHdr.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on legacy header initialize, got %d", rInitLegacyHdr.StatusCode)
+	}
+	if gotLegacySID, _, _ := handler.GetSessionInfo(rInitLegacyHdr.Header.Get("Mcp-Session-Id")); gotLegacySID != DeriveSessionID("shared-key-legacy", "", 0, "") {
+		t.Fatalf("legacy header session_id parity mismatch: got %q", gotLegacySID)
+	}
+	rInitBothHdr, _ := doPost("/mcp/allowed_srv", map[string]string{"X-WardCage-Session-Key": "shared-key-primary", "X-MCP-Guard-Session-Key": "shared-key-legacy"}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`)
+	if rInitBothHdr.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on dual header initialize, got %d", rInitBothHdr.StatusCode)
+	}
+	if gotPrimarySID, _, _ := handler.GetSessionInfo(rInitBothHdr.Header.Get("Mcp-Session-Id")); gotPrimarySID != DeriveSessionID("shared-key-primary", "", 0, "") {
+		t.Fatalf("primary header precedence mismatch: got %q", gotPrimarySID)
 	}
 
 	// 9. SSRF blocked (-32017, HTTP 502) for loopback and decimal IP when allow_private_upstream=false
@@ -1684,7 +1700,7 @@ func TestStdio_EnvIsolationAndOutboundRedaction(t *testing.T) {
 	t.Setenv("HOST_SUPER_SECRET", "super_secret_host_value_999")
 	t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops_test_host_token_123456")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_host_secret_abcdef")
-	t.Setenv("MCP_GUARD_TEST_API_TOKEN", "managed_secret_value_XYZ")
+	t.Setenv("WARDCAGE_TEST_API_TOKEN", "managed_secret_value_XYZ")
 
 	var leakMu sync.Mutex
 	var leakEvents []policy.SecretLeakEvent
@@ -1695,7 +1711,7 @@ func TestStdio_EnvIsolationAndOutboundRedaction(t *testing.T) {
 		Transport:       "stdio",
 		TrustOnFirstUse: true,
 		InjectedSecrets: map[string]string{
-			"API_TOKEN": "env:MCP_GUARD_TEST_API_TOKEN",
+			"API_TOKEN": "env:WARDCAGE_TEST_API_TOKEN",
 		},
 		AllowTools: []config.AllowToolConfig{
 			{Name: "env_dump"},
@@ -1947,14 +1963,14 @@ func TestStdio_ReverseRequestsDenyAndHITL(t *testing.T) {
 }
 
 func TestStdio_Batch2024Pipeline(t *testing.T) {
-	t.Setenv("MCP_GUARD_TEST_BATCH_SECRET", "batch_secret_token_9876")
+	t.Setenv("WARDCAGE_TEST_BATCH_SECRET", "batch_secret_token_9876")
 	cfg := config.DefaultConfig()
 	cfg.Security.NamespacePrefix = true
 	cfg.Servers["b"] = config.ServerConfig{
 		Transport:       "stdio",
 		TrustOnFirstUse: true,
 		InjectedSecrets: map[string]string{
-			"API_TOKEN": "env:MCP_GUARD_TEST_BATCH_SECRET",
+			"API_TOKEN": "env:WARDCAGE_TEST_BATCH_SECRET",
 		},
 		AllowTools: []config.AllowToolConfig{
 			{Name: "secret_leak"},

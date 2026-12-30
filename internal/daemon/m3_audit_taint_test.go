@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/observability"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/observability"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
 func TestDaemonRecordAuditAndFaultIsolation(t *testing.T) {
@@ -475,14 +475,14 @@ func TestDaemonMetricsAndOTelEndpoint(t *testing.T) {
 	}
 	body := string(bodyBytes)
 	for _, want := range []string{
-		`mcp_guard_requests_total{decision="DENY",risk_level="high"} 1`,
-		`mcp_guard_requests_total{decision="CLASSIFIER_TIMEOUT",risk_level="low"} 1`,
-		`mcp_guard_audit_writes_total{mode="sync",status="ok"} 1`,
-		`mcp_guard_audit_writes_total{mode="async",status="ok"} 1`,
-		`mcp_guard_taint_blocks_total 1`,
-		`mcp_guard_classifier_timeouts_total 1`,
-		`mcp_guard_otel_exported_spans_total`,
-		`mcp_guard_otel_dropped_spans_total 0`,
+		`wardcage_requests_total{decision="DENY",risk_level="high"} 1`,
+		`wardcage_requests_total{decision="CLASSIFIER_TIMEOUT",risk_level="low"} 1`,
+		`wardcage_audit_writes_total{mode="sync",status="ok"} 1`,
+		`wardcage_audit_writes_total{mode="async",status="ok"} 1`,
+		`wardcage_taint_blocks_total 1`,
+		`wardcage_classifier_timeouts_total 1`,
+		`wardcage_otel_exported_spans_total`,
+		`wardcage_otel_dropped_spans_total 0`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q\nfull output:\n%s", want, body)

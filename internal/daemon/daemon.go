@@ -18,13 +18,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/observability"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/dockersandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/observability"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
 const (
@@ -35,7 +35,7 @@ const (
 	subWriteTimeout        = 25 * time.Millisecond
 )
 
-// Options configures the MCP-Guard daemon control plane and HTTP server.
+// Options configures the WardCage daemon control plane and HTTP server.
 type Options struct {
 	Config          *config.Config
 	StateDir        string
@@ -554,7 +554,7 @@ func (d *Daemon) RecordAudit(ctx context.Context, rec ipc.AuditRecord, forceSync
 		exp.Enqueue(observability.OtelSpan{
 			TraceID:           rec.TraceID,
 			SpanID:            rec.SpanID,
-			Name:              "mcp.guard.tool_call",
+			Name:              "wardcage.tool_call",
 			StartTimeUnixNano: startNs,
 			EndTimeUnixNano:   endNs,
 			OperationName:     opName,

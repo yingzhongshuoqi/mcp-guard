@@ -12,7 +12,7 @@ const (
 	TaintUntrustedExternal uint32 = 1 << 0
 	TaintSensitiveRead     uint32 = 1 << 1
 	DefaultMaxResponseBytes       = 1048576 // 1 MiB
-	TruncatedMarker               = "[TRUNCATED_BY_MCP_GUARD]"
+	TruncatedMarker               = "[TRUNCATED_BY_WARDCAGE]"
 	UntrustedOpenPrefix           = "[MCP_UNTRUSTED_DATA "
 	UntrustedCloseTag             = "[/MCP_UNTRUSTED_DATA]"
 	EscapedCloseTag               = `[\u002fMCP_UNTRUSTED_DATA]`

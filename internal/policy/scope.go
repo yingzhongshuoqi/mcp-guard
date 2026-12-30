@@ -14,7 +14,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 // HITLNormalizedArgs carries sanitized, deterministic argument metadata for an

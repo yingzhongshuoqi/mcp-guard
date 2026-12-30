@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 var prefixThisNetwork = netip.MustParsePrefix("0.0.0.0/8")

@@ -13,15 +13,15 @@ import (
 
 	"github.com/google/cel-go/cel"
 	"github.com/santhosh-tekuri/jsonschema/v6"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 const (
 	// DefaultCELEvalTimeout caps per-call CEL evaluation time to fail closed.
 	DefaultCELEvalTimeout = 5 * time.Millisecond
 	celInterruptFreq      = 1
-	internalSchemaURL     = "https://mcp-guard.local/schema.json"
+	internalSchemaURL     = "https://wardcage.local/schema.json"
 )
 
 // EvalResult describes the policy outcome for an allowed tool invocation.

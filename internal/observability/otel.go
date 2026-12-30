@@ -104,7 +104,7 @@ func isValidLowerHexID(s string, expectedLen int) bool {
 	return nonZero
 }
 
-// OtelSpan represents a single MCP-Guard GenAI telemetry span.
+// OtelSpan represents a single WardCage GenAI telemetry span.
 type OtelSpan struct {
 	TraceID           string
 	SpanID            string
@@ -115,14 +115,14 @@ type OtelSpan struct {
 	OperationName     string  // gen_ai.operation.name
 	ToolName          string  // gen_ai.tool.name
 	ToolCallID        string  // gen_ai.tool.call.id
-	Decision          string  // mcp.guard.decision
-	TaintFlags        uint32  // mcp.guard.taint_flags
-	OverheadMs        float64 // mcp.guard.overhead_ms
-	ClassifierTimeout bool    // mcp.guard.classifier_timeout
-	ErrorCode         int     // mcp.guard.error_code
-	ServerID          string  // mcp.guard.server_id
-	SessionID         string  // mcp.guard.session_id
-	EntryHash         string  // mcp.guard.audit_entry_hash (optional)
+	Decision          string  // wardcage.decision
+	TaintFlags        uint32  // wardcage.taint_flags
+	OverheadMs        float64 // wardcage.overhead_ms
+	ClassifierTimeout bool    // wardcage.classifier_timeout
+	ErrorCode         int     // wardcage.error_code
+	ServerID          string  // wardcage.server_id
+	SessionID         string  // wardcage.session_id
+	EntryHash         string  // wardcage.audit_entry_hash (optional)
 }
 
 // OTLPOptions configures an OTLPExporter.
@@ -262,7 +262,7 @@ func (e *OTLPExporter) Enqueue(span OtelSpan) bool {
 
 	span.TraceID, span.SpanID = NormalizeTraceAndSpan(span.TraceID, span.SpanID)
 	if span.Name == "" {
-		span.Name = "mcp.guard.tool_call"
+		span.Name = "wardcage.tool_call"
 	}
 	if span.EndTimeUnixNano < span.StartTimeUnixNano {
 		span.EndTimeUnixNano = span.StartTimeUnixNano
@@ -623,20 +623,20 @@ func buildExportTraceRequest(batch []queuedSpan) otlpExportTraceServiceRequest {
 			strAttr("gen_ai.operation.name", s.OperationName),
 			strAttr("gen_ai.tool.name", s.ToolName),
 			strAttr("gen_ai.tool.call.id", s.ToolCallID),
-			strAttr("mcp.guard.decision", s.Decision),
-			intAttr("mcp.guard.taint_flags", int64(s.TaintFlags)),
-			floatAttr("mcp.guard.overhead_ms", s.OverheadMs),
+			strAttr("wardcage.decision", s.Decision),
+			intAttr("wardcage.taint_flags", int64(s.TaintFlags)),
+			floatAttr("wardcage.overhead_ms", s.OverheadMs),
 		)
 		if s.ClassifierTimeout {
-			attrs = append(attrs, boolAttr("mcp.guard.classifier_timeout", true))
+			attrs = append(attrs, boolAttr("wardcage.classifier_timeout", true))
 		}
 		attrs = append(attrs,
-			intAttr("mcp.guard.error_code", int64(s.ErrorCode)),
-			strAttr("mcp.guard.server_id", s.ServerID),
-			strAttr("mcp.guard.session_id", s.SessionID),
+			intAttr("wardcage.error_code", int64(s.ErrorCode)),
+			strAttr("wardcage.server_id", s.ServerID),
+			strAttr("wardcage.session_id", s.SessionID),
 		)
 		if s.EntryHash != "" {
-			attrs = append(attrs, strAttr("mcp.guard.audit_entry_hash", s.EntryHash))
+			attrs = append(attrs, strAttr("wardcage.audit_entry_hash", s.EntryHash))
 		}
 
 		statusCode := 1 // STATUS_CODE_OK
@@ -662,13 +662,13 @@ func buildExportTraceRequest(batch []queuedSpan) otlpExportTraceServiceRequest {
 			{
 				Resource: otlpResource{
 					Attributes: []otlpKeyValue{
-						strAttr("service.name", "mcp-guard"),
+						strAttr("service.name", "wardcage"),
 					},
 				},
 				ScopeSpans: []otlpScopeSpans{
 					{
 						Scope: otlpInstrumentationScope{
-							Name: "github.com/yingzhongshuoqi/mcp-guard/internal/observability",
+							Name: "github.com/yingzhongshuoqi/wardcage/internal/observability",
 						},
 						Spans: spans,
 					},

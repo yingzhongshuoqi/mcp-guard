@@ -11,13 +11,13 @@ import (
 // PrometheusContentType is the HTTP Content-Type header for Prometheus text exposition format 0.0.4.
 const PrometheusContentType = "text/plain; version=0.0.4; charset=utf-8"
 
-// RequestMetricKey identifies a labeled mcp_guard_requests_total counter series.
+// RequestMetricKey identifies a labeled wardcage_requests_total counter series.
 type RequestMetricKey struct {
 	Decision  string
 	RiskLevel string
 }
 
-// AuditWriteMetricKey identifies a labeled mcp_guard_audit_writes_total counter series.
+// AuditWriteMetricKey identifies a labeled wardcage_audit_writes_total counter series.
 type AuditWriteMetricKey struct {
 	Mode   string
 	Status string
@@ -55,7 +55,7 @@ func NewMetrics() *Metrics {
 	}
 }
 
-// IncRequest increments mcp_guard_requests_total for the given decision and risk_level.
+// IncRequest increments wardcage_requests_total for the given decision and risk_level.
 func (m *Metrics) IncRequest(decision, riskLevel string) {
 	if m == nil {
 		return
@@ -69,7 +69,7 @@ func (m *Metrics) IncRequest(decision, riskLevel string) {
 	m.mu.Unlock()
 }
 
-// IncAuditWrite increments mcp_guard_audit_writes_total for the given mode ("sync"|"async") and status ("ok"|"error").
+// IncAuditWrite increments wardcage_audit_writes_total for the given mode ("sync"|"async") and status ("ok"|"error").
 func (m *Metrics) IncAuditWrite(mode, status string) {
 	if m == nil {
 		return
@@ -83,7 +83,7 @@ func (m *Metrics) IncAuditWrite(mode, status string) {
 	m.mu.Unlock()
 }
 
-// AddOtelExported adds n to mcp_guard_otel_exported_spans_total.
+// AddOtelExported adds n to wardcage_otel_exported_spans_total.
 func (m *Metrics) AddOtelExported(n uint64) {
 	if m == nil || n == 0 {
 		return
@@ -91,7 +91,7 @@ func (m *Metrics) AddOtelExported(n uint64) {
 	m.otelExportedSpans.Add(n)
 }
 
-// AddOtelDropped adds n to mcp_guard_otel_dropped_spans_total.
+// AddOtelDropped adds n to wardcage_otel_dropped_spans_total.
 func (m *Metrics) AddOtelDropped(n uint64) {
 	if m == nil || n == 0 {
 		return
@@ -99,7 +99,7 @@ func (m *Metrics) AddOtelDropped(n uint64) {
 	m.otelDroppedSpans.Add(n)
 }
 
-// IncOtelExportError increments mcp_guard_otel_export_errors_total.
+// IncOtelExportError increments wardcage_otel_export_errors_total.
 func (m *Metrics) IncOtelExportError() {
 	if m == nil {
 		return
@@ -107,7 +107,7 @@ func (m *Metrics) IncOtelExportError() {
 	m.otelExportErrors.Add(1)
 }
 
-// IncTaintBlock increments mcp_guard_taint_blocks_total.
+// IncTaintBlock increments wardcage_taint_blocks_total.
 func (m *Metrics) IncTaintBlock() {
 	if m == nil {
 		return
@@ -115,7 +115,7 @@ func (m *Metrics) IncTaintBlock() {
 	m.taintBlocks.Add(1)
 }
 
-// IncClassifierTimeout increments mcp_guard_classifier_timeouts_total.
+// IncClassifierTimeout increments wardcage_classifier_timeouts_total.
 func (m *Metrics) IncClassifierTimeout() {
 	if m == nil {
 		return
@@ -159,9 +159,9 @@ func (m *Metrics) RenderPrometheus() string {
 	snap := m.Snapshot()
 	var b strings.Builder
 
-	// 1. mcp_guard_requests_total
-	b.WriteString("# HELP mcp_guard_requests_total Total MCP requests evaluated by MCP-Guard.\n")
-	b.WriteString("# TYPE mcp_guard_requests_total counter\n")
+	// 1. wardcage_requests_total
+	b.WriteString("# HELP wardcage_requests_total Total MCP requests evaluated by WardCage.\n")
+	b.WriteString("# TYPE wardcage_requests_total counter\n")
 	reqKeys := make([]RequestMetricKey, 0, len(snap.Requests))
 	for k := range snap.Requests {
 		reqKeys = append(reqKeys, k)
@@ -173,7 +173,7 @@ func (m *Metrics) RenderPrometheus() string {
 		return reqKeys[i].RiskLevel < reqKeys[j].RiskLevel
 	})
 	for _, k := range reqKeys {
-		b.WriteString(`mcp_guard_requests_total{decision="`)
+		b.WriteString(`wardcage_requests_total{decision="`)
 		b.WriteString(escapePromLabelValue(k.Decision))
 		b.WriteString(`",risk_level="`)
 		b.WriteString(escapePromLabelValue(k.RiskLevel))
@@ -182,9 +182,9 @@ func (m *Metrics) RenderPrometheus() string {
 		b.WriteByte('\n')
 	}
 
-	// 2. mcp_guard_audit_writes_total
-	b.WriteString("# HELP mcp_guard_audit_writes_total Total SQLite audit ledger write operations.\n")
-	b.WriteString("# TYPE mcp_guard_audit_writes_total counter\n")
+	// 2. wardcage_audit_writes_total
+	b.WriteString("# HELP wardcage_audit_writes_total Total SQLite audit ledger write operations.\n")
+	b.WriteString("# TYPE wardcage_audit_writes_total counter\n")
 	auditKeys := make([]AuditWriteMetricKey, 0, len(snap.AuditWrites))
 	for k := range snap.AuditWrites {
 		auditKeys = append(auditKeys, k)
@@ -196,7 +196,7 @@ func (m *Metrics) RenderPrometheus() string {
 		return auditKeys[i].Status < auditKeys[j].Status
 	})
 	for _, k := range auditKeys {
-		b.WriteString(`mcp_guard_audit_writes_total{mode="`)
+		b.WriteString(`wardcage_audit_writes_total{mode="`)
 		b.WriteString(escapePromLabelValue(k.Mode))
 		b.WriteString(`",status="`)
 		b.WriteString(escapePromLabelValue(k.Status))
@@ -205,24 +205,24 @@ func (m *Metrics) RenderPrometheus() string {
 		b.WriteByte('\n')
 	}
 
-	// 3. mcp_guard_otel_exported_spans_total
-	writeScalarCounter(&b, "mcp_guard_otel_exported_spans_total",
+	// 3. wardcage_otel_exported_spans_total
+	writeScalarCounter(&b, "wardcage_otel_exported_spans_total",
 		"Total OTLP spans successfully exported.", snap.OtelExportedSpans)
 
-	// 4. mcp_guard_otel_dropped_spans_total
-	writeScalarCounter(&b, "mcp_guard_otel_dropped_spans_total",
+	// 4. wardcage_otel_dropped_spans_total
+	writeScalarCounter(&b, "wardcage_otel_dropped_spans_total",
 		"Total OTLP spans dropped due to ring buffer capacity or size limits.", snap.OtelDroppedSpans)
 
-	// 5. mcp_guard_otel_export_errors_total
-	writeScalarCounter(&b, "mcp_guard_otel_export_errors_total",
+	// 5. wardcage_otel_export_errors_total
+	writeScalarCounter(&b, "wardcage_otel_export_errors_total",
 		"Total failed OTLP HTTP export attempts.", snap.OtelExportErrors)
 
-	// 6. mcp_guard_taint_blocks_total
-	writeScalarCounter(&b, "mcp_guard_taint_blocks_total",
+	// 6. wardcage_taint_blocks_total
+	writeScalarCounter(&b, "wardcage_taint_blocks_total",
 		"Total tool calls blocked due to session taint policy.", snap.TaintBlocks)
 
-	// 7. mcp_guard_classifier_timeouts_total
-	writeScalarCounter(&b, "mcp_guard_classifier_timeouts_total",
+	// 7. wardcage_classifier_timeouts_total
+	writeScalarCounter(&b, "wardcage_classifier_timeouts_total",
 		"Total secondary semantic classifier hook timeouts or errors.", snap.ClassifierTimeouts)
 
 	return b.String()

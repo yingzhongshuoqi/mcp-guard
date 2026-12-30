@@ -16,16 +16,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
-const reservedRevalIDPrefix = "__mcp_guard_reval_"
+const reservedRevalIDPrefix = "__wardcage_reval_"
 
 // StdioOptions configures RunStdio for the MCP STDIO zero-trust wrapper.
 type StdioOptions struct {
@@ -126,7 +126,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 	sessionKey := opts.SessionKey
 	if sessionKey == "" {
-		sessionKey = os.Getenv("MCP_GUARD_SESSION_KEY")
+		sessionKey, _ = protocol.GetenvCompat("WARDCAGE_SESSION_KEY", "MCP_GUARD_SESSION_KEY")
 	}
 	workspaceRoot := opts.WorkspaceRoot
 	if workspaceRoot == "" {

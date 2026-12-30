@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
 )
 
 // DefaultTestHelperEnvAllowlist lists explicit Go test-helper environment variables
@@ -17,13 +17,13 @@ import (
 var DefaultTestHelperEnvAllowlist = []string{
 	"GO_WANT_HELPER_PROCESS",
 	"MCP_HELPER_MODE",
-	"MCP_GUARD_CLI_TEST_HELPER",
-	"MCP_GUARD_TESTUTIL_STDIO_HELPER",
-	"MCP_GUARD_TESTUTIL_STDIO_OPTS",
-	"MCP_GUARD_M0_ACC_HELPER",
-	"MCP_GUARD_M0_ACC_STATE_DIR",
-	"MCP_GUARD_M0_ACC_BIN_PATH",
-	"MCP_GUARD_M0_ACC_RESULT_PREFIX",
+	"WARDCAGE_CLI_TEST_HELPER",
+	"WARDCAGE_TESTUTIL_STDIO_HELPER",
+	"WARDCAGE_TESTUTIL_STDIO_OPTS",
+	"WARDCAGE_M0_ACC_HELPER",
+	"WARDCAGE_M0_ACC_STATE_DIR",
+	"WARDCAGE_M0_ACC_BIN_PATH",
+	"WARDCAGE_M0_ACC_RESULT_PREFIX",
 }
 
 // EnvOptions configures isolated child environment construction for a single MCP server.
@@ -208,7 +208,7 @@ func resolveIsolatedHome(opts EnvOptions) string {
 	if trimmedState := strings.TrimSpace(opts.StateDir); trimmedState != "" {
 		return filepath.Join(filepath.Clean(trimmedState), "sandbox", safeServerID)
 	}
-	return filepath.Join(os.TempDir(), "mcp-guard-sandbox", safeServerID)
+	return filepath.Join(os.TempDir(), "wardcage-sandbox", safeServerID)
 }
 
 func sanitizePathToken(s string) string {

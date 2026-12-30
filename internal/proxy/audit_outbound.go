@@ -16,11 +16,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
 const maxTaskMetaEntries = 256
@@ -381,7 +381,7 @@ func isExternalURI(uri string) bool {
 // tools/call, resources/read, prompts/get, tasks/get, and tasks/result:
 //
 //  1. M3 Secret Redaction on BOTH result and error (recording SECRET_LEAK_ATTEMPT)
-//  2. Invisible/Bidi stripping + max_response_bytes truncation ([TRUNCATED_BY_MCP_GUARD])
+//  2. Invisible/Bidi stripping + max_response_bytes truncation ([TRUNCATED_BY_WARDCAGE])
 //  3. Untrusted Data Fencing ([MCP_UNTRUSTED_DATA ...]) on payload text fields only
 //  4. Phase A synchronous TAINT_SET ACK + LocalTaintCache.ApplyUpdate BEFORE emission
 //

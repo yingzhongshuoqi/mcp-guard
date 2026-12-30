@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
 )
 
 const (

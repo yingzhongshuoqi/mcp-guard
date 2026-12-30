@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MCP-Guard Control Plane</title>
+  <title>WardCage Control Plane</title>
   <style>
     :root {
       color-scheme: light;
@@ -181,7 +181,7 @@
 <body>
   <div class="panel">
     <div class="header-row">
-      <h1 id="title-control-plane">MCP-Guard Control Plane</h1>
+      <h1 id="title-control-plane">WardCage Control Plane</h1>
       <div class="header-controls">
         <span id="stream-status" class="badge">Stream: idle</span>
         <button id="btn-notify-toggle" class="lang-toggle" type="button">Alerts: Off</button>
@@ -239,12 +239,14 @@
 
   <script>
     (function () {
-      var LANG_STORAGE_KEY = "mcp_guard_lang";
-      var NOTIFY_STORAGE_KEY = "mcp_guard_notify";
+      var LANG_STORAGE_KEY = "wardcage_lang";
+      var LEGACY_LANG_STORAGE_KEY = "mcp_guard_lang";
+      var NOTIFY_STORAGE_KEY = "wardcage_notify";
+      var LEGACY_NOTIFY_STORAGE_KEY = "mcp_guard_notify";
       var I18N = /*I18N_START*/{
         "en": {
-          "pageTitle": "MCP-Guard Control Plane",
-          "headerTitle": "MCP-Guard Control Plane",
+          "pageTitle": "WardCage Control Plane",
+          "headerTitle": "WardCage Control Plane",
           "langToggleTitle": "Switch to Chinese (切换到中文)",
           "notifyOff": "Alerts: Off",
           "notifyOn": "Alerts: On",
@@ -316,8 +318,8 @@
           "taintSessionRequired": "Session ID is required."
         },
         "zh": {
-          "pageTitle": "MCP-Guard 控制面板",
-          "headerTitle": "MCP-Guard 控制面板",
+          "pageTitle": "WardCage 控制面板",
+          "headerTitle": "WardCage 控制面板",
           "langToggleTitle": "切换到英文 (Switch to English)",
           "notifyOff": "桌面通知：关",
           "notifyOn": "桌面通知：开",
@@ -396,6 +398,11 @@
           if (saved === "zh" || saved === "en") {
             return saved;
           }
+          var legacy = window.localStorage.getItem(LEGACY_LANG_STORAGE_KEY);
+          if (legacy === "zh" || legacy === "en") {
+            window.localStorage.setItem(LANG_STORAGE_KEY, legacy);
+            return legacy;
+          }
         } catch (e) {}
         var navLang = "";
         try {
@@ -406,7 +413,16 @@
 
       function loadNotifyPreference() {
         try {
-          return window.localStorage.getItem(NOTIFY_STORAGE_KEY) === "1";
+          var saved = window.localStorage.getItem(NOTIFY_STORAGE_KEY);
+          if (saved === "1" || saved === "0") {
+            return saved === "1";
+          }
+          var legacy = window.localStorage.getItem(LEGACY_NOTIFY_STORAGE_KEY);
+          if (legacy === "1" || legacy === "0") {
+            window.localStorage.setItem(NOTIFY_STORAGE_KEY, legacy);
+            return legacy === "1";
+          }
+          return false;
         } catch (e) {
           return false;
         }

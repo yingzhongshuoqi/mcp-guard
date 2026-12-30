@@ -37,8 +37,11 @@ func TestDaemonStaticHTMLBilingualToggleAndPersistence(t *testing.T) {
 	html := fetchEmbeddedIndexHTML(t)
 
 	requiredControlsAndHooks := []string{
+		`WardCage Control Plane`,
+		`WardCage 控制面板`,
 		`id="btn-lang-toggle"`,
 		`中文 / EN`,
+		`wardcage_lang`,
 		`mcp_guard_lang`,
 		`localStorage.getItem`,
 		`localStorage.setItem`,
@@ -63,6 +66,7 @@ func TestDaemonStaticHTMLBilingualToggleAndPersistence(t *testing.T) {
 		`id="taint-output"`,
 		// Wave 2 Web Console controls & hooks.
 		`id="btn-notify-toggle"`,
+		`wardcage_notify`,
 		`mcp_guard_notify`,
 		`Notification.requestPermission`,
 		`countdown-badge`,

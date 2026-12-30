@@ -23,12 +23,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
 // HTTPProxyOptions configures the Streamable HTTP proxy handler (/mcp/{server_id}).
@@ -665,6 +665,9 @@ func (h *HTTPProxyHandler) handleInitialize(
 	redactor := h.requestScopedRedactor(entry, srv, inboundAuth)
 
 	sessionKey := r.URL.Query().Get("session_key")
+	if sessionKey == "" {
+		sessionKey = r.Header.Get("X-WardCage-Session-Key")
+	}
 	if sessionKey == "" {
 		sessionKey = r.Header.Get("X-MCP-Guard-Session-Key")
 	}

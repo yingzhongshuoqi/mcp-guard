@@ -11,11 +11,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 // RedactedPlaceholder replaces any detected secret substring in outbound payloads.
-const RedactedPlaceholder = "[REDACTED_BY_MCP_GUARD]"
+const RedactedPlaceholder = "[REDACTED_BY_WARDCAGE]"
 
 // RuleIDManagedSecret identifies leaks matched via the per-server managed secret Aho-Corasick automaton.
 const RuleIDManagedSecret = "MANAGED_SECRET"
