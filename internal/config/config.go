@@ -7,8 +7,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -61,8 +63,10 @@ type SecurityConfig struct {
 }
 
 type ClassifierHookConfig struct {
-	Enabled   bool `yaml:"enabled"`    // default false
-	TimeoutMs int  `yaml:"timeout_ms"` // default 150
+	Enabled   bool   `yaml:"enabled"`            // default false
+	TimeoutMs int    `yaml:"timeout_ms"`         // default 150
+	Endpoint  string `yaml:"endpoint,omitempty"` // optional webhook URL
+	Mode      string `yaml:"mode,omitempty"`     // "" / "heuristic" (default) | "webhook"
 }
 
 type TaintPolicyConfig struct {
@@ -85,11 +89,16 @@ type ServerConfig struct {
 	TrustOnFirstUse      bool                  `yaml:"trust_on_first_use"`     // default false
 	TimeoutMs            int                   `yaml:"timeout_ms"`             // default 5000
 	UntrustedSource      bool                  `yaml:"untrusted_source"`
+	AuthBearerSecret     string                `yaml:"auth_bearer_secret,omitempty"`
+	UpstreamHeaders      map[string]string     `yaml:"upstream_headers,omitempty"`
+	ForwardClientAuth    bool                  `yaml:"forward_client_auth,omitempty"`
+	PassthroughEnv       []string              `yaml:"passthrough_env,omitempty"`
 	ReverseRequests      ReverseRequestsConfig `yaml:"reverse_requests"`
 	Sandbox              SandboxConfig         `yaml:"sandbox"`
 	InjectedSecrets      map[string]string     `yaml:"injected_secrets"`
 	AllowTools           []AllowToolConfig     `yaml:"allow_tools"`
 	AllowResources       []AllowResourceConfig `yaml:"allow_resources"`
+	AllowPrompts         []AllowPromptConfig   `yaml:"allow_prompts,omitempty"`
 }
 
 type ReverseRequestsConfig struct {
@@ -127,6 +136,15 @@ type AllowToolConfig struct {
 type AllowResourceConfig struct {
 	URIPrefix   string   `yaml:"uri_prefix"`
 	TaintOnRead []string `yaml:"taint_on_read"`
+	RiskLevel   string   `yaml:"risk_level,omitempty"`
+	RequireHitl bool     `yaml:"require_hitl,omitempty"`
+}
+
+type AllowPromptConfig struct {
+	Name        string   `yaml:"name"`
+	RiskLevel   string   `yaml:"risk_level,omitempty"`
+	RequireHitl bool     `yaml:"require_hitl,omitempty"`
+	TaintOnRead []string `yaml:"taint_on_read,omitempty"`
 }
 
 // DefaultConfig returns a Config populated with secure M0 default values.
@@ -224,6 +242,28 @@ func (c *Config) Validate() error {
 	if c.Security.ClassifierHook.TimeoutMs < 0 {
 		return fmt.Errorf("invalid security.classifier_hook.timeout_ms %d: must be >= 0", c.Security.ClassifierHook.TimeoutMs)
 	}
+	classifierMode := strings.ToLower(strings.TrimSpace(c.Security.ClassifierHook.Mode))
+	switch classifierMode {
+	case "", "heuristic", "webhook":
+	default:
+		return fmt.Errorf("invalid security.classifier_hook.mode %q: must be \"heuristic\" or \"webhook\"", c.Security.ClassifierHook.Mode)
+	}
+	classifierEndpoint := strings.TrimSpace(c.Security.ClassifierHook.Endpoint)
+	if classifierMode == "heuristic" && classifierEndpoint != "" {
+		return errors.New("invalid security.classifier_hook: mode \"heuristic\" cannot be combined with non-empty endpoint")
+	}
+	if c.Security.ClassifierHook.Enabled && classifierMode == "webhook" && classifierEndpoint == "" {
+		return errors.New("invalid security.classifier_hook: mode \"webhook\" requires non-empty endpoint when enabled")
+	}
+	if classifierEndpoint != "" {
+		u, err := url.Parse(classifierEndpoint)
+		if err != nil {
+			return fmt.Errorf("invalid security.classifier_hook.endpoint %q: %w", c.Security.ClassifierHook.Endpoint, err)
+		}
+		if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
+			return fmt.Errorf("invalid security.classifier_hook.endpoint %q: must use http or https scheme with non-empty host", c.Security.ClassifierHook.Endpoint)
+		}
+	}
 
 	for _, origin := range c.Daemon.AllowedOrigins {
 		if err := ValidateOriginEntry(origin); err != nil {
@@ -304,9 +344,65 @@ func (c *Config) Validate() error {
 				}
 			}
 		}
+
+		for idx, res := range srv.AllowResources {
+			if res.RiskLevel != "" {
+				switch res.RiskLevel {
+				case "low", "medium", "high", "critical":
+				default:
+					return fmt.Errorf("server %q: allow_resources[%d].risk_level %q is invalid (expected \"low\", \"medium\", \"high\", or \"critical\")", id, idx, res.RiskLevel)
+				}
+			}
+		}
+
+		for idx, prompt := range srv.AllowPrompts {
+			if strings.TrimSpace(prompt.Name) == "" {
+				return fmt.Errorf("server %q: allow_prompts[%d].name cannot be empty", id, idx)
+			}
+			if prompt.RiskLevel != "" {
+				switch prompt.RiskLevel {
+				case "low", "medium", "high", "critical":
+				default:
+					return fmt.Errorf("server %q: allow_prompts[%d].risk_level %q is invalid (expected \"low\", \"medium\", \"high\", or \"critical\")", id, idx, prompt.RiskLevel)
+				}
+			}
+		}
+
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(srv.AuthBearerSecret)), "op://") {
+			return fmt.Errorf("server %q: auth_bearer_secret must not use op:// URI directly; reference an injected_secrets key or env:VAR_NAME", id)
+		}
+
+		if len(srv.UpstreamHeaders) > 0 {
+			hdrKeys := make([]string, 0, len(srv.UpstreamHeaders))
+			for k := range srv.UpstreamHeaders {
+				hdrKeys = append(hdrKeys, k)
+			}
+			slices.Sort(hdrKeys)
+			for _, k := range hdrKeys {
+				if strings.TrimSpace(k) == "" || hasHeaderKeyControlOrSpace(k) {
+					return fmt.Errorf("server %q: upstream_headers key %q must be non-empty without whitespace or control characters", id, k)
+				}
+				v := srv.UpstreamHeaders[k]
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "op://") {
+					return fmt.Errorf("server %q: upstream_headers[%q] must not use op:// URI directly; use static value or env:VAR_NAME", id, k)
+				}
+				if strings.ContainsAny(v, "\r\n\x00") {
+					return fmt.Errorf("server %q: upstream_headers[%q] must not contain CR, LF, or NUL", id, k)
+				}
+			}
+		}
 	}
 
 	return nil
+}
+
+func hasHeaderKeyControlOrSpace(s string) bool {
+	for _, r := range s {
+		if r == 0 || r == '\r' || r == '\n' || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateReverseRequestAction(action string) error {

@@ -26,11 +26,12 @@ type CanonicalToolPayload struct {
 	Meta                 any    `json:"_meta"`
 }
 
-// ExtractedToolPin holds a tool's pin computation alongside its raw name and inputSchema.
+// ExtractedToolPin holds a tool's pin computation alongside its raw name, inputSchema, and annotations.
 type ExtractedToolPin struct {
 	PinInput    PinVerifyInput
 	RawName     string
 	InputSchema json.RawMessage
+	Annotations json.RawMessage
 }
 
 // BuildCanonicalToolPayload builds the 9-field CanonicalToolPayload from a single tool JSON object.
@@ -131,10 +132,18 @@ func ExtractToolsListPins(serverID string, toolsListResult json.RawMessage) ([]E
 		}
 		var itemObj map[string]json.RawMessage
 		_ = json.Unmarshal(itemRaw, &itemObj)
+		var annotations json.RawMessage
+		if rawAnn := bytes.TrimSpace(itemObj["annotations"]); len(rawAnn) > 0 && !bytes.Equal(rawAnn, []byte("null")) {
+			var annObj map[string]json.RawMessage
+			if err := json.Unmarshal(rawAnn, &annObj); err == nil && annObj != nil {
+				annotations = itemObj["annotations"]
+			}
+		}
 		out = append(out, ExtractedToolPin{
 			PinInput:    pinInput,
 			RawName:     pinInput.ToolName,
 			InputSchema: itemObj["inputSchema"],
+			Annotations: annotations,
 		})
 	}
 	return out, nil

@@ -309,6 +309,13 @@ func (m *SessionStateMachine) CheckRequestAllowed(method string) error {
 		return nil
 	}
 
+	if method == "notifications/cancelled" {
+		if m.sessionState == SessionStateInit {
+			return &ProtocolError{Code: ErrPolicyDenied, Message: "session is not ACTIVE"}
+		}
+		return nil
+	}
+
 	if m.sessionState == SessionStateSuspendedHITL {
 		return &ProtocolError{Code: ErrHITLTimeoutOrRejected, Message: "session suspended pending HITL approval"}
 	}
@@ -336,6 +343,14 @@ func (m *SessionStateMachine) CheckRequestAllowed(method string) error {
 		default:
 			return &ProtocolError{Code: ErrPolicyDenied, Message: "tool catalog not verified"}
 		}
+	case "resources/read", "prompts/get":
+		if m.sessionState != SessionStateActive {
+			return &ProtocolError{Code: ErrPolicyDenied, Message: "session is not ACTIVE"}
+		}
+		if m.toolCatalogState == ToolCatalogDriftBlocked {
+			return &ProtocolError{Code: ErrRugPullDetected, Message: "tool catalog drift detected"}
+		}
+		return nil
 	default:
 		if m.sessionState != SessionStateActive {
 			return &ProtocolError{Code: ErrPolicyDenied, Message: "session is not ACTIVE"}
