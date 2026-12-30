@@ -33,11 +33,23 @@ const (
 )
 
 const (
-	defaultLowRiskFlushMs = 10
-	syncCoalesceWindow    = 1500 * time.Microsecond
-	syncCoalesceMaxBatch  = 128
-	asyncMaxBatch         = 64
-	maxJSONLLineBytes     = 4 * 1024 * 1024
+	defaultLowRiskFlushMs   = 10
+	syncCoalesceWindow      = 250 * time.Microsecond
+	syncCoalesceFastBatch   = 8
+	syncCoalesceMaxBatch    = 128
+	asyncMaxBatch           = 64
+	auditInsertMaxChunkRows = 64
+	maxJSONLLineBytes       = 4 * 1024 * 1024
+)
+
+const (
+	auditInsertPrefix = `INSERT INTO audit_ledger (
+		seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
+		args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
+		prev_hash, entry_hash
+	) VALUES `
+	auditInsertTuple     = `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	auditInsertSingleSQL = auditInsertPrefix + auditInsertTuple
 )
 
 var ErrAuditWriterClosed = errors.New("store: audit writer is closed")
@@ -378,23 +390,28 @@ func (w *AuditWriter) writerLoop() {
 }
 
 func (w *AuditWriter) waitCoalesceWindow() {
+	w.mu.Lock()
+	ready := w.closing || len(w.syncPending) >= syncCoalesceFastBatch || len(w.syncPending)+len(w.asyncPending) >= syncCoalesceMaxBatch
+	w.mu.Unlock()
+	if ready {
+		return
+	}
+
 	timer := time.NewTimer(syncCoalesceWindow)
 	defer timer.Stop()
 
 	for {
-		w.mu.Lock()
-		total := len(w.syncPending) + len(w.asyncPending)
-		closing := w.closing
-		w.mu.Unlock()
-
-		if closing || total >= syncCoalesceMaxBatch {
-			return
-		}
-
 		select {
 		case <-timer.C:
 			return
 		case <-w.notifyCh:
+		}
+
+		w.mu.Lock()
+		ready = w.closing || len(w.syncPending) >= syncCoalesceFastBatch || len(w.syncPending)+len(w.asyncPending) >= syncCoalesceMaxBatch
+		w.mu.Unlock()
+		if ready {
+			return
 		}
 	}
 }
@@ -452,28 +469,46 @@ func (w *AuditWriter) flushAllPending() {
 	}
 
 	txErr := w.store.withImmediateTx(context.Background(), func(conn *sql.Conn) error {
-		stmt, err := conn.PrepareContext(
-			context.Background(),
-			`INSERT INTO audit_ledger (
-				seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
-				args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
-				prev_hash, entry_hash
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		)
-		if err != nil {
-			return fmt.Errorf("store: prepare audit insert: %w", err)
-		}
-		defer func() { _ = stmt.Close() }()
-
-		for i := range records {
-			r := &records[i]
-			if _, err := stmt.ExecContext(
+		if len(records) == 1 {
+			r := &records[0]
+			if _, err := conn.ExecContext(
 				context.Background(),
+				auditInsertSingleSQL,
 				r.Seq, r.TimestampUTC, r.TraceID, r.SpanID, r.SessionID, r.ServerID, r.ToolName,
 				r.ArgsSHA256, r.Decision, r.ErrorCode, r.RiskLevel, r.TaintFlags, r.LatencyUs,
 				r.PrevHash, r.EntryHash,
 			); err != nil {
 				return fmt.Errorf("store: insert audit seq=%d: %w", r.Seq, err)
+			}
+			return nil
+		}
+
+		for start := 0; start < len(records); start += auditInsertMaxChunkRows {
+			end := start + auditInsertMaxChunkRows
+			if end > len(records) {
+				end = len(records)
+			}
+			chunk := records[start:end]
+
+			var b strings.Builder
+			b.Grow(len(auditInsertPrefix) + len(chunk)*(len(auditInsertTuple)+2))
+			b.WriteString(auditInsertPrefix)
+			args := make([]any, 0, len(chunk)*15)
+			for i := range chunk {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(auditInsertTuple)
+				r := &chunk[i]
+				args = append(args,
+					r.Seq, r.TimestampUTC, r.TraceID, r.SpanID, r.SessionID, r.ServerID, r.ToolName,
+					r.ArgsSHA256, r.Decision, r.ErrorCode, r.RiskLevel, r.TaintFlags, r.LatencyUs,
+					r.PrevHash, r.EntryHash,
+				)
+			}
+
+			if _, err := conn.ExecContext(context.Background(), b.String(), args...); err != nil {
+				return fmt.Errorf("store: insert audit seq=%d..%d: %w", chunk[0].Seq, chunk[len(chunk)-1].Seq, err)
 			}
 		}
 		return nil
