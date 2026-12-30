@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -441,7 +441,7 @@ func TestDaemonAndProxyAuditTaintWiring(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfgPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
 	cfgYAML := fmt.Sprintf(`version: 1
 daemon:
   listen: "127.0.0.1:0"
@@ -506,7 +506,7 @@ servers:
 	}()
 
 	var proxyBaseURL string
-	const listenPrefix = "mcp-guard proxy listening on "
+	const listenPrefix = "wardcage proxy listening on "
 	pDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(pDeadline) {
 		s := pErr.String()

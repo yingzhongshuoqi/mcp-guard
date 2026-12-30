@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
 // ReorderTrustArgsWithDiff separates flags (including --diff) and positional <server_id>
@@ -215,7 +215,7 @@ func RenderTrustDiffReport(lang i18n.Lang, serverID string, pins []scanner.PinVe
 	return b.String()
 }
 
-// RunTrustDiffCommand executes `mcp-guard trust --diff` preview (when force=false)
+// RunTrustDiffCommand executes `wardcage trust --diff` preview (when force=false)
 // or prints the diff report and executes trust promotion (when force=true).
 func RunTrustDiffCommand(
 	ctx context.Context,
@@ -236,7 +236,7 @@ func RunTrustDiffCommand(
 
 	pins, err := ListToolPinsForTrust(ctx, cfg, stateDir, serverID)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 		return 1
 	}
 
@@ -248,7 +248,7 @@ func RunTrustDiffCommand(
 		matched = append(matched, p)
 	}
 	if len(matched) == 0 {
-		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", store.ErrPinNotFound)
+		fmt.Fprintf(stderr, "wardcage trust: %v\n", store.ErrPinNotFound)
 		return 1
 	}
 
@@ -261,12 +261,12 @@ func RunTrustDiffCommand(
 	updated, err := trustViaIPC(ctx, stateDir, serverID, toolName, true)
 	if err != nil {
 		if !errors.Is(err, ipc.ErrUnavailable) {
-			fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 			return 1
 		}
 		updated, err = trustWithLockAndOfflineFallback(ctx, cfg, stateDir, serverID, toolName, true)
 		if err != nil {
-			fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 			return 1
 		}
 	}
@@ -283,7 +283,7 @@ func RunTrustDiffCommand(
 		Updated:  updated,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard trust: marshal output: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage trust: marshal output: %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(stdout, string(out))

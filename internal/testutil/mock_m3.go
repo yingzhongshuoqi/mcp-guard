@@ -18,12 +18,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 )
 
 // OTLPAttrValue holds one decoded OTLP attribute value from an ExportTraceServiceRequest.
@@ -790,7 +790,7 @@ func writeNoEscapeJSON(w io.Writer, v any) error {
 }
 
 // StartM3DaemonWithProxy starts an in-process real Daemon wired with HTTPProxyHandler
-// (matching cmd/mcp-guard runDaemon wiring) and optional ClassifierHook.
+// (matching cmd/wardcage runDaemon wiring) and optional ClassifierHook.
 func StartM3DaemonWithProxy(t testing.TB, opts daemon.Options, classifierHook policy.ClassifierHook) (d *daemon.Daemon, baseURL string, token string) {
 	t.Helper()
 	if opts.StateDir == "" {

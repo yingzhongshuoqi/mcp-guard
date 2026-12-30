@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"unsafe"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
 	"golang.org/x/sys/windows"
 )
 

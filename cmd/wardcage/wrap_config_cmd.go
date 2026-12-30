@@ -6,7 +6,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 )
 
 func scanSeverityRank(sev string) int {
@@ -56,26 +56,26 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&workspaceFlag, "workspace", "", "Scan project-local MCP configs under workspace root")
 	fs.StringVar(&pathsFlag, "paths", "", "Comma-separated list of explicit config file paths to scan")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard scan [flags]", stdout, stderr)
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage scan [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard scan: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage scan: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
 	format := strings.ToLower(strings.TrimSpace(formatFlag))
 	if format != "terminal" && format != "json" && format != "sarif" {
-		fmt.Fprintf(stderr, "mcp-guard scan: invalid --format %q (expected \"terminal\", \"json\", or \"sarif\")\n", formatFlag)
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard scan [flags]", fs))
+		fmt.Fprintf(stderr, "wardcage scan: invalid --format %q (expected \"terminal\", \"json\", or \"sarif\")\n", formatFlag)
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage scan [flags]", fs))
 		return 2
 	}
 
 	failRank, err := parseFailOnThreshold(failOnFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard scan: %v\n", err)
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard scan [flags]", fs))
+		fmt.Fprintf(stderr, "wardcage scan: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage scan [flags]", fs))
 		return 2
 	}
 
@@ -94,7 +94,7 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 		Paths:        paths,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard scan: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage scan: %v\n", err)
 		return 1
 	}
 
@@ -102,14 +102,14 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 	case "json":
 		data, err := scanner.FormatReportJSON(report)
 		if err != nil {
-			fmt.Fprintf(stderr, "mcp-guard scan: format json: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage scan: format json: %v\n", err)
 			return 1
 		}
 		fmt.Fprintln(stdout, string(data))
 	case "sarif":
 		data, err := scanner.FormatReportSARIF(report, version)
 		if err != nil {
-			fmt.Fprintf(stderr, "mcp-guard scan: format sarif: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage scan: format sarif: %v\n", err)
 			return 1
 		}
 		fmt.Fprintln(stdout, string(data))
@@ -143,29 +143,29 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&clientFlag, "client", "", "Target client: claude, cursor, vscode, windsurf, codex, opencode, or all")
 	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Override workspace directory used for project-local configs")
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml passed to wrapped servers")
-	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override mcp-guard executable path written into client configs")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml passed to wrapped servers")
+	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override wardcage executable path written into client configs")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview planned changes without modifying any file")
-	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .mcp-guard.bak files are stored")
+	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .wardcage.bak files are stored")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard wrap-config [flags]", stdout, stderr)
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage wrap-config [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard wrap-config: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage wrap-config: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
 	if strings.TrimSpace(pathFlag) != "" && strings.TrimSpace(clientFlag) != "" {
-		fmt.Fprintln(stderr, "mcp-guard wrap-config: --path and --client cannot be used together")
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard wrap-config [flags]", fs))
+		fmt.Fprintln(stderr, "wardcage wrap-config: --path and --client cannot be used together")
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage wrap-config [flags]", fs))
 		return 2
 	}
 	if strings.TrimSpace(clientFlag) != "" {
 		if _, err := scanner.NormalizeConfigClient(clientFlag); err != nil {
-			fmt.Fprintf(stderr, "mcp-guard wrap-config: %v\n", err)
-			fmt.Fprint(stderr, formatUsage("Usage: mcp-guard wrap-config [flags]", fs))
+			fmt.Fprintf(stderr, "wardcage wrap-config: %v\n", err)
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage wrap-config [flags]", fs))
 			return 2
 		}
 	}
@@ -181,18 +181,18 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 		BackupDir:    backupDir,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard wrap-config: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage wrap-config: %v\n", err)
 		return 1
 	}
 
 	for _, f := range report.Files {
 		for _, w := range f.SecretWarnings {
-			fmt.Fprintf(stderr, "mcp-guard wrap-config: WARNING (%s): %s\n", f.FilePath, w)
+			fmt.Fprintf(stderr, "wardcage wrap-config: WARNING (%s): %s\n", f.FilePath, w)
 		}
 	}
 
 	if len(report.Files) == 0 {
-		fmt.Fprintln(stdout, "mcp-guard wrap-config: no matching MCP client config files found")
+		fmt.Fprintln(stdout, "wardcage wrap-config: no matching MCP client config files found")
 		return 0
 	}
 
@@ -230,28 +230,28 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&clientFlag, "client", "", "Target client: claude, cursor, vscode, windsurf, codex, opencode, or all")
 	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Override workspace directory used for project-local configs")
-	fs.BoolVar(&fromBackup, "from-backup", false, "Restore original configuration from the latest .mcp-guard.bak backup")
-	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .mcp-guard.bak files are stored")
+	fs.BoolVar(&fromBackup, "from-backup", false, "Restore original configuration from the latest .wardcage.bak (or legacy .mcp-guard.bak) backup")
+	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .wardcage.bak files are stored")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview planned unwrap changes without modifying any file")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard unwrap [flags]", stdout, stderr)
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage unwrap [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard unwrap: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage unwrap: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
 	if strings.TrimSpace(pathFlag) != "" && strings.TrimSpace(clientFlag) != "" {
-		fmt.Fprintln(stderr, "mcp-guard unwrap: --path and --client cannot be used together")
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard unwrap [flags]", fs))
+		fmt.Fprintln(stderr, "wardcage unwrap: --path and --client cannot be used together")
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage unwrap [flags]", fs))
 		return 2
 	}
 	if strings.TrimSpace(clientFlag) != "" {
 		if _, err := scanner.NormalizeConfigClient(clientFlag); err != nil {
-			fmt.Fprintf(stderr, "mcp-guard unwrap: %v\n", err)
-			fmt.Fprint(stderr, formatUsage("Usage: mcp-guard unwrap [flags]", fs))
+			fmt.Fprintf(stderr, "wardcage unwrap: %v\n", err)
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage unwrap [flags]", fs))
 			return 2
 		}
 	}
@@ -266,12 +266,12 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 		DryRun:       dryRun,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard unwrap: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage unwrap: %v\n", err)
 		return 1
 	}
 
 	if len(report.Files) == 0 {
-		fmt.Fprintln(stdout, "mcp-guard unwrap: no matching MCP client config files found")
+		fmt.Fprintln(stdout, "wardcage unwrap: no matching MCP client config files found")
 		return 0
 	}
 

@@ -20,13 +20,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
-const envCLITestHelper = "MCP_GUARD_CLI_TEST_HELPER"
+const envCLITestHelper = "WARDCAGE_CLI_TEST_HELPER"
 
 func TestMain(m *testing.M) {
 	switch os.Getenv(envCLITestHelper) {
@@ -116,7 +116,7 @@ func TestVersionAndHelp(t *testing.T) {
 			t.Fatalf("args %v: expected empty stderr, got %q", args, errBuf.String())
 		}
 		got := out.String()
-		if !strings.Contains(got, "mcp-guard") || !strings.Contains(got, runtime.GOOS+"/"+runtime.GOARCH) {
+		if !strings.Contains(got, "wardcage") || !strings.Contains(got, runtime.GOOS+"/"+runtime.GOARCH) {
 			t.Fatalf("args %v: unexpected version output %q", args, got)
 		}
 	}
@@ -230,7 +230,7 @@ func TestWrapZeroStdoutPollutionAndRoundTrip(t *testing.T) {
 		}
 		t.Setenv(envCLITestHelper, "mock-stdio")
 
-		cfgPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+		cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
 		cfgYAML := `version: 1
 security:
   default_action: deny
@@ -353,7 +353,7 @@ func TestDaemonUIAndKillWiring(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfgPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
 	cfgYAML := fmt.Sprintf(`version: 1
 daemon:
   listen: "127.0.0.1:0"
@@ -495,7 +495,7 @@ func TestProxySubcommandWiring(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfgPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
 	cfgYAML := fmt.Sprintf(`version: 1
 daemon:
   listen: "127.0.0.1:0"
@@ -522,7 +522,7 @@ servers:
 			done <- runWithContext(ctx, args, strings.NewReader(""), &pOut, &pErr)
 		}()
 
-		const prefix = "mcp-guard proxy listening on "
+		const prefix = "wardcage proxy listening on "
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			s := pErr.String()
@@ -927,7 +927,7 @@ args = ["-m", "my_mcp"]
 	if strings.Contains(termStr, rawSecret) {
 		t.Fatalf("terminal report leaked full plaintext secret")
 	}
-	for _, want := range []string{"PLAINTEXT_SECRET", "BROAD_ROOT_MOUNT", "UNWRAPPED_SERVER", "mcp-guard wrap --server-id fs_bare"} {
+	for _, want := range []string{"PLAINTEXT_SECRET", "BROAD_ROOT_MOUNT", "UNWRAPPED_SERVER", "wardcage wrap --server-id fs_bare"} {
 		if !strings.Contains(termStr, want) {
 			t.Fatalf("terminal report missing %q:\n%s", want, termStr)
 		}
@@ -982,7 +982,7 @@ func TestSandboxShimEarlyDispatch(t *testing.T) {
 	}
 
 	// 2. Compiled non-test binary dispatches __sandbox-shim directly to sandbox.RunSelfLayer2Shim.
-	binName := "mcp-guard-test"
+	binName := "wardcage-test"
 	if runtime.GOOS == "windows" {
 		binName += ".exe"
 	}
@@ -990,7 +990,7 @@ func TestSandboxShimEarlyDispatch(t *testing.T) {
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	configureNoWindowCLICmd(buildCmd)
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/mcp-guard failed: %v\n%s", err, string(out))
+		t.Fatalf("go build cmd/wardcage failed: %v\n%s", err, string(out))
 	}
 
 	shimCmd := exec.Command(binPath, "__sandbox-shim", "--shim-fd=invalid", "--", "echo")
@@ -1006,7 +1006,7 @@ func TestSandboxShimEarlyDispatch(t *testing.T) {
 	if shimOut.Len() != 0 {
 		t.Fatalf("expected empty stdout from __sandbox-shim error, got %q", shimOut.String())
 	}
-	if !strings.Contains(shimErr.String(), "mcp-guard __sandbox-shim:") {
+	if !strings.Contains(shimErr.String(), "wardcage __sandbox-shim:") {
 		t.Fatalf("expected __sandbox-shim diagnostic on stderr, got %q", shimErr.String())
 	}
 }

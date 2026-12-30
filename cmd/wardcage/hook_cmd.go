@@ -11,14 +11,14 @@ import (
 	"os"
 	"strings"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/hook"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/hook"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 )
 
 const maxHookStdinBytes = 4 * 1024 * 1024 // 4 MiB
 
-// runHookCommand is the CLI entry point for `mcp-guard hook <claude-code|cursor>`.
+// runHookCommand is the CLI entry point for `wardcage hook <claude-code|cursor>`.
 func runHookCommand(args []string) int {
 	return runHookCommandWithIO(context.Background(), args, os.Stdin, os.Stdout, os.Stderr)
 }
@@ -41,7 +41,7 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 		stdin = strings.NewReader("")
 	}
 
-	const usageHeader = "Usage: mcp-guard hook <claude-code|cursor> [--event <name>] [--config <path>] [--lang <zh|en>]"
+	const usageHeader = "Usage: wardcage hook <claude-code|cursor> [--event <name>] [--config <path>] [--lang <zh|en>]"
 
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	var (
@@ -50,7 +50,7 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 		langFlag   string
 	)
 	fs.StringVar(&eventFlag, "event", "", "Hook event name (PreToolUse|PostToolUse for claude-code; beforeMCPExecution|afterMCPExecution for cursor)")
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en")
 
 	if len(args) > 0 && args[0] == "help" {
@@ -66,16 +66,16 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 
 	lang, lerr := i18n.Resolve(langFlag)
 	if lerr != nil {
-		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", lerr)
+		fmt.Fprintf(stderr, "wardcage hook: %v\n", lerr)
 		return 2
 	}
 
 	allPositional := append(positional, fs.Args()...)
 	if len(allPositional) != 1 || strings.TrimSpace(allPositional[0]) == "" {
 		if len(allPositional) == 0 {
-			fmt.Fprintln(stderr, "mcp-guard hook: missing target client (expected \"claude-code\" or \"cursor\")")
+			fmt.Fprintln(stderr, "wardcage hook: missing target client (expected \"claude-code\" or \"cursor\")")
 		} else {
-			fmt.Fprintf(stderr, "mcp-guard hook: expected 1 target client, got %d (%s)\n", len(allPositional), strings.Join(allPositional, " "))
+			fmt.Fprintf(stderr, "wardcage hook: expected 1 target client, got %d (%s)\n", len(allPositional), strings.Join(allPositional, " "))
 		}
 		fmt.Fprint(stderr, formatUsage(usageHeader, fs))
 		return 2
@@ -87,48 +87,49 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 	switch target {
 	case "claude-code":
 		if eventName != "" && eventName != hook.EventPreToolUse && eventName != hook.EventPostToolUse {
-			fmt.Fprintf(stderr, "mcp-guard hook: invalid --event %q for claude-code (expected PreToolUse or PostToolUse)\n", eventName)
+			fmt.Fprintf(stderr, "wardcage hook: invalid --event %q for claude-code (expected PreToolUse or PostToolUse)\n", eventName)
 			return 2
 		}
 	case "cursor":
 		if eventName != "" && eventName != hook.EventBeforeMCPExec && eventName != hook.EventAfterMCPExec {
-			fmt.Fprintf(stderr, "mcp-guard hook: invalid --event %q for cursor (expected beforeMCPExecution or afterMCPExecution)\n", eventName)
+			fmt.Fprintf(stderr, "wardcage hook: invalid --event %q for cursor (expected beforeMCPExecution or afterMCPExecution)\n", eventName)
 			return 2
 		}
 	default:
-		fmt.Fprintf(stderr, "mcp-guard hook: unsupported target %q (expected \"claude-code\" or \"cursor\")\n", allPositional[0])
+		fmt.Fprintf(stderr, "wardcage hook: unsupported target %q (expected \"claude-code\" or \"cursor\")\n", allPositional[0])
 		fmt.Fprint(stderr, formatUsage(usageHeader, fs))
 		return 2
 	}
 
 	rawStdin, err := io.ReadAll(io.LimitReader(stdin, maxHookStdinBytes+1))
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard hook: read stdin: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage hook: read stdin: %v\n", err)
 		return 1
 	}
 	if len(rawStdin) > maxHookStdinBytes {
-		fmt.Fprintf(stderr, "mcp-guard hook: stdin payload exceeds %d bytes limit\n", maxHookStdinBytes)
+		fmt.Fprintf(stderr, "wardcage hook: stdin payload exceeds %d bytes limit\n", maxHookStdinBytes)
 		return 2
 	}
 	trimmedStdin := bytes.TrimSpace(rawStdin)
 	if len(trimmedStdin) == 0 {
-		fmt.Fprintln(stderr, "mcp-guard hook: empty stdin JSON payload")
+		fmt.Fprintln(stderr, "wardcage hook: empty stdin JSON payload")
 		return 2
 	}
 	if !json.Valid(trimmedStdin) {
-		fmt.Fprintln(stderr, "mcp-guard hook: malformed stdin JSON payload")
+		fmt.Fprintln(stderr, "wardcage hook: malformed stdin JSON payload")
 		return 2
 	}
 
-	cfg, _, err := loadConfigOrDefault(configPath, "")
+	tracker := newCompatNoticeTracker(stderr)
+	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, "", tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage hook: %v\n", err)
 		return 1
 	}
 
 	engine, err := policy.NewEngine(cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage hook: %v\n", err)
 		return 1
 	}
 
@@ -140,7 +141,7 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 		out, err = hook.EvaluateCursorHookWithLang(ctx, cfg, engine, eventName, trimmedStdin, lang)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard hook: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage hook: %v\n", err)
 		if errors.Is(err, hook.ErrInvalidHookInput) {
 			return 2
 		}

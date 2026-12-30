@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 )
 
 var alwaysForbiddenExternalPrefixes = []string{
@@ -65,20 +65,20 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		t.Fatalf("FindRepoRoot: %v", err)
 	}
 
-	// 1. ./cmd/mcp-guard/... may depend on modernc.org/sqlite, cel-go, and jsonschema/v6,
+	// 1. ./cmd/wardcage/... may depend on modernc.org/sqlite, cel-go, and jsonschema/v6,
 	// but must NEVER depend on CGO SQLite (mattn/go-sqlite3), Docker SDK, or OTel SDKs.
-	cmdDepsCmd := exec.Command("go", "list", "-deps", "./cmd/mcp-guard/...")
+	cmdDepsCmd := exec.Command("go", "list", "-deps", "./cmd/wardcage/...")
 	testutil.ConfigureNoWindowCmd(cmdDepsCmd)
 	cmdDepsCmd.Dir = root
 	var cmdOut, cmdErr bytes.Buffer
 	cmdDepsCmd.Stdout = &cmdOut
 	cmdDepsCmd.Stderr = &cmdErr
 	if err := cmdDepsCmd.Run(); err != nil {
-		t.Fatalf("go list -deps ./cmd/mcp-guard/... failed: %v\n%s", err, cmdErr.String())
+		t.Fatalf("go list -deps ./cmd/wardcage/... failed: %v\n%s", err, cmdErr.String())
 	}
 	for _, dep := range strings.Fields(cmdOut.String()) {
 		if match, bad := hasForbiddenPrefix(dep, alwaysForbiddenExternalPrefixes); bad {
-			t.Fatalf("./cmd/mcp-guard/... depends on forbidden package %q (matched %q)", dep, match)
+			t.Fatalf("./cmd/wardcage/... depends on forbidden package %q (matched %q)", dep, match)
 		}
 	}
 
@@ -97,11 +97,11 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		"./internal/i18n",
 	}
 	strictLightForbiddenDeps := append([]string{
-		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
-		"github.com/yingzhongshuoqi/mcp-guard/internal/store",
-		"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox",
-		"github.com/yingzhongshuoqi/mcp-guard/internal/observability",
-		"github.com/yingzhongshuoqi/mcp-guard/internal/policy",
+		"github.com/yingzhongshuoqi/wardcage/internal/daemon",
+		"github.com/yingzhongshuoqi/wardcage/internal/store",
+		"github.com/yingzhongshuoqi/wardcage/internal/dockersandbox",
+		"github.com/yingzhongshuoqi/wardcage/internal/observability",
+		"github.com/yingzhongshuoqi/wardcage/internal/policy",
 	}, lightForbiddenExternalPrefixes...)
 
 	for _, pkg := range strictLightPkgs {
@@ -129,10 +129,10 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		"./internal/hook",
 	}
 	policyProxyForbiddenDeps := []string{
-		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
-		"github.com/yingzhongshuoqi/mcp-guard/internal/store",
-		"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox",
-		"github.com/yingzhongshuoqi/mcp-guard/internal/observability",
+		"github.com/yingzhongshuoqi/wardcage/internal/daemon",
+		"github.com/yingzhongshuoqi/wardcage/internal/store",
+		"github.com/yingzhongshuoqi/wardcage/internal/dockersandbox",
+		"github.com/yingzhongshuoqi/wardcage/internal/observability",
 		"modernc.org/sqlite",
 		"mattn/go-sqlite3",
 		"github.com/mattn/go-sqlite3",
@@ -170,12 +170,12 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 	//    - internal/dockersandbox ONLY imported by internal/daemon (among internal/... and cmd/...).
 	//    - internal/observability ONLY imported by internal/daemon (and its test files) among internal/... and cmd/...
 	//    - internal/store ONLY imported by internal/daemon among internal/... packages
-	//      (preserving cmd/mcp-guard offline `trust` and `audit` subcommands).
+	//      (preserving cmd/wardcage offline `trust` and `audit` subcommands).
 	const (
-		daemonPkg        = "github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-		storePkg         = "github.com/yingzhongshuoqi/mcp-guard/internal/store"
-		dockerSandboxPkg = "github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox"
-		observabilityPkg = "github.com/yingzhongshuoqi/mcp-guard/internal/observability"
+		daemonPkg        = "github.com/yingzhongshuoqi/wardcage/internal/daemon"
+		storePkg         = "github.com/yingzhongshuoqi/wardcage/internal/store"
+		dockerSandboxPkg = "github.com/yingzhongshuoqi/wardcage/internal/dockersandbox"
+		observabilityPkg = "github.com/yingzhongshuoqi/wardcage/internal/observability"
 	)
 	allInternalPkgs := runGoList(t, root, "{{.ImportPath}}", "./internal/...")
 	allCmdPkgs := runGoList(t, root, "{{.ImportPath}}", "./cmd/...")
@@ -192,7 +192,7 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 			if imp == observabilityPkg && pkg != daemonPkg {
 				t.Fatalf("package %s imports %s, which is exclusively allowed for %s", pkg, observabilityPkg, daemonPkg)
 			}
-			if imp == storePkg && strings.HasPrefix(pkg, "github.com/yingzhongshuoqi/mcp-guard/internal/") && pkg != daemonPkg {
+			if imp == storePkg && strings.HasPrefix(pkg, "github.com/yingzhongshuoqi/wardcage/internal/") && pkg != daemonPkg {
 				t.Fatalf("internal package %s imports %s, which is exclusively allowed for %s", pkg, storePkg, daemonPkg)
 			}
 		}

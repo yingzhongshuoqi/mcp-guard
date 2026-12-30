@@ -11,13 +11,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
 func TestWave2VersionAndBilingualHelp(t *testing.T) {
 	// Build binary BEFORE overriding HOME so `go build` reuses the host Go module cache
 	// instead of downloading read-only modules into t.TempDir() on Linux.
-	binName := "mcp-guard-w2-test"
+	binName := "wardcage-w2-test"
 	if runtime.GOOS == "windows" {
 		binName += ".exe"
 	}
@@ -25,26 +25,28 @@ func TestWave2VersionAndBilingualHelp(t *testing.T) {
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	configureNoWindowCLICmd(buildCmd)
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/mcp-guard failed: %v\n%s", err, string(out))
+		t.Fatalf("go build cmd/wardcage failed: %v\n%s", err, string(out))
 	}
 
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	stateDir := filepath.Join(homeDir, ".wardcage")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
+	t.Setenv("WARDCAGE_CONFIG", "")
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
-	// 1. In-process --version reports 0.2.1
+	// 1. In-process --version reports 0.3.0
 	for _, args := range [][]string{{"--version"}, {"version"}, {"-v"}} {
 		var out, errBuf bytes.Buffer
 		if code := run(args, nil, &out, &errBuf); code != 0 {
 			t.Fatalf("run(%v): exit=%d stderr=%q", args, code, errBuf.String())
 		}
-		if !strings.Contains(out.String(), "mcp-guard 0.2.1 ") {
-			t.Fatalf("run(%v): expected version 0.2.1, got %q", args, out.String())
+		if !strings.Contains(out.String(), "wardcage 0.3.0 ") {
+			t.Fatalf("run(%v): expected version 0.3.0, got %q", args, out.String())
 		}
 	}
 
@@ -80,19 +82,21 @@ func TestWave2VersionAndBilingualHelp(t *testing.T) {
 	if err := verCmd.Run(); err != nil {
 		t.Fatalf("compiled binary --version failed: %v stderr=%q", err, verErr.String())
 	}
-	if !strings.Contains(verOut.String(), "mcp-guard 0.2.1 ") {
-		t.Fatalf("compiled binary --version expected 0.2.1, got %q", verOut.String())
+	if !strings.Contains(verOut.String(), "wardcage 0.3.0 ") {
+		t.Fatalf("compiled binary --version expected 0.3.0, got %q", verOut.String())
 	}
 }
 
 func TestWave2ScanSARIFAndFailOnExitCodes(t *testing.T) {
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	stateDir := filepath.Join(homeDir, ".wardcage")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
+	t.Setenv("WARDCAGE_CONFIG", "")
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
 	// 1. Clean wrapped workspace: --fail-on high exits 0 with valid SARIF 2.1.0 and 0 results.
@@ -100,7 +104,7 @@ func TestWave2ScanSARIFAndFailOnExitCodes(t *testing.T) {
 	wrappedCfg := `{
   "mcpServers": {
     "fs_safe": {
-      "command": "mcp-guard",
+      "command": "wardcage",
       "args": ["wrap", "--server-id", "fs_safe", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "./work"]
     }
   }
@@ -140,7 +144,7 @@ func TestWave2ScanSARIFAndFailOnExitCodes(t *testing.T) {
 	if cleanSARIF.Version != "2.1.0" || !strings.Contains(cleanSARIF.Schema, "sarif-2.1.0.json") {
 		t.Fatalf("unexpected SARIF version/schema: %+v", cleanSARIF)
 	}
-	if len(cleanSARIF.Runs) != 1 || cleanSARIF.Runs[0].Tool.Driver.Name != "mcp-guard" || cleanSARIF.Runs[0].Tool.Driver.Version != "0.2.1" {
+	if len(cleanSARIF.Runs) != 1 || cleanSARIF.Runs[0].Tool.Driver.Name != "wardcage" || cleanSARIF.Runs[0].Tool.Driver.Version != "0.3.0" {
 		t.Fatalf("unexpected SARIF driver: %+v", cleanSARIF.Runs)
 	}
 	if len(cleanSARIF.Runs[0].Tool.Driver.Rules) < 4 || len(cleanSARIF.Runs[0].Results) != 0 {
@@ -233,15 +237,17 @@ func TestWave2WrapConfigAndUnwrapCLIRoundTrip(t *testing.T) {
 	homeDir := t.TempDir()
 	wsDir := t.TempDir()
 	backupDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	stateDir := filepath.Join(homeDir, ".wardcage")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
+	t.Setenv("WARDCAGE_CONFIG", "")
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
-	cfgPath := filepath.Join(wsDir, "mcp-guard.yaml")
+	cfgPath := filepath.Join(wsDir, "wardcage.yaml")
 	if err := os.WriteFile(cfgPath, []byte("version: 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +310,7 @@ args = [
 		"--workspace", wsDir,
 		"--home", homeDir,
 		"--config", cfgPath,
-		"--binary-path", "mcp-guard",
+		"--binary-path", "wardcage",
 		"--backup-dir", backupDir,
 		"--dry-run",
 	}, nil, &dryOut, &dryErr); c != 0 {
@@ -330,7 +336,7 @@ args = [
 		"--workspace", wsDir,
 		"--home", homeDir,
 		"--config", cfgPath,
-		"--binary-path", "mcp-guard",
+		"--binary-path", "wardcage",
 		"--backup-dir", backupDir,
 	}, nil, &wrapOut, &wrapErr); c != 0 {
 		t.Fatalf("wrap-config failed (%d): %s", c, wrapErr.String())
@@ -339,7 +345,7 @@ args = [
 		t.Fatalf("expected 3 backups in backupDir, got %d (err=%v)", len(entries), err)
 	}
 	wrappedCodex, _ := os.ReadFile(codexPath)
-	if !strings.Contains(string(wrappedCodex), `"mcp-guard"`) || !strings.Contains(string(wrappedCodex), `"--server-id"`) {
+	if !strings.Contains(string(wrappedCodex), `"wardcage"`) || !strings.Contains(string(wrappedCodex), `"--server-id"`) {
 		t.Fatalf("codex config was not wrapped:\n%s", string(wrappedCodex))
 	}
 
@@ -376,7 +382,7 @@ args = [
 		"wrap-config",
 		"--path", opencodePath,
 		"--config", cfgPath,
-		"--binary-path", "mcp-guard",
+		"--binary-path", "wardcage",
 		"--backup-dir", backupDir2,
 	}, nil, &wrapOut, &wrapErr); c != 0 {
 		t.Fatalf("wrap-config --path opencode failed (%d): %s", c, wrapErr.String())
@@ -405,15 +411,17 @@ args = [
 func TestWave2HookClaudeCodeAndCursorCLI(t *testing.T) {
 	homeDir := t.TempDir()
 	wsDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	stateDir := filepath.Join(homeDir, ".wardcage")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
+	t.Setenv("WARDCAGE_CONFIG", "")
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
-	cfgPath := filepath.Join(wsDir, "mcp-guard.yaml")
+	cfgPath := filepath.Join(wsDir, "wardcage.yaml")
 	cfgYAML := `version: 1
 security:
   default_action: deny
@@ -502,7 +510,7 @@ servers:
 	if code != 0 {
 		t.Fatalf("cursor afterMCPExecution failed: code=%d stderr=%q", code, errPost.String())
 	}
-	if strings.Contains(outPost.String(), "super_secret_hook_token_12345") || !strings.Contains(outPost.String(), "[REDACTED_BY_MCP_GUARD]") {
+	if strings.Contains(outPost.String(), "super_secret_hook_token_12345") || !strings.Contains(outPost.String(), "[REDACTED_BY_WARDCAGE]") {
 		t.Fatalf("cursor afterMCPExecution did not redact secret: %s", outPost.String())
 	}
 
@@ -531,12 +539,14 @@ servers:
 
 func TestWave2TrustDiffPreviewAndForcePromotion(t *testing.T) {
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	stateDir := filepath.Join(homeDir, ".wardcage")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
+	t.Setenv("WARDCAGE_CONFIG", "")
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
 	dbPath := filepath.Join(stateDir, "ledger.db")

@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-// Unified JSON-RPC 2.0 & MCP-Guard security error codes.
+// Unified JSON-RPC 2.0 & WardCage security error codes.
 const (
 	ErrInvalidRequest          = -32600 // ERR_INVALID_REQUEST
 	ErrFrameLimitExceeded      = -32002 // ERR_FRAME_LIMIT_EXCEEDED

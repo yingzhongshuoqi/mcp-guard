@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 var (
@@ -67,7 +67,7 @@ func FindRepoRoot() (string, error) {
 	}
 }
 
-// BuildCLI compiles ./cmd/mcp-guard once per test binary into a temporary directory
+// BuildCLI compiles ./cmd/wardcage once per test binary into a temporary directory
 // and returns the path to the compiled executable.
 func BuildCLI(t testing.TB) string {
 	t.Helper()
@@ -77,18 +77,18 @@ func BuildCLI(t testing.TB) string {
 			cliBuildErr = err
 			return
 		}
-		dir, err := os.MkdirTemp("", "mcp-guard-test-bin-*")
+		dir, err := os.MkdirTemp("", "wardcage-test-bin-*")
 		if err != nil {
 			cliBuildErr = err
 			return
 		}
-		binName := "mcp-guard"
+		binName := "wardcage"
 		if runtime.GOOS == "windows" {
 			binName += ".exe"
 		}
 		outPath := filepath.Join(dir, binName)
 
-		cmd := exec.Command("go", "build", "-o", outPath, "./cmd/mcp-guard")
+		cmd := exec.Command("go", "build", "-o", outPath, "./cmd/wardcage")
 		ConfigureNoWindowCmd(cmd)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -97,7 +97,7 @@ func BuildCLI(t testing.TB) string {
 		cmd.Stderr = &out
 		if err := cmd.Run(); err != nil {
 			_ = os.RemoveAll(dir)
-			cliBuildErr = fmt.Errorf("go build ./cmd/mcp-guard failed: %v\n%s", err, out.String())
+			cliBuildErr = fmt.Errorf("go build ./cmd/wardcage failed: %v\n%s", err, out.String())
 			return
 		}
 		cliBinDir = dir
@@ -121,7 +121,7 @@ func CleanupBuiltCLI() {
 // WriteYAMLConfig writes YAML configuration into an isolated t.TempDir() file.
 func WriteYAMLConfig(t testing.TB, yamlContent string) string {
 	t.Helper()
-	cfgPath := filepath.Join(t.TempDir(), "mcp-guard.yaml")
+	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
 	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
 		t.Fatalf("WriteYAMLConfig: %v", err)
 	}
@@ -169,7 +169,7 @@ func ExtractTokenFromLaunchURL(t testing.TB, launchURL string) (baseURL, token s
 	return baseURL, token
 }
 
-// StartDaemonCLI starts the compiled `mcp-guard daemon` binary as an external process,
+// StartDaemonCLI starts the compiled `wardcage daemon` binary as an external process,
 // waits for IPC readiness, retrieves the UI launch URL (baseURL + token), and returns
 // a stop function registered in t.Cleanup.
 func StartDaemonCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs ...string) (baseURL, token string, stop func()) {
@@ -232,7 +232,7 @@ func StartDaemonCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs .
 	return "", "", stop
 }
 
-// StartProxyCLI starts the compiled `mcp-guard proxy` binary on 127.0.0.1:0 and
+// StartProxyCLI starts the compiled `wardcage proxy` binary on 127.0.0.1:0 and
 // returns its HTTP base URL and stop function.
 func StartProxyCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs ...string) (baseURL string, stop func()) {
 	t.Helper()
@@ -265,7 +265,7 @@ func StartProxyCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs ..
 	}
 	t.Cleanup(stop)
 
-	const prefix = "mcp-guard proxy listening on "
+	const prefix = "wardcage proxy listening on "
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		s := errBuf.String()
@@ -284,7 +284,7 @@ func StartProxyCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs ..
 	return "", stop
 }
 
-// WrapSession manages an active `mcp-guard wrap` CLI subprocess over stdin/stdout pipes.
+// WrapSession manages an active `wardcage wrap` CLI subprocess over stdin/stdout pipes.
 type WrapSession struct {
 	Cmd    *exec.Cmd
 	Stdin  io.WriteCloser
@@ -297,7 +297,7 @@ type WrapSession struct {
 	waitErr   error
 }
 
-// StartWrapCLI launches the compiled `mcp-guard wrap` binary with the specified
+// StartWrapCLI launches the compiled `wardcage wrap` binary with the specified
 // wrap arguments and child environment variables.
 func StartWrapCLI(t testing.TB, binPath string, wrapArgs []string, extraEnv []string) *WrapSession {
 	t.Helper()

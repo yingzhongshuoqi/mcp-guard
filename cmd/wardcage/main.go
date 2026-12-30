@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -22,22 +23,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/initgen"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
+	"github.com/yingzhongshuoqi/wardcage/internal/initgen"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
-var version = "0.2.1"
+var version = "0.3.0"
 
 // Injectable hooks for Windows Explorer double-click UX (overridden only in unit tests).
 var (
@@ -48,7 +49,13 @@ var (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	argv0 := ""
+	if len(os.Args) > 0 {
+		argv0 = os.Args[0]
+	}
+	os.Exit(runWithArgv0(ctx, argv0, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -58,6 +65,31 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runWithArgv0(ctx, "wardcage", args, stdin, stdout, stderr)
+}
+
+func isLegacyArgv0(argv0 string) bool {
+	trimmed := strings.TrimSpace(argv0)
+	if trimmed == "" {
+		return false
+	}
+	base := path.Base(strings.ReplaceAll(trimmed, `\`, "/"))
+	base = strings.TrimSuffix(strings.ToLower(base), ".exe")
+	return base == "mcp-guard"
+}
+
+func resolveArgv0WarningLang(args []string) i18n.Lang {
+	langFlag, _, err := extractLeadingLangFlag(args)
+	if err == nil && strings.TrimSpace(langFlag) != "" {
+		if lang, lerr := i18n.Resolve(langFlag); lerr == nil {
+			return lang
+		}
+	}
+	lang, _ := i18n.Resolve("")
+	return lang
+}
+
+func runWithArgv0(ctx context.Context, argv0 string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -71,6 +103,23 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		stdin = strings.NewReader("")
 	}
 
+	if len(args) > 0 && args[0] == "__sandbox-shim" && !sandbox.IsTestBinary() {
+		if err := sandbox.RunSelfLayer2Shim(args[1:]); err != nil {
+			fmt.Fprintf(stderr, "wardcage __sandbox-shim: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if isLegacyArgv0(argv0) {
+		warnLang := resolveArgv0WarningLang(args)
+		if warnLang == i18n.ZH {
+			fmt.Fprintln(stderr, `[wardcage] 提示：二进制别名 "mcp-guard" 已弃用，将在两个次版本后移除；请尽快改用 "wardcage"。`)
+		} else {
+			fmt.Fprintln(stderr, `[wardcage] deprecation warning: "mcp-guard" alias is deprecated and will be removed in 2 minor versions; please switch to "wardcage".`)
+		}
+	}
+
 	if len(args) == 0 {
 		lang, _ := i18n.Resolve("")
 		if detectExplorerDoubleClickFn() {
@@ -80,22 +129,19 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return 2
 	}
 
-	if args[0] == "__sandbox-shim" && !sandbox.IsTestBinary() {
-		if err := sandbox.RunSelfLayer2Shim(args[1:]); err != nil {
-			fmt.Fprintf(stderr, "mcp-guard __sandbox-shim: %v\n", err)
-			return 1
-		}
-		return 0
-	}
-
 	globalLangFlag, filteredArgs, langErr := extractLeadingLangFlag(args)
 	if langErr != nil {
-		fmt.Fprintf(stderr, "mcp-guard: %v\n", langErr)
+		fmt.Fprintf(stderr, "wardcage: %v\n", langErr)
 		return 2
+	}
+	if strings.TrimSpace(globalLangFlag) == "" {
+		if _, usedLegacyLang := protocol.GetenvCompat(i18n.EnvLang, i18n.LegacyEnvLang); usedLegacyLang {
+			fmt.Fprintln(stderr, "[wardcage] deprecation warning: MCP_GUARD_LANG is deprecated; please switch to WARDCAGE_LANG.")
+		}
 	}
 	lang, err := i18n.Resolve(globalLangFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage: %v\n", err)
 		return 2
 	}
 
@@ -111,13 +157,13 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	case "help", "--help", "-h":
 		helpLangFlag, helpRest, herr := extractHelpLangFlag(rest)
 		if herr != nil {
-			fmt.Fprintf(stderr, "mcp-guard help: %v\n", herr)
+			fmt.Fprintf(stderr, "wardcage help: %v\n", herr)
 			return 2
 		}
 		if helpLangFlag != "" {
 			lang, err = i18n.Resolve(helpLangFlag)
 			if err != nil {
-				fmt.Fprintf(stderr, "mcp-guard help: %v\n", err)
+				fmt.Fprintf(stderr, "wardcage help: %v\n", err)
 				return 2
 			}
 			globalLangFlag = helpLangFlag
@@ -132,14 +178,14 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		if len(rest) > 0 {
 			for _, a := range rest {
 				if a == "-h" || a == "--help" {
-					fmt.Fprintln(stdout, "Usage: mcp-guard version")
+					fmt.Fprintln(stdout, "Usage: wardcage version")
 					return 0
 				}
 			}
-			fmt.Fprintf(stderr, "mcp-guard version: unexpected arguments: %s\n", strings.Join(rest, " "))
+			fmt.Fprintf(stderr, "wardcage version: unexpected arguments: %s\n", strings.Join(rest, " "))
 			return 2
 		}
-		fmt.Fprintf(stdout, "mcp-guard %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		fmt.Fprintf(stdout, "wardcage %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
 
 	case "init":
@@ -179,7 +225,7 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return runAudit(ctx, rest, stdout, stderr)
 
 	default:
-		fmt.Fprintf(stderr, "mcp-guard: unknown subcommand %q\n\n", cmd)
+		fmt.Fprintf(stderr, "wardcage: unknown subcommand %q\n\n", cmd)
 		printTopLevelUsage(stderr, lang)
 		return 2
 	}
@@ -233,7 +279,7 @@ func extractHelpLangFlag(args []string) (langFlag string, rest []string, err err
 func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout, stderr io.Writer) int {
 	switch sub {
 	case "version":
-		fmt.Fprintln(stdout, "Usage: mcp-guard version")
+		fmt.Fprintln(stdout, "Usage: wardcage version")
 		return 0
 	case "init":
 		return runInit([]string{"--help"}, globalLangFlag, stdout, stderr)
@@ -260,7 +306,7 @@ func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout
 	case "audit":
 		return runAudit(context.Background(), []string{"--help"}, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "mcp-guard help: unknown subcommand %q\n\n", sub)
+		fmt.Fprintf(stderr, "wardcage help: unknown subcommand %q\n\n", sub)
 		printTopLevelUsage(stderr, lang)
 		return 2
 	}
@@ -268,13 +314,13 @@ func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout
 
 func printTopLevelUsage(w io.Writer, lang i18n.Lang) {
 	if lang == i18n.ZH {
-		fmt.Fprint(w, `mcp-guard - 面向 AI Coding Agent 的零信任 MCP 安全网关与代理
+		fmt.Fprint(w, `wardcage - 面向 AI Coding Agent 的零信任 MCP 安全网关与代理
 
 用法 (Usage):
-  mcp-guard [--lang zh|en] <command> [flags]
+  wardcage [--lang zh|en] <command> [flags]
 
 命令 (Commands):
-  init         生成零信任入门配置 mcp-guard.yaml 及客户端接入片段（不修改本机配置）
+  init         生成零信任入门配置 wardcage.yaml 及客户端接入片段（不修改本机配置）
   version      输出版本号与运行平台信息
   daemon       启动控制面守护进程与防 CSRF HTTP 控制台
   wrap         零侵入包装本地 STDIO MCP Server
@@ -290,20 +336,20 @@ func printTopLevelUsage(w io.Writer, lang i18n.Lang) {
   help         查看指定子命令帮助
 
 全局参数 (Global Flags):
-  --lang zh|en   指定输出语言（默认读取 MCP_GUARD_LANG 或系统语言）
+  --lang zh|en   指定输出语言（默认读取 WARDCAGE_LANG 或系统语言）
 
-运行 "mcp-guard <command> --help" 查看子命令详细参数。
+运行 "wardcage <command> --help" 查看子命令详细参数。
 `)
 		return
 	}
 
-	fmt.Fprint(w, `mcp-guard - Zero-trust MCP security gateway and proxy
+	fmt.Fprint(w, `wardcage - Zero-trust MCP security gateway and proxy
 
 Usage:
-  mcp-guard [--lang zh|en] <command> [flags]
+  wardcage [--lang zh|en] <command> [flags]
 
 Commands:
-  init         Generate a starter mcp-guard.yaml and client integration snippets
+  init         Generate a starter wardcage.yaml and client integration snippets
   version      Print version and runtime information
   daemon       Run the control-plane daemon and anti-CSRF HTTP server
   wrap         Wrap a local STDIO MCP server over zero-trust stdio proxy
@@ -319,35 +365,35 @@ Commands:
   help         Show help for a subcommand
 
 Global Flags:
-  --lang zh|en   Display language (defaults to MCP_GUARD_LANG or OS locale)
+  --lang zh|en   Display language (defaults to WARDCAGE_LANG or OS locale)
 
-Run "mcp-guard <command> --help" for subcommand flags.
+Run "wardcage <command> --help" for subcommand flags.
 `)
 }
 
 func runExplorerDoubleClick(ctx context.Context, lang i18n.Lang, stdin io.Reader, stdout, stderr io.Writer) int {
 	if lang == i18n.ZH {
 		fmt.Fprintf(stdout, `====================================================================
-  MCP-Guard v%s - 零信任 MCP 安全网关
+  WardCage v%s - 零信任 MCP 安全网关
 ====================================================================
-提示：MCP-Guard 是命令行工具，推荐在终端（PowerShell / Terminal）中使用。
+提示：WardCage 是命令行工具，推荐在终端（PowerShell / Terminal）中使用。
 
 30 秒快速上手命令：
-  1. 生成配置与客户端片段：mcp-guard init --preset filesystem,git
-  2. 只读体检现有配置：    mcp-guard scan --format terminal
-  3. 打开本地 HITL 控制台：mcp-guard ui --open
+  1. 生成配置与客户端片段：wardcage init --preset filesystem,git
+  2. 只读体检现有配置：    wardcage scan --format terminal
+  3. 打开本地 HITL 控制台：wardcage ui --open
 
 `, version)
 	} else {
 		fmt.Fprintf(stdout, `====================================================================
-  MCP-Guard v%s - Zero-Trust MCP Security Gateway
+  WardCage v%s - Zero-Trust MCP Security Gateway
 ====================================================================
-Note: MCP-Guard is a CLI tool designed to run from a terminal (PowerShell / Terminal).
+Note: WardCage is a CLI tool designed to run from a terminal (PowerShell / Terminal).
 
 30-second quickstart commands:
-  1. Generate starter config & snippets: mcp-guard init --preset filesystem,git
-  2. Run read-only config audit:         mcp-guard scan --format terminal
-  3. Open local HITL Web Console:        mcp-guard ui --open
+  1. Generate starter config & snippets: wardcage init --preset filesystem,git
+  2. Run read-only config audit:         wardcage scan --format terminal
+  3. Open local HITL Web Console:        wardcage ui --open
 
 `, version)
 	}
@@ -360,22 +406,22 @@ Note: MCP-Guard is a CLI tool designed to run from a terminal (PowerShell / Term
 	if err == nil && strings.TrimSpace(launchURL) != "" {
 		if berr := openBrowserFn(launchURL); berr != nil {
 			if lang == i18n.ZH {
-				fmt.Fprintf(stdout, "无法自动拉起默认浏览器（%v），请手动复制以下地址访问控制台（后台守护进程可通过 `mcp-guard kill` 停止）：\n  %s\n\n", berr, launchURL)
+				fmt.Fprintf(stdout, "无法自动拉起默认浏览器（%v），请手动复制以下地址访问控制台（后台守护进程可通过 `wardcage kill` 停止）：\n  %s\n\n", berr, launchURL)
 			} else {
-				fmt.Fprintf(stdout, "Could not launch the default browser (%v). Open the console URL manually (run `mcp-guard kill` anytime to stop the background daemon):\n  %s\n\n", berr, launchURL)
+				fmt.Fprintf(stdout, "Could not launch the default browser (%v). Open the console URL manually (run `wardcage kill` anytime to stop the background daemon):\n  %s\n\n", berr, launchURL)
 			}
 		} else {
 			if lang == i18n.ZH {
-				fmt.Fprintf(stdout, "已在默认浏览器打开本地 Web 控制台（后台守护进程将保持运行，随时可执行 `mcp-guard kill` 停止）：\n  %s\n\n", launchURL)
+				fmt.Fprintf(stdout, "已在默认浏览器打开本地 Web 控制台（后台守护进程将保持运行，随时可执行 `wardcage kill` 停止）：\n  %s\n\n", launchURL)
 			} else {
-				fmt.Fprintf(stdout, "Opened the local Web Console in your default browser (the background daemon stays running; run `mcp-guard kill` anytime to stop it):\n  %s\n\n", launchURL)
+				fmt.Fprintf(stdout, "Opened the local Web Console in your default browser (the background daemon stays running; run `wardcage kill` anytime to stop it):\n  %s\n\n", launchURL)
 			}
 		}
 	} else if err != nil {
 		if lang == i18n.ZH {
-			fmt.Fprintf(stdout, "未能自动启动本地控制台（%v）。请在终端运行：\n  mcp-guard daemon\n  mcp-guard ui --open\n\n", err)
+			fmt.Fprintf(stdout, "未能自动启动本地控制台（%v）。请在终端运行：\n  wardcage daemon\n  wardcage ui --open\n\n", err)
 		} else {
-			fmt.Fprintf(stdout, "Could not auto-start the local Web Console (%v). Run in a terminal:\n  mcp-guard daemon\n  mcp-guard ui --open\n\n", err)
+			fmt.Fprintf(stdout, "Could not auto-start the local Web Console (%v). Run in a terminal:\n  wardcage daemon\n  wardcage ui --open\n\n", err)
 		}
 	}
 
@@ -501,31 +547,36 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		listenFlag     string
 		writeTokenFile bool
 	)
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&listenFlag, "listen", "", "HTTP listen address (default from config or 127.0.0.1:8787)")
 	fs.BoolVar(&writeTokenFile, "write-token-file", false, "Write control token to <state-dir>/control.token (0600)")
 
-	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard daemon [flags]", stdout, stderr)
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage daemon [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard daemon: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage daemon: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
-	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
+	tracker := newCompatNoticeTracker(stderr)
+	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
 	}
 	if resolvedCfgPath != "" {
-		fmt.Fprintf(stderr, "mcp-guard daemon: loaded config %s\n", resolvedCfgPath)
+		fmt.Fprintf(stderr, "wardcage daemon: loaded config %s\n", resolvedCfgPath)
 	}
 
 	if visited["listen"] {
 		cfg.Daemon.Listen = listenFlag
+	}
+	if err := applyDaemonEnvOverrides(cfg, visited["listen"], tracker); err != nil {
+		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
+		return 1
 	}
 	if visited["write-token-file"] {
 		cfg.Daemon.WriteTokenFile = writeTokenFile
@@ -533,13 +584,13 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	classifierHook, err := buildClassifierHook(cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
 	}
 
@@ -574,21 +625,21 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		MCPHandler:     mcpHandler,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
 	}
 	dPtr.Store(d)
 
 	if err := d.Start(ctx); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
 	}
 
-	fmt.Fprintf(stderr, "mcp-guard daemon listening ipc=%s http=%s\n", d.Addr(), d.HTTPAddr())
+	fmt.Fprintf(stderr, "wardcage daemon listening ipc=%s http=%s\n", d.Addr(), d.HTTPAddr())
 
 	<-ctx.Done()
 	if err := d.Close(); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard daemon: close error: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage daemon: close error: %v\n", err)
 		return 1
 	}
 	return 0
@@ -607,28 +658,28 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		standalone    bool
 	)
 	fs.StringVar(&serverID, "server-id", "", "Configured server identifier")
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
-	fs.StringVar(&sessionKey, "session-key", "", "Explicit session key (defaults to MCP_GUARD_SESSION_KEY)")
+	fs.StringVar(&sessionKey, "session-key", "", "Explicit session key (defaults to WARDCAGE_SESSION_KEY)")
 	fs.StringVar(&workspaceRoot, "workspace-root", "", "Workspace root used for deterministic session ID derivation")
 	fs.StringVar(&passEnvFlag, "pass-env", "", "Comma-separated host environment variable names to pass through")
 	fs.BoolVar(&strictDaemon, "strict-daemon", false, "Fail closed (-32020) when daemon control plane is unavailable")
 	fs.BoolVar(&standalone, "standalone", false, "Run isolated without connecting to daemon control plane")
 
-	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard wrap [flags] -- <command> [args...]", stdout, stderr)
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage wrap [flags] -- <command> [args...]", stdout, stderr)
 	if !ok {
 		return code
 	}
 
 	if visited["strict-daemon"] && strictDaemon && standalone {
-		fmt.Fprintln(stderr, "mcp-guard wrap: --strict-daemon and --standalone cannot both be enabled")
+		fmt.Fprintln(stderr, "wardcage wrap: --strict-daemon and --standalone cannot both be enabled")
 		return 2
 	}
 
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(stderr, "mcp-guard wrap: missing target command after --")
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard wrap [flags] -- <command> [args...]", fs))
+		fmt.Fprintln(stderr, "wardcage wrap: missing target command after --")
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage wrap [flags] -- <command> [args...]", fs))
 		return 2
 	}
 
@@ -637,28 +688,33 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		debug.SetGCPercent(20)
 	}
 
-	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
+	tracker := newCompatNoticeTracker(stderr)
+	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage wrap: %v\n", err)
 		return 1
 	}
 	if resolvedCfgPath != "" {
-		fmt.Fprintf(stderr, "mcp-guard wrap: loaded config %s\n", resolvedCfgPath)
+		fmt.Fprintf(stderr, "wardcage wrap: loaded config %s\n", resolvedCfgPath)
 	}
 
 	classifierHook, err := buildClassifierHook(cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage wrap: %v\n", err)
 		return 1
 	}
 
 	if sessionKey == "" {
-		sessionKey = os.Getenv("MCP_GUARD_SESSION_KEY")
+		var usedLegacy bool
+		sessionKey, usedLegacy = protocol.GetenvCompat("WARDCAGE_SESSION_KEY", "MCP_GUARD_SESSION_KEY")
+		if usedLegacy {
+			tracker.warnf("[wardcage] deprecation warning: MCP_GUARD_SESSION_KEY is deprecated; please switch to WARDCAGE_SESSION_KEY.\n")
+		}
 	}
 
-	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage wrap: %v\n", err)
 		return 1
 	}
 
@@ -701,7 +757,7 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 
 	if err := proxy.RunStdio(ctx, opts); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage wrap: %v\n", err)
 		return 1
 	}
 	return 0
@@ -716,37 +772,43 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		strictDaemon bool
 		standalone   bool
 	)
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&listenFlag, "listen", "", "HTTP listen address (default from config or 127.0.0.1:8787)")
 	fs.BoolVar(&strictDaemon, "strict-daemon", false, "Fail closed (-32020) when daemon control plane is unavailable")
 	fs.BoolVar(&standalone, "standalone", false, "Run standalone without connecting to daemon control plane")
 
-	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard proxy [flags]", stdout, stderr)
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage proxy [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard proxy: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage proxy: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 	if visited["strict-daemon"] && strictDaemon && standalone {
-		fmt.Fprintln(stderr, "mcp-guard proxy: --strict-daemon and --standalone cannot both be enabled")
+		fmt.Fprintln(stderr, "wardcage proxy: --strict-daemon and --standalone cannot both be enabled")
 		return 2
 	}
 
-	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
+	tracker := newCompatNoticeTracker(stderr)
+	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 		return 1
 	}
 	if resolvedCfgPath != "" {
-		fmt.Fprintf(stderr, "mcp-guard proxy: loaded config %s\n", resolvedCfgPath)
+		fmt.Fprintf(stderr, "wardcage proxy: loaded config %s\n", resolvedCfgPath)
+	}
+
+	if err := applyDaemonEnvOverrides(cfg, visited["listen"], tracker); err != nil {
+		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
+		return 1
 	}
 
 	classifierHook, err := buildClassifierHook(cfg)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 		return 1
 	}
 
@@ -758,9 +820,9 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		effectiveStrict = false
 	}
 
-	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 		return 1
 	}
 
@@ -774,7 +836,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard proxy: listen %q: %v\n", listenAddr, err)
+		fmt.Fprintf(stderr, "wardcage proxy: listen %q: %v\n", listenAddr, err)
 		return 1
 	}
 	defer func() { _ = ln.Close() }()
@@ -907,7 +969,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		serveErrCh <- err
 	}()
 
-	fmt.Fprintf(stderr, "mcp-guard proxy listening on %s\n", ln.Addr().String())
+	fmt.Fprintf(stderr, "wardcage proxy listening on %s\n", ln.Addr().String())
 
 	select {
 	case <-ctx.Done():
@@ -915,14 +977,14 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		_ = srv.Shutdown(shutCtx)
 		cancel()
 		if err := <-serveErrCh; err != nil {
-			fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case err := <-serveErrCh:
 		if err != nil {
-			fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 			return 1
 		}
 		return 0
@@ -936,28 +998,29 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		stateDirFlag string
 		openBrowser  bool
 	)
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.BoolVar(&openBrowser, "open", false, "Open the launch URL in the default browser")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard ui [flags]", stdout, stderr)
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage ui [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard ui: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage ui: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
-	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
+	tracker := newCompatNoticeTracker(stderr)
+	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard ui: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage ui: %v\n", err)
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard ui: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage ui: %v\n", err)
 		return 1
 	}
 
@@ -966,14 +1029,14 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	client, err := ipc.Dial(dialCtx, stateDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard ui: connect daemon: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage ui: connect daemon: %v\n", err)
 		return 1
 	}
 	defer func() { _ = client.Close() }()
 
 	launchURL, err := client.GetUILaunchURL(dialCtx)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard ui: get launch url: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage ui: get launch url: %v\n", err)
 		return 1
 	}
 
@@ -981,7 +1044,7 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	if openBrowser {
 		if err := openURLInBrowser(launchURL); err != nil {
-			fmt.Fprintf(stderr, "mcp-guard ui: warning: failed to launch browser: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage ui: warning: failed to launch browser: %v\n", err)
 		}
 	}
 	return 0
@@ -993,27 +1056,28 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		configPath   string
 		stateDirFlag string
 	)
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard kill [flags]", stdout, stderr)
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage kill [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard kill: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage kill: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
-	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
+	tracker := newCompatNoticeTracker(stderr)
+	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard kill: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage kill: %v\n", err)
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard kill: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage kill: %v\n", err)
 		return 1
 	}
 
@@ -1022,14 +1086,14 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	client, err := ipc.Dial(dialCtx, stateDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard kill: connect daemon: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage kill: connect daemon: %v\n", err)
 		return 1
 	}
 	defer func() { _ = client.Close() }()
 
 	resp, err := client.KillAll(dialCtx)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard kill: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage kill: %v\n", err)
 		return 1
 	}
 
@@ -1043,7 +1107,7 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		TerminatedTrees: resp.TerminatedTrees,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard kill: marshal output: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage kill: marshal output: %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(stdout, string(out))
@@ -1064,45 +1128,46 @@ func runTrust(ctx context.Context, args []string, defaultLangFlag string, stdout
 	fs.BoolVar(&force, "force", false, "Force promotion of DRIFT_BLOCKED pins after inspection")
 	fs.BoolVar(&diffFlag, "diff", false, "Preview semantic diff for tool pins (read-only unless combined with --force)")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
-	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en (defaults to MCP_GUARD_LANG or OS locale)")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
+	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
 
 	flagArgs, positional := ReorderTrustArgsWithDiff(args)
-	_, code, ok := parseSubcommandFlags(fs, flagArgs, "Usage: mcp-guard trust [--diff] <server_id> [flags]", stdout, stderr)
+	_, code, ok := parseSubcommandFlags(fs, flagArgs, "Usage: wardcage trust [--diff] <server_id> [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 
 	lang, lerr := i18n.Resolve(langFlag)
 	if lerr != nil {
-		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", lerr)
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard trust [--diff] <server_id> [flags]", fs))
+		fmt.Fprintf(stderr, "wardcage trust: %v\n", lerr)
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage trust [--diff] <server_id> [flags]", fs))
 		return 2
 	}
 
 	allPositional := append(positional, fs.Args()...)
 	if len(allPositional) != 1 || strings.TrimSpace(allPositional[0]) == "" {
 		if len(allPositional) == 0 {
-			fmt.Fprintln(stderr, "mcp-guard trust: missing required <server_id>")
+			fmt.Fprintln(stderr, "wardcage trust: missing required <server_id>")
 		} else {
-			fmt.Fprintf(stderr, "mcp-guard trust: expected exactly 1 <server_id>, got %d (%s)\n", len(allPositional), strings.Join(allPositional, " "))
+			fmt.Fprintf(stderr, "wardcage trust: expected exactly 1 <server_id>, got %d (%s)\n", len(allPositional), strings.Join(allPositional, " "))
 		}
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard trust [--diff] <server_id> [flags]", fs))
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage trust [--diff] <server_id> [flags]", fs))
 		return 2
 	}
 
 	serverID := strings.TrimSpace(allPositional[0])
 	toolName = strings.TrimSpace(toolName)
 
-	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
+	tracker := newCompatNoticeTracker(stderr)
+	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 		return 1
 	}
 
@@ -1113,12 +1178,12 @@ func runTrust(ctx context.Context, args []string, defaultLangFlag string, stdout
 	updated, err := trustViaIPC(ctx, stateDir, serverID, toolName, force)
 	if err != nil {
 		if !errors.Is(err, ipc.ErrUnavailable) {
-			fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 			return 1
 		}
 		updated, err = trustWithLockAndOfflineFallback(ctx, cfg, stateDir, serverID, toolName, force)
 		if err != nil {
-			fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
+			fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 			return 1
 		}
 	}
@@ -1135,7 +1200,7 @@ func runTrust(ctx context.Context, args []string, defaultLangFlag string, stdout
 		Updated:  updated,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard trust: marshal output: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage trust: marshal output: %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(stdout, string(out))
@@ -1211,53 +1276,53 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 	fs.StringVar(&modeFlag, "mode", initgen.DefaultMode, "Starter security mode: strict or observe")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Workspace root path (default: current working directory)")
 	fs.StringVar(&outputFlag, "output", initgen.DefaultOutput, "Output YAML file path (refuses overwrite unless --force)")
-	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override mcp-guard executable path in generated client snippets")
+	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override wardcage executable path in generated client snippets")
 	fs.BoolVar(&stdoutFlag, "stdout", false, "Print generated YAML to stdout instead of writing a file")
 	fs.BoolVar(&forceFlag, "force", false, "Overwrite existing --output file")
 	fs.StringVar(&clientFlag, "client", initgen.DefaultClient, "Client integration snippets: claude, cursor, codex, all, or none")
-	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en (defaults to MCP_GUARD_LANG or OS locale)")
+	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard init [flags]", stdout, stderr)
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage init [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard init: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage init: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
 	lang, err := i18n.Resolve(langFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		fmt.Fprintf(stderr, "wardcage init: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage init [flags]", fs))
 		return 2
 	}
 
 	presets, err := initgen.ParsePresets(presetFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		fmt.Fprintf(stderr, "wardcage init: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage init [flags]", fs))
 		return 2
 	}
 
 	mode, err := initgen.NormalizeMode(modeFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		fmt.Fprintf(stderr, "wardcage init: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage init [flags]", fs))
 		return 2
 	}
 
 	client, err := initgen.NormalizeClient(clientFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		fmt.Fprintf(stderr, "wardcage init: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage init [flags]", fs))
 		return 2
 	}
 
 	outputPath := strings.TrimSpace(outputFlag)
 	if !stdoutFlag && outputPath == "" {
-		fmt.Fprintln(stderr, "mcp-guard init: --output path cannot be empty")
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		fmt.Fprintln(stderr, "wardcage init: --output path cannot be empty")
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage init [flags]", fs))
 		return 2
 	}
 
@@ -1290,7 +1355,7 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 		Lang:       string(lang),
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage init: %v\n", err)
 		return 2
 	}
 
@@ -1300,7 +1365,7 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 	}
 
 	if err := writeInitConfigFile(outputPath, []byte(res.YAML), forceFlag); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage init: %v\n", err)
 		return 1
 	}
 
@@ -1357,7 +1422,7 @@ func writeInitConfigFile(outputPath string, data []byte, force bool) error {
 		return nil
 	}
 
-	tmpFile, err := os.CreateTemp(parentDir, ".mcp-guard-init-*.yaml.tmp")
+	tmpFile, err := os.CreateTemp(parentDir, ".wardcage-init-*.yaml.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
@@ -1407,7 +1472,7 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			case "verify":
 				return runAuditVerify(ctx, []string{"--help"}, stdout, stderr)
 			default:
-				fmt.Fprintf(stderr, "mcp-guard audit help: unknown subcommand %q\n\n", rest[0])
+				fmt.Fprintf(stderr, "wardcage audit help: unknown subcommand %q\n\n", rest[0])
 				printAuditUsage(stderr)
 				return 2
 			}
@@ -1419,32 +1484,32 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	case "verify":
 		return runAuditVerify(ctx, rest, stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "mcp-guard audit: unknown subcommand %q\n\n", sub)
+		fmt.Fprintf(stderr, "wardcage audit: unknown subcommand %q\n\n", sub)
 		printAuditUsage(stderr)
 		return 2
 	}
 }
 
 func printAuditUsage(w io.Writer) {
-	fmt.Fprint(w, `Usage: mcp-guard audit <subcommand> [flags]
+	fmt.Fprint(w, `Usage: wardcage audit <subcommand> [flags]
 
 Subcommands:
   export    Stream the SQLite WAL audit ledger to a JSONL file
   verify    Verify hash-chain integrity of an audit SQLite DB or JSONL export
 
-Run "mcp-guard audit <subcommand> --help" for subcommand flags.
+Run "wardcage audit <subcommand> --help" for subcommand flags.
 `)
 }
 
-func resolveAuditDBPath(dbFlag, stateDirFlag, configPath string) (string, error) {
+func resolveAuditDBPath(dbFlag, stateDirFlag, configPath string, tracker *compatNoticeTracker) (string, error) {
 	if strings.TrimSpace(dbFlag) != "" {
 		return filepath.Clean(dbFlag), nil
 	}
-	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
+	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
 	if err != nil {
 		return "", err
 	}
-	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
+	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
 	if err != nil {
 		return "", err
 	}
@@ -1462,47 +1527,48 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs.StringVar(&jsonlPath, "jsonl", "", "Output JSONL file path (required)")
 	fs.StringVar(&dbPathFlag, "db", "", "Path to SQLite audit ledger database")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 
-	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard audit export --jsonl <path> [flags]", stdout, stderr)
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage audit export --jsonl <path> [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard audit export: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage audit export: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
 	jsonlPath = strings.TrimSpace(jsonlPath)
 	if jsonlPath == "" {
-		fmt.Fprintln(stderr, "mcp-guard audit export: missing required --jsonl <path>")
-		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard audit export --jsonl <path> [flags]", fs))
+		fmt.Fprintln(stderr, "wardcage audit export: missing required --jsonl <path>")
+		fmt.Fprint(stderr, formatUsage("Usage: wardcage audit export --jsonl <path> [flags]", fs))
 		return 2
 	}
 	jsonlPath = filepath.Clean(jsonlPath)
 
-	dbPath, err := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath)
+	tracker := newCompatNoticeTracker(stderr)
+	dbPath, err := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath, tracker)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: %v\n", err)
 		return 1
 	}
 
 	st, err := store.OpenReadOnly(dbPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: %v\n", err)
 		return 1
 	}
 	defer func() { _ = st.Close() }()
 
 	parentDir := filepath.Dir(jsonlPath)
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: create output dir: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: create output dir: %v\n", err)
 		return 1
 	}
 
 	tmpFile, err := os.CreateTemp(parentDir, ".audit-export-*.jsonl.tmp")
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: create temp file: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: create temp file: %v\n", err)
 		return 1
 	}
 	tmpPath := tmpFile.Name()
@@ -1515,30 +1581,30 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 	}()
 
 	if err := tmpFile.Chmod(0o600); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: chmod temp file: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: chmod temp file: %v\n", err)
 		return 1
 	}
 
 	bw := bufio.NewWriter(tmpFile)
 	res, err := store.ExportAuditJSONL(ctx, st, bw)
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: %v\n", err)
 		return 1
 	}
 	if err := bw.Flush(); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: flush output: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: flush output: %v\n", err)
 		return 1
 	}
 	if err := tmpFile.Close(); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: close temp file: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: close temp file: %v\n", err)
 		return 1
 	}
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: chmod temp file: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: chmod temp file: %v\n", err)
 		return 1
 	}
 	if err := os.Rename(tmpPath, jsonlPath); err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: rename output file: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: rename output file: %v\n", err)
 		return 1
 	}
 	committed = true
@@ -1553,7 +1619,7 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 		TailHash: res.TailHash,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit export: marshal summary: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit export: marshal summary: %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(stdout, string(out))
@@ -1571,30 +1637,31 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs.StringVar(&dbPathFlag, "db", "", "Path to SQLite audit ledger database")
 	fs.StringVar(&jsonlPath, "jsonl", "", "Path to exported audit JSONL file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
-	fs.StringVar(&configPath, "config", "", "Path to mcp-guard.yaml configuration file")
+	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 
-	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard audit verify [flags]", stdout, stderr)
+	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage audit verify [flags]", stdout, stderr)
 	if !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "mcp-guard audit verify: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage audit verify: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
 
 	if (visited["db"] && visited["jsonl"]) || (strings.TrimSpace(dbPathFlag) != "" && strings.TrimSpace(jsonlPath) != "") {
-		fmt.Fprintln(stderr, "mcp-guard audit verify: --db and --jsonl cannot be used together")
+		fmt.Fprintln(stderr, "wardcage audit verify: --db and --jsonl cannot be used together")
 		return 2
 	}
 	if visited["jsonl"] && strings.TrimSpace(jsonlPath) == "" {
-		fmt.Fprintln(stderr, "mcp-guard audit verify: --jsonl path cannot be empty")
+		fmt.Fprintln(stderr, "wardcage audit verify: --jsonl path cannot be empty")
 		return 2
 	}
 	if visited["db"] && strings.TrimSpace(dbPathFlag) == "" {
-		fmt.Fprintln(stderr, "mcp-guard audit verify: --db path cannot be empty")
+		fmt.Fprintln(stderr, "wardcage audit verify: --db path cannot be empty")
 		return 2
 	}
 
+	tracker := newCompatNoticeTracker(stderr)
 	var (
 		res store.AuditVerifyResult
 		err error
@@ -1602,20 +1669,20 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 	if strings.TrimSpace(jsonlPath) != "" {
 		f, oerr := os.Open(filepath.Clean(jsonlPath))
 		if oerr != nil {
-			fmt.Fprintf(stderr, "mcp-guard audit verify: %v\n", oerr)
+			fmt.Fprintf(stderr, "wardcage audit verify: %v\n", oerr)
 			return 1
 		}
 		defer func() { _ = f.Close() }()
 		res, err = store.VerifyAuditJSONL(f)
 	} else {
-		dbPath, derr := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath)
+		dbPath, derr := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath, tracker)
 		if derr != nil {
-			fmt.Fprintf(stderr, "mcp-guard audit verify: %v\n", derr)
+			fmt.Fprintf(stderr, "wardcage audit verify: %v\n", derr)
 			return 1
 		}
 		st, oerr := store.OpenReadOnly(dbPath)
 		if oerr != nil {
-			fmt.Fprintf(stderr, "mcp-guard audit verify: %v\n", oerr)
+			fmt.Fprintf(stderr, "wardcage audit verify: %v\n", oerr)
 			return 1
 		}
 		defer func() { _ = st.Close() }()
@@ -1623,7 +1690,7 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 
 	if err != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit verify: FAILED: %v\n", err)
+		fmt.Fprintf(stderr, "wardcage audit verify: FAILED: %v\n", err)
 		return 1
 	}
 
@@ -1641,7 +1708,7 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 		TailHash: res.TailHash,
 	})
 	if merr != nil {
-		fmt.Fprintf(stderr, "mcp-guard audit verify: marshal summary: %v\n", merr)
+		fmt.Fprintf(stderr, "wardcage audit verify: marshal summary: %v\n", merr)
 		return 1
 	}
 	fmt.Fprintln(stdout, string(out))
@@ -1838,7 +1905,7 @@ func parseSubcommandFlags(fs *flag.FlagSet, args []string, header string, stdout
 			fmt.Fprint(stdout, usage)
 			return nil, 0, false
 		}
-		fmt.Fprintf(stderr, "mcp-guard %s: %v\n\n%s", fs.Name(), err, usage)
+		fmt.Fprintf(stderr, "wardcage %s: %v\n\n%s", fs.Name(), err, usage)
 		return nil, 2, false
 	}
 
@@ -1866,7 +1933,52 @@ func formatUsage(header string, fs *flag.FlagSet) string {
 	return buf.String()
 }
 
+type compatNoticeTracker struct {
+	stderr           io.Writer
+	emittedStateHint bool
+	emittedStateEnv  bool
+}
+
+func newCompatNoticeTracker(stderr io.Writer) *compatNoticeTracker {
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	return &compatNoticeTracker{stderr: stderr}
+}
+
+func (t *compatNoticeTracker) warnf(format string, args ...any) {
+	if t == nil || t.stderr == nil {
+		return
+	}
+	fmt.Fprintf(t.stderr, format, args...)
+}
+
+func (t *compatNoticeTracker) resolveStateDir(override string) (string, error) {
+	if strings.TrimSpace(override) != "" {
+		return config.ResolveStateDir(override)
+	}
+	if t != nil && !t.emittedStateEnv {
+		if _, usedLegacyEnv := protocol.GetenvCompat(config.EnvStateDir, config.LegacyEnvStateDir); usedLegacyEnv {
+			t.emittedStateEnv = true
+			t.warnf("[wardcage] deprecation warning: MCP_GUARD_STATE_DIR is deprecated; please switch to WARDCAGE_STATE_DIR.\n")
+		}
+	}
+	dir, usedLegacyDir, hint, err := config.ResolveStateDirWithCompat("")
+	if err != nil {
+		return "", err
+	}
+	if t != nil && usedLegacyDir && hint != "" && !t.emittedStateHint {
+		t.emittedStateHint = true
+		t.warnf("%s\n", hint)
+	}
+	return dir, nil
+}
+
 func loadConfigOrDefault(configPath, stateDirFlag string) (*config.Config, string, error) {
+	return loadConfigOrDefaultWithTracker(configPath, stateDirFlag, nil)
+}
+
+func loadConfigOrDefaultWithTracker(configPath, stateDirFlag string, tracker *compatNoticeTracker) (*config.Config, string, error) {
 	if trimmed := strings.TrimSpace(configPath); trimmed != "" {
 		cfg, err := config.Load(trimmed)
 		if err != nil {
@@ -1875,7 +1987,10 @@ func loadConfigOrDefault(configPath, stateDirFlag string) (*config.Config, strin
 		return cfg, trimmed, nil
 	}
 
-	if envCfg := strings.TrimSpace(os.Getenv("MCP_GUARD_CONFIG")); envCfg != "" {
+	if envCfg, usedLegacyEnv := protocol.GetenvCompat("WARDCAGE_CONFIG", "MCP_GUARD_CONFIG"); strings.TrimSpace(envCfg) != "" {
+		if usedLegacyEnv {
+			tracker.warnf("[wardcage] deprecation warning: MCP_GUARD_CONFIG is deprecated; please switch to WARDCAGE_CONFIG.\n")
+		}
 		cfg, err := config.Load(envCfg)
 		if err != nil {
 			return nil, "", err
@@ -1883,27 +1998,96 @@ func loadConfigOrDefault(configPath, stateDirFlag string) (*config.Config, strin
 		return cfg, envCfg, nil
 	}
 
-	const cwdCfg = "mcp-guard.yaml"
-	if fi, err := os.Stat(cwdCfg); err == nil && fi.Mode().IsRegular() {
-		cfg, err := config.Load(cwdCfg)
-		if err != nil {
-			return nil, "", err
-		}
-		return cfg, cwdCfg, nil
+	cwdCandidates := []struct {
+		path   string
+		legacy bool
+		hint   string
+	}{
+		{path: "wardcage.yaml", legacy: false},
+		{path: ".wardcage.yaml", legacy: false},
+		{path: "mcp-guard.yaml", legacy: true, hint: "wardcage.yaml"},
+		{path: ".mcp-guard.yaml", legacy: true, hint: ".wardcage.yaml"},
 	}
-
-	if resolvedStateDir, err := config.ResolveStateDir(stateDirFlag); err == nil && strings.TrimSpace(resolvedStateDir) != "" {
-		stateCfg := filepath.Join(resolvedStateDir, "mcp-guard.yaml")
-		if fi, serr := os.Stat(stateCfg); serr == nil && fi.Mode().IsRegular() {
-			cfg, err := config.Load(stateCfg)
+	for _, cand := range cwdCandidates {
+		if fi, err := os.Stat(cand.path); err == nil && fi.Mode().IsRegular() {
+			if cand.legacy {
+				tracker.warnf("[wardcage] deprecation warning: legacy config file %q detected; please rename to %s.\n", cand.path, cand.hint)
+			}
+			cfg, err := config.Load(cand.path)
 			if err != nil {
 				return nil, "", err
 			}
-			return cfg, stateCfg, nil
+			return cfg, cand.path, nil
+		}
+	}
+
+	if resolvedStateDir, err := tracker.resolveStateDir(stateDirFlag); err == nil && strings.TrimSpace(resolvedStateDir) != "" {
+		primaryStateCfg := filepath.Join(resolvedStateDir, "wardcage.yaml")
+		if fi, serr := os.Stat(primaryStateCfg); serr == nil && fi.Mode().IsRegular() {
+			cfg, err := config.Load(primaryStateCfg)
+			if err != nil {
+				return nil, "", err
+			}
+			return cfg, primaryStateCfg, nil
+		}
+
+		legacyStateCfg := filepath.Join(resolvedStateDir, "mcp-guard.yaml")
+		if fi, serr := os.Stat(legacyStateCfg); serr == nil && fi.Mode().IsRegular() {
+			tracker.warnf("[wardcage] deprecation warning: legacy config file %q detected; please rename to wardcage.yaml.\n", legacyStateCfg)
+			cfg, err := config.Load(legacyStateCfg)
+			if err != nil {
+				return nil, "", err
+			}
+			return cfg, legacyStateCfg, nil
+		}
+
+		if home, herr := os.UserHomeDir(); herr == nil {
+			defaultPrimaryDir := filepath.Clean(filepath.Join(home, ".wardcage"))
+			if filepath.Clean(resolvedStateDir) == defaultPrimaryDir {
+				legacyHomeCfg := filepath.Join(home, ".mcp-guard", "mcp-guard.yaml")
+				if fi, serr := os.Stat(legacyHomeCfg); serr == nil && fi.Mode().IsRegular() {
+					tracker.warnf("[wardcage] deprecation warning: legacy config file %q detected; please migrate to %q.\n", legacyHomeCfg, filepath.Join(defaultPrimaryDir, "wardcage.yaml"))
+					cfg, err := config.Load(legacyHomeCfg)
+					if err != nil {
+						return nil, "", err
+					}
+					return cfg, legacyHomeCfg, nil
+				}
+			}
 		}
 	}
 
 	return config.DefaultConfig(), "", nil
+}
+
+func applyDaemonEnvOverrides(cfg *config.Config, listenVisited bool, tracker *compatNoticeTracker) error {
+	if cfg == nil {
+		return nil
+	}
+	if !listenVisited {
+		if envAddr, usedLegacy := protocol.GetenvCompat("WARDCAGE_DAEMON_ADDR", "MCP_GUARD_DAEMON_ADDR"); strings.TrimSpace(envAddr) != "" {
+			if usedLegacy {
+				tracker.warnf("[wardcage] deprecation warning: MCP_GUARD_DAEMON_ADDR is deprecated; please switch to WARDCAGE_DAEMON_ADDR.\n")
+			}
+			cfg.Daemon.Listen = strings.TrimSpace(envAddr)
+		}
+	}
+	if rawOrigins, usedLegacy := protocol.GetenvCompat("WARDCAGE_ALLOWED_ORIGINS", "MCP_GUARD_ALLOWED_ORIGINS"); strings.TrimSpace(rawOrigins) != "" {
+		if usedLegacy {
+			tracker.warnf("[wardcage] deprecation warning: MCP_GUARD_ALLOWED_ORIGINS is deprecated; please switch to WARDCAGE_ALLOWED_ORIGINS.\n")
+		}
+		parts := strings.Split(rawOrigins, ",")
+		parsed := make([]string, 0, len(parts))
+		for _, p := range parts {
+			origin := strings.TrimSpace(p)
+			if err := config.ValidateOriginEntry(origin); err != nil {
+				return fmt.Errorf("invalid WARDCAGE_ALLOWED_ORIGINS entry %q: %w", origin, err)
+			}
+			parsed = append(parsed, origin)
+		}
+		cfg.Daemon.AllowedOrigins = parsed
+	}
+	return nil
 }
 
 func extractExplicitListenPort(listenAddr string) string {
@@ -1956,13 +2140,17 @@ func mergePassthroughEnvNames(cfg *config.Config, serverID, passEnvFlag string) 
 }
 
 func resolveEffectiveStateDir(flagVal string, cfg *config.Config) (string, error) {
+	return resolveEffectiveStateDirWithTracker(flagVal, cfg, nil)
+}
+
+func resolveEffectiveStateDirWithTracker(flagVal string, cfg *config.Config, tracker *compatNoticeTracker) (string, error) {
 	if strings.TrimSpace(flagVal) != "" {
-		return config.ResolveStateDir(flagVal)
+		return tracker.resolveStateDir(flagVal)
 	}
 	if cfg != nil && strings.TrimSpace(cfg.Daemon.StateDir) != "" {
-		return config.ResolveStateDir(cfg.Daemon.StateDir)
+		return tracker.resolveStateDir(cfg.Daemon.StateDir)
 	}
-	return config.ResolveStateDir("")
+	return tracker.resolveStateDir("")
 }
 
 func openURLInBrowser(rawURL string) error {

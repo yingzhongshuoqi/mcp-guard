@@ -1,4 +1,4 @@
-module github.com/yingzhongshuoqi/mcp-guard
+module github.com/yingzhongshuoqi/wardcage
 
 go 1.23.0
 

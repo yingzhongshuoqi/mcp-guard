@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 )
 
 func TestInitCLIHelpAndTopLevelUsage(t *testing.T) {
@@ -40,7 +40,7 @@ func TestInitCLIGenerateWriteOverwriteAndForce(t *testing.T) {
 	if err := os.MkdirAll(wsDir, 0o755); err != nil {
 		t.Fatalf("mkdir workspace: %v", err)
 	}
-	outPath := filepath.Join(tmpDir, "nested", "mcp-guard.yaml")
+	outPath := filepath.Join(tmpDir, "nested", "wardcage.yaml")
 
 	// 1. Initial creation succeeds and passes config.Load() + policy.NewEngine().
 	var out, errBuf bytes.Buffer
@@ -62,10 +62,10 @@ func TestInitCLIGenerateWriteOverwriteAndForce(t *testing.T) {
 		"mcpServers",
 		"[mcp_servers.filesystem]",
 		"[mcp_servers.git]",
-		"mcp-guard trust filesystem",
-		"mcp-guard trust git",
-		"mcp-guard ui",
-		"mcp-guard scan",
+		"wardcage trust filesystem",
+		"wardcage trust git",
+		"wardcage ui",
+		"wardcage scan",
 	} {
 		if !strings.Contains(out.String(), needle) {
 			t.Fatalf("stdout missing %q:\n%s", needle, out.String())
@@ -193,7 +193,7 @@ func TestInitCLIStdoutAndClientNone(t *testing.T) {
 		t.Fatalf("--stdout must never touch --output file")
 	}
 
-	// Verify stdout alone is valid mcp-guard.yaml passing config.Load() + policy.NewEngine().
+	// Verify stdout alone is valid wardcage.yaml passing config.Load() + policy.NewEngine().
 	parsedPath := filepath.Join(tmpDir, "from-stdout.yaml")
 	if err := os.WriteFile(parsedPath, out.Bytes(), 0o600); err != nil {
 		t.Fatalf("write from-stdout.yaml: %v", err)
@@ -277,14 +277,14 @@ func TestCLIBilingualLangFlagAndEnv(t *testing.T) {
 		t.Fatalf("unexpected en usage:\n%s", enOut.String())
 	}
 
-	// 2. MCP_GUARD_LANG env controls default language, overridden by --lang.
-	t.Setenv("MCP_GUARD_LANG", "zh")
+	// 2. WARDCAGE_LANG env controls default language, overridden by --lang.
+	t.Setenv("WARDCAGE_LANG", "zh")
 	tmpDir := t.TempDir()
 
 	var initZHOut, initZHErr bytes.Buffer
 	zhYAMLPath := filepath.Join(tmpDir, "zh.yaml")
 	if code := run([]string{"init", "--workspace", "/workspace/demo", "--output", zhYAMLPath}, nil, &initZHOut, &initZHErr); code != 0 {
-		t.Fatalf("init with MCP_GUARD_LANG=zh failed: code=%d stderr=%q", code, initZHErr.String())
+		t.Fatalf("init with WARDCAGE_LANG=zh failed: code=%d stderr=%q", code, initZHErr.String())
 	}
 	if !strings.Contains(initZHOut.String(), "已生成配置文件") || !strings.Contains(initZHOut.String(), "后续 30 秒上手步骤") {
 		t.Fatalf("expected Chinese init output, got:\n%s", initZHOut.String())
@@ -331,9 +331,9 @@ func TestInitCLISubprocessNeverMutatesUserClientConfigs(t *testing.T) {
 
 	// Plant sentinel Claude / Cursor / Codex configs inside fakeHome.
 	clientFiles := map[string]string{
-		filepath.Join(fakeHome, ".claude.json"):           `{"mcpServers":{"existing":{"command":"node"}}}`,
-		filepath.Join(fakeHome, ".cursor", "mcp.json"):    `{"mcpServers":{"existing":{"command":"node"}}}`,
-		filepath.Join(fakeHome, ".codex", "config.toml"):  "[mcp_servers.existing]\ncommand = \"node\"\n",
+		filepath.Join(fakeHome, ".claude.json"):          `{"mcpServers":{"existing":{"command":"node"}}}`,
+		filepath.Join(fakeHome, ".cursor", "mcp.json"):   `{"mcpServers":{"existing":{"command":"node"}}}`,
+		filepath.Join(fakeHome, ".codex", "config.toml"): "[mcp_servers.existing]\ncommand = \"node\"\n",
 	}
 	for p, content := range clientFiles {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -348,7 +348,7 @@ func TestInitCLISubprocessNeverMutatesUserClientConfigs(t *testing.T) {
 	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv(envCLITestHelper, "cli-subprocess")
 
-	outPath := filepath.Join(workDir, "mcp-guard.yaml")
+	outPath := filepath.Join(workDir, "wardcage.yaml")
 	cmd := exec.Command(exe, "init", "--preset", "all", "--mode", "strict", "--output", outPath)
 	configureNoWindowCmd(cmd)
 	cmd.Dir = workDir
@@ -356,7 +356,7 @@ func TestInitCLISubprocessNeverMutatesUserClientConfigs(t *testing.T) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("subprocess mcp-guard init failed: %v\nstderr=%s", err, stderr.String())
+		t.Fatalf("subprocess wardcage init failed: %v\nstderr=%s", err, stderr.String())
 	}
 
 	cfg, err := config.Load(outPath)

@@ -64,7 +64,7 @@ func TestDoubleClickHappyPathBilingualAndCleanup(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("MCP_GUARD_LANG", tc.envLang)
+			t.Setenv("WARDCAGE_LANG", tc.envLang)
 
 			var (
 				openedURL string
@@ -108,7 +108,7 @@ func TestDoubleClickHappyPathBilingualAndCleanup(t *testing.T) {
 			}
 
 			got := out.String()
-			for _, needle := range []string{tc.wantBox, tc.wantPrompt, fakeURL, "mcp-guard init", "mcp-guard scan", "mcp-guard ui"} {
+			for _, needle := range []string{tc.wantBox, tc.wantPrompt, fakeURL, "wardcage init", "wardcage scan", "wardcage ui"} {
 				if !strings.Contains(got, needle) {
 					t.Fatalf("stdout missing %q:\n%s", needle, got)
 				}
@@ -119,7 +119,7 @@ func TestDoubleClickHappyPathBilingualAndCleanup(t *testing.T) {
 
 func TestDoubleClickFallbacksNeverCrash(t *testing.T) {
 	t.Run("browser launch error prints manual URL", func(t *testing.T) {
-		t.Setenv("MCP_GUARD_LANG", "en")
+		t.Setenv("WARDCAGE_LANG", "en")
 		const fakeURL = "http://127.0.0.1:8787/#token=fallback-token"
 		waited := false
 
@@ -148,7 +148,7 @@ func TestDoubleClickFallbacksNeverCrash(t *testing.T) {
 	})
 
 	t.Run("daemon unavailable prints terminal instructions", func(t *testing.T) {
-		t.Setenv("MCP_GUARD_LANG", "zh")
+		t.Setenv("WARDCAGE_LANG", "zh")
 		browserCalled := false
 		waited := false
 
@@ -177,14 +177,14 @@ func TestDoubleClickFallbacksNeverCrash(t *testing.T) {
 		if !waited {
 			t.Fatalf("expected waitEnterFn to be invoked")
 		}
-		if !strings.Contains(out.String(), "port busy") || !strings.Contains(out.String(), "mcp-guard daemon") {
+		if !strings.Contains(out.String(), "port busy") || !strings.Contains(out.String(), "wardcage daemon") {
 			t.Fatalf("expected fallback guidance, got:\n%s", out.String())
 		}
 	})
 }
 
 func TestNonDoubleClickPreservesNoArgsUsageExit2(t *testing.T) {
-	t.Setenv("MCP_GUARD_LANG", "en")
+	t.Setenv("WARDCAGE_LANG", "en")
 	withDoubleClickHooks(
 		t,
 		func() bool { return false },

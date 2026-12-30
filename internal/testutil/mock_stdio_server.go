@@ -19,9 +19,9 @@ import (
 
 const (
 	// EnvMockStdioHelper activates subprocess mode when RunTestMain is wired into TestMain.
-	EnvMockStdioHelper = "MCP_GUARD_TESTUTIL_STDIO_HELPER"
+	EnvMockStdioHelper = "WARDCAGE_TESTUTIL_STDIO_HELPER"
 	// EnvMockStdioOpts carries JSON-encoded MockStdioOptions to helper subprocesses.
-	EnvMockStdioOpts = "MCP_GUARD_TESTUTIL_STDIO_OPTS"
+	EnvMockStdioOpts = "WARDCAGE_TESTUTIL_STDIO_OPTS"
 )
 
 // MockStdioOptions configures the pure-Go STDIO mock MCP server.

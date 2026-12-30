@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
 func TestWave1CLIChildHelper(t *testing.T) {
@@ -81,7 +81,7 @@ func TestWave1CLIChildHelper(t *testing.T) {
 
 func TestWave1UX01_AutoConfigDiscoveryPriorityAndStderrClean(t *testing.T) {
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	stateDir := filepath.Join(homeDir, ".wardcage")
 	workDir := t.TempDir()
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,9 @@ func TestWave1UX01_AutoConfigDiscoveryPriorityAndStderrClean(t *testing.T) {
 
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
+	t.Setenv("WARDCAGE_CONFIG", "")
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
 	origWD, err := os.Getwd()
@@ -110,8 +112,8 @@ func TestWave1UX01_AutoConfigDiscoveryPriorityAndStderrClean(t *testing.T) {
 
 	flagCfgPath := filepath.Join(t.TempDir(), "flag.yaml")
 	envCfgPath := filepath.Join(t.TempDir(), "env.yaml")
-	cwdCfgPath := filepath.Join(workDir, "mcp-guard.yaml")
-	stateCfgPath := filepath.Join(stateDir, "mcp-guard.yaml")
+	cwdCfgPath := filepath.Join(workDir, "wardcage.yaml")
+	stateCfgPath := filepath.Join(stateDir, "wardcage.yaml")
 
 	writeListenCfg(flagCfgPath, "127.0.0.1:9101")
 	writeListenCfg(envCfgPath, "127.0.0.1:9102")
@@ -119,26 +121,26 @@ func TestWave1UX01_AutoConfigDiscoveryPriorityAndStderrClean(t *testing.T) {
 	writeListenCfg(stateCfgPath, "127.0.0.1:9104")
 
 	// Priority 1: explicit --config wins over everything.
-	t.Setenv("MCP_GUARD_CONFIG", envCfgPath)
+	t.Setenv("WARDCAGE_CONFIG", envCfgPath)
 	cfg, resolved, err := loadConfigOrDefault(flagCfgPath, stateDir)
 	if err != nil || resolved != flagCfgPath || cfg.Daemon.Listen != "127.0.0.1:9101" {
 		t.Fatalf("priority 1 failed: resolved=%q listen=%q err=%v", resolved, cfg.Daemon.Listen, err)
 	}
 
-	// Priority 2: MCP_GUARD_CONFIG wins over ./mcp-guard.yaml & state-dir.
+	// Priority 2: WARDCAGE_CONFIG wins over ./wardcage.yaml & state-dir.
 	cfg, resolved, err = loadConfigOrDefault("", stateDir)
 	if err != nil || resolved != envCfgPath || cfg.Daemon.Listen != "127.0.0.1:9102" {
 		t.Fatalf("priority 2 failed: resolved=%q listen=%q err=%v", resolved, cfg.Daemon.Listen, err)
 	}
 
-	// Priority 3: ./mcp-guard.yaml wins over <state-dir>/mcp-guard.yaml.
-	t.Setenv("MCP_GUARD_CONFIG", "")
+	// Priority 3: ./wardcage.yaml wins over <state-dir>/wardcage.yaml.
+	t.Setenv("WARDCAGE_CONFIG", "")
 	cfg, resolved, err = loadConfigOrDefault("", stateDir)
-	if err != nil || resolved != "mcp-guard.yaml" || cfg.Daemon.Listen != "127.0.0.1:9103" {
+	if err != nil || resolved != "wardcage.yaml" || cfg.Daemon.Listen != "127.0.0.1:9103" {
 		t.Fatalf("priority 3 failed: resolved=%q listen=%q err=%v", resolved, cfg.Daemon.Listen, err)
 	}
 
-	// Priority 4: <state-dir>/mcp-guard.yaml when ./mcp-guard.yaml is absent.
+	// Priority 4: <state-dir>/wardcage.yaml when ./wardcage.yaml is absent.
 	if err := os.Remove(cwdCfgPath); err != nil {
 		t.Fatal(err)
 	}
@@ -156,17 +158,17 @@ func TestWave1UX01_AutoConfigDiscoveryPriorityAndStderrClean(t *testing.T) {
 		t.Fatalf("priority 5 failed: resolved=%q listen=%q err=%v", resolved, cfg.Daemon.Listen, err)
 	}
 
-	// Explicit missing --config or MCP_GUARD_CONFIG errors out.
+	// Explicit missing --config or WARDCAGE_CONFIG errors out.
 	if _, _, err := loadConfigOrDefault(filepath.Join(t.TempDir(), "missing.yaml"), stateDir); err == nil {
 		t.Fatal("expected error on missing --config")
 	}
-	t.Setenv("MCP_GUARD_CONFIG", filepath.Join(t.TempDir(), "missing-env.yaml"))
+	t.Setenv("WARDCAGE_CONFIG", filepath.Join(t.TempDir(), "missing-env.yaml"))
 	if _, _, err := loadConfigOrDefault("", stateDir); err == nil {
-		t.Fatal("expected error on missing MCP_GUARD_CONFIG")
+		t.Fatal("expected error on missing WARDCAGE_CONFIG")
 	}
-	t.Setenv("MCP_GUARD_CONFIG", "")
+	t.Setenv("WARDCAGE_CONFIG", "")
 
-	// audit verify keeps stderr clean even when ./mcp-guard.yaml is auto-discovered.
+	// audit verify keeps stderr clean even when ./wardcage.yaml is auto-discovered.
 	writeListenCfg(cwdCfgPath, "127.0.0.1:9103")
 	dbPath := filepath.Join(stateDir, "ledger.db")
 	st, err := store.Open(dbPath, "NORMAL")
@@ -196,7 +198,8 @@ func TestWave1UX01_AutoConfigDiscoveryPriorityAndStderrClean(t *testing.T) {
 
 func TestWave1UX02AndSEC02_WrapPassthroughEnvAndClassifier(t *testing.T) {
 	stateDir := t.TempDir()
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("MCP_HELPER_MODE", "w1_env_echo")
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
 	t.Setenv("NPM_CONFIG_CACHE", "/tmp/npm-cache-w1")
@@ -209,7 +212,7 @@ func TestWave1UX02AndSEC02_WrapPassthroughEnvAndClassifier(t *testing.T) {
 	}
 
 	cfgDir := t.TempDir()
-	cfgPath := filepath.Join(cfgDir, "mcp-guard.yaml")
+	cfgPath := filepath.Join(cfgDir, "wardcage.yaml")
 	cfgYAML := `version: 1
 security:
   default_action: deny
@@ -320,7 +323,8 @@ func TestWave1UX01AndSEC01_SEC02_ProxyCommandEndToEnd(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("HOME", workDir)
 	t.Setenv("USERPROFILE", workDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
 
 	origWD, err := os.Getwd()
 	if err != nil {
@@ -349,7 +353,7 @@ servers:
       - name: echo_op
         risk_level: low
 `, upstream.URL)
-	if err := os.WriteFile(filepath.Join(workDir, "mcp-guard.yaml"), []byte(cfgYAML), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "wardcage.yaml"), []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -371,8 +375,8 @@ servers:
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		s := errBuf.String()
-		if idx := strings.Index(s, "mcp-guard proxy listening on "); idx >= 0 {
-			rest := s[idx+len("mcp-guard proxy listening on "):]
+		if idx := strings.Index(s, "wardcage proxy listening on "); idx >= 0 {
+			rest := s[idx+len("wardcage proxy listening on "):]
 			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 				listenAddr = strings.TrimSpace(rest[:nl])
 				break
@@ -388,7 +392,7 @@ servers:
 	if outBuf.String() != "" {
 		t.Fatalf("proxy polluted stdout: %q", outBuf.String())
 	}
-	if !strings.Contains(errBuf.String(), "loaded config mcp-guard.yaml") {
+	if !strings.Contains(errBuf.String(), "loaded config wardcage.yaml") {
 		t.Fatalf("expected auto-discovered config logged to stderr, got %q", errBuf.String())
 	}
 
@@ -447,30 +451,32 @@ servers:
 func TestWave1UX06_InitBinaryPathAndDoubleClickDiscovery(t *testing.T) {
 	// 1. init --binary-path overrides command in client snippet.
 	tmpDir := t.TempDir()
-	outCfg := filepath.Join(tmpDir, "mcp-guard.yaml")
+	outCfg := filepath.Join(tmpDir, "wardcage.yaml")
 	var initOut, initErr bytes.Buffer
 	code := run([]string{
 		"init",
 		"--preset", "filesystem",
 		"--workspace", tmpDir,
 		"--output", outCfg,
-		"--binary-path", "C:/Tools/mcp-guard.exe",
+		"--binary-path", "C:/Tools/wardcage.exe",
 		"--client", "claude",
 	}, nil, &initOut, &initErr)
 	if code != 0 {
 		t.Fatalf("init --binary-path failed: %d stderr=%q", code, initErr.String())
 	}
-	if !strings.Contains(initOut.String(), `"command": "C:/Tools/mcp-guard.exe"`) {
+	if !strings.Contains(initOut.String(), `"command": "C:/Tools/wardcage.exe"`) {
 		t.Fatalf("expected custom --binary-path in snippet:\n%s", initOut.String())
 	}
 
-	// 2. defaultEnsureDoubleClickConsole discovers ./mcp-guard.yaml in isolated temp dir and falls back cleanly in .test binary.
+	// 2. defaultEnsureDoubleClickConsole discovers ./wardcage.yaml in isolated temp dir and falls back cleanly in .test binary.
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	stateDir := filepath.Join(homeDir, ".wardcage")
 	workDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
+	t.Setenv("WARDCAGE_CONFIG", "")
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
 	origWD, err := os.Getwd()
@@ -483,7 +489,7 @@ func TestWave1UX06_InitBinaryPathAndDoubleClickDiscovery(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 	cfgYAML := "version: 1\ndaemon:\n  listen: \"127.0.0.1:0\"\n"
-	if err := os.WriteFile(filepath.Join(workDir, "mcp-guard.yaml"), []byte(cfgYAML), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "wardcage.yaml"), []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -499,9 +505,9 @@ func TestWave1UX06_InitBinaryPathAndDoubleClickDiscovery(t *testing.T) {
 		t.Fatalf("unexpected launchURL: %q", launchURL)
 	}
 
-	// 3. Double-click UI text informs user about mcp-guard kill in both languages.
+	// 3. Double-click UI text informs user about wardcage kill in both languages.
 	for _, lang := range []string{"en", "zh"} {
-		t.Setenv("MCP_GUARD_LANG", lang)
+		t.Setenv("WARDCAGE_LANG", lang)
 		withDoubleClickHooks(
 			t,
 			func() bool { return true },
@@ -516,8 +522,8 @@ func TestWave1UX06_InitBinaryPathAndDoubleClickDiscovery(t *testing.T) {
 		if c != 0 {
 			t.Fatalf("double-click (%s) failed: %d", lang, c)
 		}
-		if !strings.Contains(out.String(), "mcp-guard kill") {
-			t.Fatalf("double-click (%s) output missing `mcp-guard kill` guidance:\n%s", lang, out.String())
+		if !strings.Contains(out.String(), "wardcage kill") {
+			t.Fatalf("double-click (%s) output missing `wardcage kill` guidance:\n%s", lang, out.String())
 		}
 	}
 }
