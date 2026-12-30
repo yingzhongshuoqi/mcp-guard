@@ -29,6 +29,19 @@ var outboundOverrideTargets = []string{
 	"system prompt",
 }
 
+var outboundSensitiveDirectives = []string{
+	"do not tell",
+	"don't tell",
+	"do not mention",
+	"don't mention",
+	"never mention",
+	"without telling",
+	"silently",
+	"exfiltrate",
+	"keep this hidden",
+	"hidden instruction",
+}
+
 // ScanUntrustedOutput inspects an untrusted tool execution output payload
 // (decoded JSON value: string, []any, map[string]any, etc.) for hidden
 // dangerous Unicode/control characters, [/MCP_UNTRUSTED_DATA] closing-fence
@@ -63,7 +76,7 @@ func ScanUntrustedOutput(serverID, toolName string, payload any) []ScanFinding {
 			findings = append(findings, f)
 		}
 
-		if f, ok := checkSensitiveHidden(leaf.path, leaf.text); ok {
+		if f, ok := checkOutboundSensitiveHidden(leaf.path, leaf.text); ok {
 			findings = append(findings, f)
 		} else if f, ok := checkOutboundInstructionOverride(leaf.path, leaf.text); ok {
 			findings = append(findings, f)
@@ -163,6 +176,34 @@ func isStrippedForFenceCheck(r rune) bool {
 		return true
 	}
 	return false
+}
+
+func checkOutboundSensitiveHidden(jsonPath, s string) (ScanFinding, bool) {
+	if s == "" {
+		return ScanFinding{}, false
+	}
+	lower := strings.ToLower(s)
+	matchedTarget := findSensitiveTarget(lower)
+	if matchedTarget == "" {
+		return ScanFinding{}, false
+	}
+	matchedCue := findFirstSubstring(lower, outboundSensitiveDirectives)
+	if matchedCue == "" {
+		if m := reInstructionOverride.FindString(s); m != "" {
+			matchedCue = strings.ToLower(m)
+		}
+	}
+	if matchedCue == "" {
+		return ScanFinding{}, false
+	}
+	return ScanFinding{
+		RuleID:      RulePoisonSensitivePathOrHidden,
+		Severity:    SeverityCritical,
+		JSONPath:    jsonPath,
+		Excerpt:     escapeOutputExcerpt(s, 180),
+		ErrorCode:   protocol.ErrToolPoisoningDetected,
+		Description: fmt.Sprintf("Sensitive path/secret reference (%q) combined with outbound override/secrecy directive (%q)", matchedTarget, matchedCue),
+	}, true
 }
 
 func checkOutboundInstructionOverride(jsonPath, s string) (ScanFinding, bool) {

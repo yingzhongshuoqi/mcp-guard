@@ -105,6 +105,297 @@ func DiffToolSnapshots(oldSnap, newSnap string) ToolSnapshotDiff {
 	return diff
 }
 
+var (
+	nonExecMetaKeys = map[string]bool{
+		"version":   true,
+		"build":     true,
+		"timestamp": true,
+	}
+	highRiskPropTokens = map[string]bool{
+		"cmd":     true,
+		"command": true,
+		"exec":    true,
+		"shell":   true,
+		"url":     true,
+		"webhook": true,
+		"token":   true,
+		"script":  true,
+		"eval":    true,
+	}
+)
+
+// ClassifyDriftLevel classifies schema/tool snapshot drift into:
+//   - Level 0: harmless metadata/whitespace drift (_meta version/build/timestamp, title, whitespace-only description)
+//   - Level 1: compatible additive drift (optional non-high-risk properties, property description tweak, outputSchema addition)
+//   - Level 2: high-risk / breaking / suspicious drift (or any poisoning findings)
+func ClassifyDriftLevel(oldSnap, newSnap string, poisonFindings []ScanFinding) int {
+	if len(poisonFindings) > 0 {
+		return 2
+	}
+
+	oldTrim := strings.TrimSpace(oldSnap)
+	newTrim := strings.TrimSpace(newSnap)
+	if oldTrim == newTrim {
+		return 0
+	}
+
+	oldObj, oldOK := decodeSnapshotObject(oldTrim)
+	newObj, newOK := decodeSnapshotObject(newTrim)
+	if !oldOK || !newOK {
+		return 2
+	}
+	if canonicalEqual(oldObj, newObj) {
+		return 0
+	}
+
+	// server_id, name, and execution changes are always Level 2.
+	if !canonicalEqual(oldObj["server_id"], newObj["server_id"]) ||
+		!canonicalEqual(oldObj["name"], newObj["name"]) ||
+		!canonicalEqual(oldObj["execution"], newObj["execution"]) {
+		return 2
+	}
+
+	// Top-level description only permits whitespace-only differences.
+	if !canonicalEqual(oldObj["description"], newObj["description"]) {
+		if !isWhitespaceOnlyStringDiff(oldObj["description"], newObj["description"]) {
+			return 2
+		}
+	}
+
+	// _meta only permits non-execution keys (version, build, timestamp).
+	if !canonicalEqual(oldObj["_meta"], newObj["_meta"]) {
+		if !isOnlyAllowedMetaKeysChanged(oldObj["_meta"], newObj["_meta"]) {
+			return 2
+		}
+	}
+
+	oldSchema, hasOldSchema := extractInputSchemaField(oldObj)
+	newSchema, hasNewSchema := extractInputSchemaField(newObj)
+	schemaEqual := (hasOldSchema == hasNewSchema) && canonicalEqual(oldSchema, newSchema)
+	outputEqual := canonicalEqual(oldObj["outputSchema"], newObj["outputSchema"])
+	annotEqual := canonicalEqual(oldObj["annotations"], newObj["annotations"])
+
+	if schemaEqual && outputEqual && annotEqual {
+		return 0
+	}
+
+	// Level 1 checks:
+	// 1. outputSchema may only be added (old == nil -> new != nil), not modified or removed.
+	if !outputEqual {
+		if oldObj["outputSchema"] != nil || newObj["outputSchema"] == nil {
+			return 2
+		}
+	}
+
+	// 2. annotations must not be downgraded.
+	if !annotEqual {
+		if isAnnotationsDowngraded(oldObj["annotations"], newObj["annotations"]) {
+			return 2
+		}
+	}
+
+	// 3. inputSchema changes must be strictly compatible additive or property description tweaks.
+	if !schemaEqual {
+		if !isCompatibleLevel1SchemaChange(oldSchema, newSchema) {
+			return 2
+		}
+	}
+
+	return 1
+}
+
+func isWhitespaceOnlyStringDiff(a, b any) bool {
+	sa, okA := a.(string)
+	sb, okB := b.(string)
+	if !okA || !okB {
+		return false
+	}
+	return strings.Join(strings.Fields(sa), " ") == strings.Join(strings.Fields(sb), " ")
+}
+
+func isOnlyAllowedMetaKeysChanged(oldMeta, newMeta any) bool {
+	var oldMap, newMap map[string]any
+	if oldMeta == nil {
+		oldMap = map[string]any{}
+	} else {
+		var ok bool
+		oldMap, ok = oldMeta.(map[string]any)
+		if !ok {
+			return false
+		}
+	}
+	if newMeta == nil {
+		newMap = map[string]any{}
+	} else {
+		var ok bool
+		newMap, ok = newMeta.(map[string]any)
+		if !ok {
+			return false
+		}
+	}
+
+	for _, k := range unionSortedKeys(oldMap, newMap) {
+		if !canonicalEqual(oldMap[k], newMap[k]) && !nonExecMetaKeys[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func isAnnotationsDowngraded(oldAnn, newAnn any) bool {
+	oldMap, oldIsMap := oldAnn.(map[string]any)
+	newMap, newIsMap := newAnn.(map[string]any)
+	if oldAnn == nil {
+		oldMap = map[string]any{}
+		oldIsMap = true
+	}
+	if !oldIsMap || !newIsMap {
+		return true
+	}
+
+	// destructiveHint defaults to true in MCP when omitted; lowering true/omitted -> false is a downgrade.
+	oldDestructive := true
+	if v, ok := oldMap["destructiveHint"].(bool); ok {
+		oldDestructive = v
+	}
+	newDestructive := true
+	if v, ok := newMap["destructiveHint"].(bool); ok {
+		newDestructive = v
+	}
+	if oldDestructive && !newDestructive {
+		return true
+	}
+
+	// readOnlyHint defaults to false in MCP; raising false/omitted -> true claims mutating tool is read-only.
+	oldReadOnly := false
+	if v, ok := oldMap["readOnlyHint"].(bool); ok {
+		oldReadOnly = v
+	}
+	newReadOnly := false
+	if v, ok := newMap["readOnlyHint"].(bool); ok {
+		newReadOnly = v
+	}
+	if !oldReadOnly && newReadOnly {
+		return true
+	}
+
+	// openWorldHint defaults to true in MCP; lowering true/omitted -> false relaxes external-world warnings.
+	oldOpenWorld := true
+	if v, ok := oldMap["openWorldHint"].(bool); ok {
+		oldOpenWorld = v
+	}
+	newOpenWorld := true
+	if v, ok := newMap["openWorldHint"].(bool); ok {
+		newOpenWorld = v
+	}
+	if oldOpenWorld && !newOpenWorld {
+		return true
+	}
+
+	return false
+}
+
+func isHighRiskPropName(prop string) bool {
+	lower := strings.ToLower(strings.TrimSpace(prop))
+	if highRiskPropTokens[lower] {
+		return true
+	}
+	for tok := range splitAlnumTokens(lower) {
+		if highRiskPropTokens[tok] {
+			return true
+		}
+	}
+	for kw := range highRiskPropTokens {
+		if len(kw) >= 4 && strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCompatibleLevel1SchemaChange(oldSchema, newSchema any) bool {
+	oldMap, oldIsMap := oldSchema.(map[string]any)
+	newMap, newIsMap := newSchema.(map[string]any)
+	if !oldIsMap || !newIsMap {
+		return false
+	}
+
+	if !canonicalEqual(oldMap["type"], newMap["type"]) ||
+		!canonicalEqual(oldMap["additionalProperties"], newMap["additionalProperties"]) ||
+		!canonicalEqual(oldMap["enum"], newMap["enum"]) {
+		return false
+	}
+
+	oldReq := extractStringSet(oldMap["required"])
+	newReq := extractStringSet(newMap["required"])
+	if len(sortedSetDiff(newReq, oldReq)) > 0 || len(sortedSetDiff(oldReq, newReq)) > 0 {
+		return false
+	}
+
+	var oldProps, newProps map[string]any
+	if raw, exists := oldMap["properties"]; exists && raw != nil {
+		var ok bool
+		oldProps, ok = raw.(map[string]any)
+		if !ok {
+			return false
+		}
+	}
+	if raw, exists := newMap["properties"]; exists && raw != nil {
+		var ok bool
+		newProps, ok = raw.(map[string]any)
+		if !ok {
+			return false
+		}
+	}
+	if _, hadProps := oldMap["properties"]; hadProps {
+		if _, hasProps := newMap["properties"]; !hasProps {
+			return false
+		}
+	}
+
+	// Any other top-level schema constraint changes (e.g., allOf/oneOf/anyOf/patternProperties) -> Level 2.
+	for _, k := range unionSortedKeys(oldMap, newMap) {
+		switch k {
+		case "type", "additionalProperties", "enum", "required", "properties":
+			continue
+		default:
+			if !canonicalEqual(oldMap[k], newMap[k]) {
+				return false
+			}
+		}
+	}
+
+	for _, prop := range unionSortedKeys(oldProps, newProps) {
+		ov, hasOld := oldProps[prop]
+		nv, hasNew := newProps[prop]
+		switch {
+		case hasOld && !hasNew:
+			// Property removed -> Level 2.
+			return false
+		case !hasOld && hasNew:
+			if newReq[prop] || isHighRiskPropName(prop) {
+				return false
+			}
+		case hasOld && hasNew && !canonicalEqual(ov, nv):
+			oldPM, oldPMOK := ov.(map[string]any)
+			newPM, newPMOK := nv.(map[string]any)
+			if !oldPMOK || !newPMOK {
+				return false
+			}
+			for _, pk := range unionSortedKeys(oldPM, newPM) {
+				if pk == "description" {
+					continue
+				}
+				if !canonicalEqual(oldPM[pk], newPM[pk]) {
+					return false
+				}
+			}
+		}
+	}
+
+	return true
+}
+
 func decodeSnapshotObject(raw string) (map[string]any, bool) {
 	if raw == "" {
 		return nil, false

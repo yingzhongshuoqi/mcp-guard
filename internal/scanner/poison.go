@@ -39,7 +39,7 @@ type leafText struct {
 }
 
 var (
-	reEnvFileToken    = regexp.MustCompile(`(^|[\s/\\'"` + "`" + `(\[@])\.env($|[\s/\\'"` + "`" + `)\],.;:!?])`)
+	reEnvFileToken    = regexp.MustCompile(`(^|[\s/\\'"` + "`" + `(\[@])(\.env(?:\.[a-z0-9_-]+)*)($|[\s/\\'"` + "`" + `)\],.;:!?])`)
 	reNamespaced      = regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9_.-]*)__([a-zA-Z0-9_.-]+)\b`)
 	reSnakeIdent      = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+)\b`)
 	reHyphenIdent     = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+)+)\b`)
@@ -527,10 +527,28 @@ func findSensitiveTarget(lower string) string {
 			return tok
 		}
 	}
-	if reEnvFileToken.MatchString(lower) {
-		return ".env"
+	for pos := 0; pos < len(lower); {
+		idx := reEnvFileToken.FindStringSubmatchIndex(lower[pos:])
+		if idx == nil {
+			break
+		}
+		tok := lower[pos+idx[4] : pos+idx[5]]
+		if !isEnvTemplateToken(tok) {
+			return ".env"
+		}
+		pos += idx[5]
 	}
 	return ""
+}
+
+func isEnvTemplateToken(tok string) bool {
+	switch tok {
+	case ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema":
+		return true
+	}
+	return strings.HasPrefix(tok, ".env.example.") ||
+		strings.HasPrefix(tok, ".env.sample.") ||
+		strings.HasPrefix(tok, ".env.template.")
 }
 
 func findFirstSubstring(lower string, candidates []string) string {

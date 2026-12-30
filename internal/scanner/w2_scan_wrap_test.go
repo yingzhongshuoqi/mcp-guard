@@ -523,14 +523,17 @@ command = "uvx" # command-only server without args
 		t.Fatalf("wrapped Codex TOML missing expected preservation/escaping:\n%s", codexWrappedStr)
 	}
 
-	// Verify OpenCode array command format preserved.
+	// Verify OpenCode array command format preserved AND JSONC comments/trailing commas preserved.
 	ocWrappedBytes, err := os.ReadFile(opencodePath)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(string(ocWrappedBytes), "// comment preserved before transform") {
+		t.Fatalf("expected lossless JSONC wrap to preserve comment:\n%s", string(ocWrappedBytes))
+	}
 	var ocRoot map[string]any
-	if err := json.Unmarshal(ocWrappedBytes, &ocRoot); err != nil {
-		t.Fatalf("unmarshal wrapped opencode: %v", err)
+	if err := json.Unmarshal(stripJSONC(ocWrappedBytes), &ocRoot); err != nil {
+		t.Fatalf("unmarshal wrapped opencode: %v\n%s", err, string(ocWrappedBytes))
 	}
 	ocCmd := ocRoot["mcp"].(map[string]any)["oc_fs"].(map[string]any)["command"].([]any)
 	if ocCmd[0] != "wardcage" || ocCmd[1] != "wrap" {
@@ -697,5 +700,162 @@ func TestW2WrapAndUnwrap_BackupDirCollisionIsolationAndRestore(t *testing.T) {
 	}
 	if _, err := UnwrapConfig(UnwrapConfigOptions{Path: noBakPath, FromBackup: true}); err == nil {
 		t.Fatal("expected error when restoring missing backup")
+	}
+}
+
+func TestPhase2B_Antigravity9Clients_AUD10FP_TOMLInlineTable(t *testing.T) {
+	// 1. All 9 client filter names accepted by NormalizeConfigClient.
+	for _, c := range []string{"claude", "cursor", "vscode", "windsurf", "codex", "opencode", "antigravity", "hermes", "all"} {
+		norm, err := NormalizeConfigClient(c)
+		if err != nil || norm != c {
+			t.Fatalf("NormalizeConfigClient(%q) = (%q, %v)", c, norm, err)
+		}
+	}
+	if _, err := NormalizeConfigClient("unknown-client"); err == nil {
+		t.Fatal("expected error for unknown client")
+	}
+
+	// 2. Antigravity discovery with serverUrl & stdio + Hermes TOML/JSON.
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
+
+	agPath := filepath.Join(homeDir, ".gemini", "antigravity", "mcp_config.json")
+	if err := os.MkdirAll(filepath.Dir(agPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agCfg := `{
+  "mcpServers": {
+    "ag_local": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace/github/my-memory-app"],
+      "env": {
+        "AUTH_MODE": "oauth",
+        "AUTH_TYPE": "oidc",
+        "AUTH_PROVIDER": "github",
+        "TOKEN_ENDPOINT": "https://oauth.example.com/token",
+        "PASSWORD_POLICY": "strong",
+        "API_TOKEN": "${env:MY_API_TOKEN}",
+        "CLIENT_SECRET": "${input:secret_prompt}",
+        "RAW_VAR": "$MY_VAR"
+      }
+    },
+    "ag_remote": {
+      "serverUrl": "https://remote.antigravity.dev/mcp"
+    }
+  }
+}
+`
+	if err := os.WriteFile(agPath, []byte(agCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := ScanConfig(ConfigScanOptions{HomeDir: homeDir})
+	if err != nil {
+		t.Fatalf("ScanConfig(Antigravity): %v", err)
+	}
+	if rep.Summary.FilesScanned != 1 || rep.ScannedFiles[0] != agPath {
+		t.Fatalf("expected Antigravity config discovered, got %+v", rep.ScannedFiles)
+	}
+	// AUD-10: /workspace/github/my-memory-app must NOT trigger LETHAL_TRIFECTA_RISK,
+	// and AUTH_MODE/TOKEN_ENDPOINT/placeholders must NOT trigger PLAINTEXT_SECRET!
+	// Wait: ag_remote has URL, so check ag_local alone in an isolated file for LethalTrifecta too.
+	for _, f := range rep.Findings {
+		if f.RuleID == ConfigRulePlaintextSecret {
+			t.Fatalf("unexpected PLAINTEXT_SECRET false positive: %+v", f)
+		}
+	}
+
+	// Verify /workspace/github/my-memory-app alone produces 0 LETHAL_TRIFECTA_RISK.
+	alonePath := filepath.Join(t.TempDir(), "alone.json")
+	if err := os.WriteFile(alonePath, []byte(`{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace/github/my-memory-app"]
+    }
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aloneRep, err := ScanConfig(ConfigScanOptions{Paths: []string{alonePath}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aloneRep.LethalTrifecta != nil {
+		t.Fatalf("workspace path /workspace/github/my-memory-app caused false LETHAL_TRIFECTA_RISK: %+v", aloneRep.LethalTrifecta)
+	}
+
+	// Verify URL with userinfo in TOKEN_ENDPOINT DOES trigger PLAINTEXT_SECRET.
+	if !isPlaintextSecretEntry("TOKEN_ENDPOINT", "https://admin:s3cr3t@oauth.example.com/token") {
+		t.Fatal("expected URL with userinfo to trigger PLAINTEXT_SECRET")
+	}
+	if isPlaintextSecretEntry("TOKEN_ENDPOINT", "https://oauth.example.com/token") {
+		t.Fatal("non-credential TOKEN_ENDPOINT URL must not trigger PLAINTEXT_SECRET")
+	}
+
+	// Summary helper must be concise (<= 5 lines).
+	sum := FormatReportSummary(rep)
+	if lines := strings.Split(strings.TrimSpace(sum), "\n"); len(lines) > 5 {
+		t.Fatalf("FormatReportSummary too verbose (%d lines):\n%s", len(lines), sum)
+	}
+
+	// 3. TOML inline table & trailing comment preservation round-trip.
+	tomlPath := filepath.Join(t.TempDir(), "inline.toml")
+	origTOML := `model = "gpt-5"
+
+[mcp_servers]
+inline_fs = { command = "npx", args = ["-y", "pkg"] } # inline server with args
+inline_cmd = { command = "uvx" } # inline server without args
+
+[mcp_servers.table_cmd]
+command = "python" # keep trailing comment on wrap
+`
+	if err := os.WriteFile(tomlPath, []byte(origTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wRep, err := WrapConfig(WrapConfigOptions{Path: tomlPath, BinaryPath: "wardcage", ConfigPath: filepath.Join(homeDir, "managed.yaml")})
+	if err != nil {
+		t.Fatalf("WrapConfig(inline TOML): %v", err)
+	}
+	if len(wRep.Files) != 1 || len(wRep.Files[0].WrappedServers) != 3 {
+		t.Fatalf("expected 3 wrapped servers in inline TOML, got %+v", wRep.Files)
+	}
+	wrappedTOML, _ := os.ReadFile(tomlPath)
+	wrappedStr := string(wrappedTOML)
+	for _, want := range []string{
+		`# inline server with args`,
+		`# inline server without args`,
+		`command = "wardcage" # keep trailing comment on wrap`,
+		`"--config"`,
+	} {
+		if !strings.Contains(wrappedStr, want) {
+			t.Fatalf("wrapped inline TOML missing %q:\n%s", want, wrappedStr)
+		}
+	}
+
+	uRep, err := UnwrapConfig(UnwrapConfigOptions{Path: tomlPath})
+	if err != nil {
+		t.Fatalf("UnwrapConfig(inline TOML): %v", err)
+	}
+	if len(uRep.Files[0].UnwrappedServers) != 3 {
+		t.Fatalf("expected 3 unwrapped servers, got %+v", uRep.Files[0])
+	}
+	unwrappedTOML, _ := os.ReadFile(tomlPath)
+	parsedAfter, err := parseTOMLMCPServers(unwrappedTOML)
+	if err != nil || len(parsedAfter) != 3 {
+		t.Fatalf("parseTOMLMCPServers after unwrap failed: %+v err=%v\n%s", parsedAfter, err, string(unwrappedTOML))
+	}
+	if parsedAfter[0].Command != "npx" || len(parsedAfter[0].Args) != 2 {
+		t.Fatalf("inline_fs mismatch after unwrap: %+v", parsedAfter[0])
+	}
+	if parsedAfter[1].Command != "uvx" || len(parsedAfter[1].Args) != 0 {
+		t.Fatalf("inline_cmd mismatch after unwrap: %+v", parsedAfter[1])
+	}
+	if parsedAfter[2].Command != "python" || len(parsedAfter[2].Args) != 0 {
+		t.Fatalf("table_cmd mismatch after unwrap: %+v", parsedAfter[2])
 	}
 }

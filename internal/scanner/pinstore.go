@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -45,6 +46,7 @@ type PinVerifyResult struct {
 	FirstSeenAt        int64    `json:"first_seen_at"`
 	UpdatedAt          int64    `json:"updated_at"`
 	Drifted            bool     `json:"drifted,omitempty"`
+	AutoRefreshed      bool     `json:"auto_refreshed,omitempty"`
 }
 
 // PinStore abstracts tool pin persistence across Daemon IPC, SQLite adapter, and standalone memory modes.
@@ -52,6 +54,12 @@ type PinStore interface {
 	VerifyBatch(ctx context.Context, serverID string, trustOnFirstUse bool, items []PinVerifyInput) ([]PinVerifyResult, error)
 	Trust(ctx context.Context, serverID, toolName string, force bool) (int, error)
 	List(ctx context.Context, serverID string) ([]PinVerifyResult, error)
+}
+
+// ProfilePinStore extends PinStore with profile-aware JCS Level 0/1/2 drift governance.
+type ProfilePinStore interface {
+	PinStore
+	VerifyBatchWithMode(ctx context.Context, serverID string, trustOnFirstUse bool, profile string, items []PinVerifyInput) ([]PinVerifyResult, error)
 }
 
 type pinKey struct {
@@ -75,6 +83,12 @@ func NewMemoryPinStore() *MemoryPinStore {
 
 // VerifyBatch atomically verifies and records tool pins in memory.
 func (m *MemoryPinStore) VerifyBatch(ctx context.Context, serverID string, trustOnFirstUse bool, items []PinVerifyInput) ([]PinVerifyResult, error) {
+	return m.VerifyBatchWithMode(ctx, serverID, trustOnFirstUse, "", items)
+}
+
+// VerifyBatchWithMode atomically verifies and records tool pins in memory using
+// profile-aware JCS Level 0/1/2 drift governance ("guarded", "observe", "strict", or "").
+func (m *MemoryPinStore) VerifyBatchWithMode(ctx context.Context, serverID string, trustOnFirstUse bool, profile string, items []PinVerifyInput) ([]PinVerifyResult, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -95,6 +109,9 @@ func (m *MemoryPinStore) VerifyBatch(ctx context.Context, serverID string, trust
 			return nil, fmt.Errorf("scanner: items[%d].pin_hash cannot be empty", i)
 		}
 	}
+
+	normProfile := strings.ToLower(strings.TrimSpace(profile))
+	allowTieredDrift := normProfile == "guarded" || normProfile == "observe"
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -128,11 +145,61 @@ func (m *MemoryPinStore) VerifyBatch(ctx context.Context, serverID string, trust
 		if existing.PinHash == item.PinHash {
 			rec := existing
 			rec.Drifted = existing.Status == PinStatusDriftBlocked
+			rec.AutoRefreshed = false
 			if rec.Status == PinStatusDriftBlocked && rec.PrevSchemaSnapshot != "" && len(rec.DiffSummary) == 0 {
 				rec.DiffSummary = DiffToolSnapshots(rec.PrevSchemaSnapshot, rec.SchemaSnapshot).Summary
 			}
 			results = append(results, rec)
 			continue
+		}
+
+		if allowTieredDrift && existing.Status != PinStatusDriftBlocked {
+			poisonFindings := scanSnapshotForPoison(serverID, item.SchemaSnapshot)
+			level := ClassifyDriftLevel(existing.SchemaSnapshot, item.SchemaSnapshot, poisonFindings)
+			switch level {
+			case 0:
+				updated := PinVerifyResult{
+					ServerID:       serverID,
+					ToolName:       item.ToolName,
+					PinHash:        item.PinHash,
+					SchemaSnapshot: item.SchemaSnapshot,
+					Status:         existing.Status,
+					FirstSeenAt:    existing.FirstSeenAt,
+					UpdatedAt:      now,
+					Drifted:        false,
+					AutoRefreshed:  true,
+				}
+				m.pins[k] = updated
+				results = append(results, updated)
+				continue
+			case 1:
+				prevHash := existing.PinHash
+				prevSnap := existing.SchemaSnapshot
+				if existing.Status == PinStatusPendingTrust && existing.PrevPinHash != "" {
+					prevHash = existing.PrevPinHash
+					prevSnap = existing.PrevSchemaSnapshot
+				}
+				var diffSummary []string
+				if prevSnap != "" {
+					diffSummary = DiffToolSnapshots(prevSnap, item.SchemaSnapshot).Summary
+				}
+				updated := PinVerifyResult{
+					ServerID:           serverID,
+					ToolName:           item.ToolName,
+					PinHash:            item.PinHash,
+					SchemaSnapshot:     item.SchemaSnapshot,
+					PrevPinHash:        prevHash,
+					PrevSchemaSnapshot: prevSnap,
+					DiffSummary:        diffSummary,
+					Status:             PinStatusPendingTrust,
+					FirstSeenAt:        existing.FirstSeenAt,
+					UpdatedAt:          now,
+					Drifted:            false,
+				}
+				m.pins[k] = updated
+				results = append(results, updated)
+				continue
+			}
 		}
 
 		// Hash mismatch -> DRIFT_BLOCKED; preserve last TRUSTED / pre-drift baseline across repeated drifts.
@@ -163,6 +230,46 @@ func (m *MemoryPinStore) VerifyBatch(ctx context.Context, serverID string, trust
 		results = append(results, updated)
 	}
 	return results, nil
+}
+
+func scanSnapshotForPoison(serverID, snap string) []ScanFinding {
+	obj, ok := decodeSnapshotObject(strings.TrimSpace(snap))
+	if !ok {
+		return nil
+	}
+	name, _ := obj["name"].(string)
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	tool := map[string]any{
+		"name": name,
+	}
+	if v, ok := obj["title"]; ok && v != nil {
+		tool["title"] = v
+	}
+	if v, ok := obj["description"]; ok && v != nil {
+		tool["description"] = v
+	}
+	if v, ok := extractInputSchemaField(obj); ok && v != nil {
+		tool["inputSchema"] = v
+	}
+	if v, ok := obj["outputSchema"]; ok && v != nil {
+		tool["outputSchema"] = v
+	}
+	if v, ok := obj["execution"]; ok && v != nil {
+		tool["execution"] = v
+	}
+	if v, ok := obj["annotations"]; ok && v != nil {
+		tool["annotations"] = v
+	}
+	if v, ok := obj["_meta"]; ok && v != nil {
+		tool["_meta"] = v
+	}
+	raw, err := json.Marshal(map[string]any{"tools": []any{tool}})
+	if err != nil {
+		return nil
+	}
+	return ScanToolsList(serverID, raw)
 }
 
 // Trust promotes matching tool pins to TRUSTED. When toolName is empty, all tools of serverID are targeted.
@@ -276,10 +383,15 @@ func NewIPCPinStore(client *ipc.Client) *IPCPinStore {
 
 // VerifyBatch delegates verification to the Daemon over IPC.
 func (s *IPCPinStore) VerifyBatch(ctx context.Context, serverID string, trustOnFirstUse bool, items []PinVerifyInput) ([]PinVerifyResult, error) {
+	return s.VerifyBatchWithMode(ctx, serverID, trustOnFirstUse, "", items)
+}
+
+// VerifyBatchWithMode delegates profile-aware verification to the Daemon over IPC.
+func (s *IPCPinStore) VerifyBatchWithMode(ctx context.Context, serverID string, trustOnFirstUse bool, profile string, items []PinVerifyInput) ([]PinVerifyResult, error) {
 	if s == nil || s.client == nil {
 		return nil, ipc.ErrUnavailable
 	}
-	recs, err := s.client.VerifyToolPins(ctx, serverID, trustOnFirstUse, ToIPCPinVerifyInputs(items))
+	recs, err := s.client.VerifyToolPinsWithMode(ctx, serverID, trustOnFirstUse, profile, ToIPCPinVerifyInputs(items))
 	if err != nil {
 		return nil, mapIPCError(err)
 	}
@@ -356,6 +468,7 @@ func FromIPCPinRecords(recs []ipc.PinRecord) []PinVerifyResult {
 			FirstSeenAt:        rec.FirstSeenAt,
 			UpdatedAt:          rec.UpdatedAt,
 			Drifted:            rec.Drifted || rec.Status == PinStatusDriftBlocked,
+			AutoRefreshed:      rec.AutoRefreshed,
 		}
 	}
 	return out

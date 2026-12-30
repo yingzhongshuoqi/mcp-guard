@@ -464,3 +464,150 @@ func extractAfterHeader(snippet string) string {
 	}
 	return strings.TrimSpace(snippet[idx+1:])
 }
+
+func TestGenerateProfilesAndManagedPolicy(t *testing.T) {
+	ws := t.TempDir()
+	normWS, err := initgen.NormalizeWorkspace(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. NormalizeProfile validation
+	for _, valid := range []string{"guarded", "GUARDED", "observe", "strict"} {
+		if _, err := initgen.NormalizeProfile(valid); err != nil {
+			t.Fatalf("NormalizeProfile(%q): unexpected error: %v", valid, err)
+		}
+	}
+	if _, err := initgen.NormalizeProfile("permissive"); err == nil {
+		t.Fatal("expected error for invalid profile")
+	}
+
+	// 2. Generate with --profile guarded|observe|strict
+	for _, prof := range []string{initgen.ProfileGuarded, initgen.ProfileObserve, initgen.ProfileStrict} {
+		res, err := initgen.Generate(initgen.Options{
+			Presets:    []string{initgen.PresetAll},
+			Profile:    prof,
+			Workspace:  ws,
+			ConfigPath: filepath.Join(t.TempDir(), "wardcage.yaml"),
+			Client:     initgen.ClientAll,
+		})
+		if err != nil {
+			t.Fatalf("Generate(profile=%s): %v", prof, err)
+		}
+		if res.Profile != prof {
+			t.Fatalf("Result.Profile = %q, want %q", res.Profile, prof)
+		}
+		if !strings.Contains(res.YAML, `namespace_prefix: "auto"`) {
+			t.Fatalf("profile %s YAML missing namespace_prefix: auto:\n%s", prof, res.YAML)
+		}
+		if prof == initgen.ProfileGuarded && !strings.Contains(res.YAML, `mode: "contextual"`) {
+			t.Fatalf("guarded YAML missing contextual classifier mode:\n%s", res.YAML)
+		}
+
+		p := filepath.Join(t.TempDir(), "wardcage.yaml")
+		if err := os.WriteFile(p, []byte(res.YAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(p)
+		if err != nil {
+			t.Fatalf("config.Load(profile=%s): %v\n%s", prof, err, res.YAML)
+		}
+		if cfg.EffectiveProfile() != prof {
+			t.Fatalf("cfg.EffectiveProfile() = %q, want %q", cfg.EffectiveProfile(), prof)
+		}
+		if cfg.Security.NamespacePrefixMode != "auto" {
+			t.Fatalf("NamespacePrefixMode = %q, want auto", cfg.Security.NamespacePrefixMode)
+		}
+		if _, err := policy.NewEngine(cfg); err != nil {
+			t.Fatalf("policy.NewEngine(profile=%s): %v", prof, err)
+		}
+	}
+
+	// 3. GenerateManagedPolicy from ScanConfig report
+	clientDir := t.TempDir()
+	clientCfgPath := filepath.Join(clientDir, "mcp.json")
+	clientJSON := `{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "` + normWS + `"],
+      "env": {
+        "LOG_LEVEL": "info",
+        "FS_TOKEN": "${env:FS_TOKEN}"
+      }
+    },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_TransitionalTestSecret12345",
+        "MODE": "ro"
+      }
+    },
+    "remote_api": {
+      "url": "https://mcp.example.com/mcp"
+    }
+  }
+}`
+	if err := os.WriteFile(clientCfgPath, []byte(clientJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := scanner.ScanConfig(scanner.ConfigScanOptions{Paths: []string{clientCfgPath}})
+	if err != nil {
+		t.Fatalf("ScanConfig: %v", err)
+	}
+
+	managedYAML, err := initgen.GenerateManagedPolicy(report, "guarded", ws)
+	if err != nil {
+		t.Fatalf("GenerateManagedPolicy: %v", err)
+	}
+
+	managedPath := filepath.Join(t.TempDir(), "managed.yaml")
+	if err := os.WriteFile(managedPath, []byte(managedYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mCfg, err := config.Load(managedPath)
+	if err != nil {
+		t.Fatalf("config.Load(managed.yaml): %v\n%s", err, managedYAML)
+	}
+	if mCfg.EffectiveProfile() != "guarded" || mCfg.Security.NamespacePrefixMode != "auto" {
+		t.Fatalf("unexpected managed policy posture: profile=%q ns=%q", mCfg.EffectiveProfile(), mCfg.Security.NamespacePrefixMode)
+	}
+	if mCfg.Security.ClassifierHook.Mode != "contextual" || !mCfg.Security.ClassifierHook.Enabled {
+		t.Fatalf("expected contextual classifier enabled in managed.yaml, got %+v", mCfg.Security.ClassifierHook)
+	}
+
+	fsSrv, ok := mCfg.Servers["filesystem"]
+	if !ok {
+		t.Fatal("missing filesystem server in managed.yaml")
+	}
+	if fsSrv.WorkspaceRoot != normWS {
+		t.Fatalf("filesystem workspace_root = %q, want %q", fsSrv.WorkspaceRoot, normWS)
+	}
+	if !slices.Equal(fsSrv.ClientEnvAllowlist, []string{"FS_TOKEN"}) {
+		t.Fatalf("filesystem client_env_allowlist = %v, want [FS_TOKEN]", fsSrv.ClientEnvAllowlist)
+	}
+	if !slices.Equal(fsSrv.PassthroughEnv, []string{"LOG_LEVEL"}) {
+		t.Fatalf("filesystem passthrough_env = %v, want [LOG_LEVEL]", fsSrv.PassthroughEnv)
+	}
+
+	ghSrv, ok := mCfg.Servers["github"]
+	if !ok || !ghSrv.UntrustedSource {
+		t.Fatalf("github server must have untrusted_source=true, got %+v (ok=%v)", ghSrv, ok)
+	}
+	if !slices.Equal(ghSrv.ClientEnvAllowlist, []string{"GITHUB_TOKEN"}) {
+		t.Fatalf("github client_env_allowlist = %v, want [GITHUB_TOKEN]", ghSrv.ClientEnvAllowlist)
+	}
+	if !slices.Equal(ghSrv.PassthroughEnv, []string{"MODE"}) {
+		t.Fatalf("github passthrough_env = %v, want [MODE]", ghSrv.PassthroughEnv)
+	}
+
+	remSrv, ok := mCfg.Servers["remote_api"]
+	if !ok || remSrv.Transport != "streamable-http" || remSrv.UpstreamURL != "https://mcp.example.com/mcp" || !remSrv.UntrustedSource {
+		t.Fatalf("remote_api mismatch: %+v (ok=%v)", remSrv, ok)
+	}
+
+	if _, err := policy.NewEngine(mCfg); err != nil {
+		t.Fatalf("policy.NewEngine(managed.yaml): %v", err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -102,9 +103,35 @@ var clientConfigSpecs = []clientConfigSpec{
 	{Client: "opencode", RelPath: filepath.Join(".config", "opencode", "opencode.jsonc")},
 	{Client: "opencode", RelPath: "opencode.json", Workspace: true},
 	{Client: "opencode", RelPath: "opencode.jsonc", Workspace: true},
+	// Antigravity
+	{Client: "antigravity", RelPath: filepath.Join(".gemini", "antigravity", "mcp_config.json")},
 	// Hermes
 	{Client: "hermes", RelPath: filepath.Join(".hermes", "config.toml")},
 	{Client: "hermes", RelPath: filepath.Join(".hermes", "mcp.json")},
+}
+
+// DiscoveredConfigTarget describes a local MCP client config file path discovered for a client.
+type DiscoveredConfigTarget struct {
+	Client   string `json:"client"`
+	FilePath string `json:"file_path"`
+	Format   string `json:"format"`
+	Exists   bool   `json:"exists"`
+	IsMSIX   bool   `json:"is_msix,omitempty"`
+}
+
+// ParsedServerInfo describes an MCP server entry parsed from a local client config file.
+type ParsedServerInfo struct {
+	FilePath       string            `json:"file_path"`
+	Format         string            `json:"format"`
+	Client         string            `json:"client,omitempty"`
+	Name           string            `json:"name"`
+	Command        string            `json:"command,omitempty"`
+	Args           []string          `json:"args,omitempty"`
+	IsCommandArray bool              `json:"is_command_array,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Wrapped        bool              `json:"wrapped"`
 }
 
 type parsedMCPServer struct {
@@ -324,12 +351,8 @@ func discoverConfigTargets(opts ConfigScanOptions, clientFilter string) (targets
 		}
 	}
 	if matchesClient("claude") && localAppData != "" {
-		msixPattern := filepath.Join(localAppData, "Packages", "Claude_*", "LocalCache", "Roaming", "Claude", "claude_desktop_config.json")
-		if matches, gerr := filepath.Glob(msixPattern); gerr == nil && len(matches) > 0 {
-			sort.Strings(matches)
-			for _, m := range matches {
-				addTarget(m, false)
-			}
+		for _, m := range WindowsMSIXClaudeConfigPaths(localAppData) {
+			addTarget(m, false)
 		}
 	}
 	if trimmedWorkspace != "" {
@@ -342,6 +365,152 @@ func discoverConfigTargets(opts ConfigScanOptions, clientFilter string) (targets
 	}
 
 	return targets, explicitSet, effectiveHome, nil
+}
+
+// WindowsMSIXClaudeConfigPaths discovers Windows MSIX-packaged Claude Desktop config paths
+// under localAppData (e.g. Packages\Claude_*\LocalCache\Roaming\Claude\claude_desktop_config.json).
+func WindowsMSIXClaudeConfigPaths(localAppData string) []string {
+	trimmed := strings.TrimSpace(localAppData)
+	if trimmed == "" {
+		return nil
+	}
+	msixPattern := filepath.Join(filepath.Clean(trimmed), "Packages", "Claude_*", "LocalCache", "Roaming", "Claude", "claude_desktop_config.json")
+	matches, err := filepath.Glob(msixPattern)
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	sort.Strings(matches)
+	return matches
+}
+
+// DiscoverClientConfigs returns existing local MCP client config files matching opts and clientFilter.
+func DiscoverClientConfigs(opts ConfigScanOptions, clientFilter string) ([]DiscoveredConfigTarget, error) {
+	targets, _, _, err := discoverConfigTargets(opts, clientFilter)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DiscoveredConfigTarget, 0, len(targets))
+	for _, p := range targets {
+		info, serr := os.Stat(p)
+		if serr != nil || info.IsDir() {
+			continue
+		}
+		out = append(out, DiscoveredConfigTarget{
+			Client:   inferClientFromPath(p),
+			FilePath: p,
+			Format:   detectConfigFormat(p),
+			Exists:   true,
+			IsMSIX:   strings.Contains(filepath.ToSlash(p), "/Packages/Claude_") && strings.Contains(filepath.ToSlash(p), "/LocalCache/Roaming/Claude/"),
+		})
+	}
+	return out, nil
+}
+
+func inferClientFromPath(filePath string) string {
+	slashed := strings.ToLower(filepath.ToSlash(filepath.Clean(filePath)))
+	switch {
+	case strings.Contains(slashed, "/.gemini/antigravity/"):
+		return "antigravity"
+	case strings.Contains(slashed, "/.cursor/"):
+		return "cursor"
+	case strings.Contains(slashed, "/.vscode/"), strings.Contains(slashed, "/.copilot/"):
+		return "vscode"
+	case strings.Contains(slashed, "/.codeium/windsurf/"), strings.Contains(slashed, "/.config/devin/"):
+		return "windsurf"
+	case strings.Contains(slashed, "/.codex/"):
+		return "codex"
+	case strings.Contains(slashed, "/.config/opencode/"), strings.HasSuffix(slashed, "/opencode.json"), strings.HasSuffix(slashed, "/opencode.jsonc"):
+		return "opencode"
+	case strings.Contains(slashed, "/.hermes/"):
+		return "hermes"
+	case strings.Contains(slashed, "claude"), strings.HasSuffix(slashed, "/.mcp.json"):
+		return "claude"
+	default:
+		return "unknown"
+	}
+}
+
+// ParseClientConfigFile parses a single JSON, JSONC, or TOML MCP client config file into ParsedServerInfo entries.
+func ParseClientConfigFile(filePath string) ([]ParsedServerInfo, []ConfigFinding, error) {
+	clean := filepath.Clean(strings.TrimSpace(filePath))
+	if clean == "" || clean == "." {
+		return nil, nil, errors.New("config path cannot be empty")
+	}
+	data, err := os.ReadFile(clean)
+	if err != nil {
+		return nil, nil, err
+	}
+	format := detectConfigFormat(clean)
+	var (
+		servers       []parsedMCPServer
+		extraFindings []ConfigFinding
+	)
+	switch format {
+	case "toml":
+		servers, err = parseTOMLMCPServers(data)
+	default:
+		servers, extraFindings, err = parseJSONMCPServersWithFindings(clean, format, data)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	client := inferClientFromPath(clean)
+	out := make([]ParsedServerInfo, 0, len(servers))
+	for _, s := range servers {
+		wrapped := false
+		if s.Command != "" {
+			wrapped = isWrappedWithWardCage(s.Command, s.Args)
+		} else if s.URL != "" {
+			wrapped = isWrappedHTTPURL(s.URL)
+		}
+		out = append(out, ParsedServerInfo{
+			FilePath:       clean,
+			Format:         format,
+			Client:         client,
+			Name:           s.Name,
+			Command:        s.Command,
+			Args:           append([]string(nil), s.Args...),
+			IsCommandArray: s.IsCommandArray,
+			Env:            cloneStringMap(s.Env),
+			URL:            s.URL,
+			Headers:        cloneStringMap(s.Headers),
+			Wrapped:        wrapped,
+		})
+	}
+	return out, extraFindings, nil
+}
+
+// ScanClientServers discovers and parses all MCP server entries across local client configs.
+func ScanClientServers(opts ConfigScanOptions, clientFilter string) ([]ParsedServerInfo, error) {
+	targets, err := DiscoverClientConfigs(opts, clientFilter)
+	if err != nil {
+		return nil, err
+	}
+	var all []ParsedServerInfo
+	for _, t := range targets {
+		srvs, _, perr := ParseClientConfigFile(t.FilePath)
+		if perr != nil {
+			return nil, fmt.Errorf("parse %q: %w", t.FilePath, perr)
+		}
+		for i := range srvs {
+			if srvs[i].Client == "" || srvs[i].Client == "unknown" {
+				srvs[i].Client = t.Client
+			}
+		}
+		all = append(all, srvs...)
+	}
+	return all, nil
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 func computeRiskLevel(score int, sum ConfigScanSummary) string {
@@ -357,6 +526,11 @@ func computeRiskLevel(score int, sum ConfigScanSummary) string {
 	}
 }
 
+// DetectConfigFormat returns "toml", "jsonc", or "json" based on file extension.
+func DetectConfigFormat(path string) string {
+	return detectConfigFormat(path)
+}
+
 func detectConfigFormat(path string) string {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".toml":
@@ -366,6 +540,35 @@ func detectConfigFormat(path string) string {
 	default:
 		return "json"
 	}
+}
+
+// FormatSummary renders a concise <=5-line summary suitable for installers and `wardcage scan --summary`.
+func (r *ConfigScanReport) FormatSummary() string {
+	return FormatReportSummary(r)
+}
+
+// FormatReportSummary renders a concise <=5-line terminal summary of a ConfigScanReport.
+func FormatReportSummary(r *ConfigScanReport) string {
+	if r == nil {
+		return "WardCage Config Scan: no report\n"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "WardCage Config Scan: %d files scanned | Risk: %d/100 (%s)\n",
+		r.Summary.FilesScanned, r.RiskScore, r.RiskLevel)
+	fmt.Fprintf(&b, "Findings: %d (CRITICAL=%d, HIGH=%d, MEDIUM=%d, LOW=%d)\n",
+		r.Summary.TotalFindings, r.Summary.Critical, r.Summary.High, r.Summary.Medium, r.Summary.Low)
+	if r.LethalTrifecta != nil && r.LethalTrifecta.Detected {
+		fmt.Fprintf(&b, "Lethal Trifecta: DETECTED (private=[%s], untrusted=[%s], exfil=[%s])\n",
+			strings.Join(r.LethalTrifecta.PrivateDataServers, ","),
+			strings.Join(r.LethalTrifecta.UntrustedContentServers, ","),
+			strings.Join(r.LethalTrifecta.ExfilSinkServers, ","))
+	}
+	if r.Summary.TotalFindings > 0 {
+		b.WriteString("Next: run `wardcage setup` to protect detected MCP servers safely.\n")
+	} else {
+		b.WriteString("Status: no issues detected across scanned MCP client configurations.\n")
+	}
+	return b.String()
 }
 
 // FormatReportTerminal renders a human-readable terminal report (never revealing full secrets).
@@ -530,6 +733,11 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 	return findings
 }
 
+// IsWrappedWithWardCage reports whether command/args invoke wardcage (or legacy mcp-guard) wrap.
+func IsWrappedWithWardCage(command string, args []string) bool {
+	return isWrappedWithWardCage(command, args)
+}
+
 func isWrappedWithWardCage(command string, args []string) bool {
 	normalized := strings.ReplaceAll(strings.TrimSpace(command), `\`, "/")
 	base := strings.ToLower(path.Base(normalized))
@@ -542,6 +750,11 @@ func isWrappedWithWardCage(command string, args []string) bool {
 		}
 	}
 	return false
+}
+
+// IsWrappedHTTPURL reports whether rawURL routes through the local wardcage HTTP proxy.
+func IsWrappedHTTPURL(rawURL string) bool {
+	return isWrappedHTTPURL(rawURL)
 }
 
 func isWrappedHTTPURL(rawURL string) bool {
@@ -583,6 +796,39 @@ func quoteArgIfNeeded(s string) string {
 	return s
 }
 
+var (
+	nonSecretKeySuffixes = []string{
+		"_MODE", "_TYPE", "_PROVIDER", "_ENDPOINT", "_URL", "_URI",
+		"_HOST", "_DOMAIN", "_REALM", "_ISSUER", "_POLICY", "_ALGO",
+		"_ALGORITHM", "_METHOD", "_FORMAT", "_SCHEME", "_FLOW",
+		"_ENABLED", "_REQUIRED", "_TIMEOUT", "_TTL", "_HEADER",
+		"_NAME", "_PATH", "_FILE", "_DIR", "_SCOPE", "_SCOPES",
+		"_AUDIENCE", "_CLIENT_ID",
+	}
+	benignConfigValues = map[string]bool{
+		"true": true, "false": true, "yes": true, "no": true, "on": true, "off": true,
+		"none": true, "null": true, "auto": true, "default": true,
+		"oauth": true, "oauth2": true, "oidc": true, "pkce": true,
+		"bearer": true, "basic": true, "digest": true, "saml": true, "jwt": true,
+		"apikey": true, "api_key": true, "hmac": true, "rs256": true, "hs256": true, "es256": true,
+		"mtls": true, "tls": true, "ssl": true, "strict": true, "relaxed": true,
+		"optional": true, "required": true, "interactive": true, "headless": true,
+		"local": true, "remote": true, "system": true, "environment": true, "env": true,
+		"token": true, "code": true, "client_credentials": true,
+		"authorization_code": true, "refresh_token": true,
+	}
+)
+
+// IsPlaintextSecretEntry reports whether key/val represents a hardcoded plaintext credential.
+func IsPlaintextSecretEntry(key, val string) bool {
+	return isPlaintextSecretEntry(key, val)
+}
+
+// IsSecretPlaceholder reports whether val is a safe env/secret reference placeholder.
+func IsSecretPlaceholder(val string) bool {
+	return isSecretPlaceholder(val)
+}
+
 func isPlaintextSecretEntry(key, val string) bool {
 	trimmed := strings.TrimSpace(val)
 	if trimmed == "" || isSecretPlaceholder(trimmed) {
@@ -591,7 +837,25 @@ func isPlaintextSecretEntry(key, val string) bool {
 	if reKnownSecretValue.MatchString(trimmed) || reEmbeddedSecretValue.MatchString(trimmed) {
 		return true
 	}
+
+	// Non-credential HTTP/HTTPS URLs (e.g. TOKEN_ENDPOINT = "https://oauth.example.com/token")
+	// without embedded userinfo must not trigger PLAINTEXT_SECRET.
+	if u, err := url.Parse(trimmed); err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != "" {
+		return u.User != nil
+	}
+
+	lowerVal := strings.ToLower(trimmed)
+	if benignConfigValues[lowerVal] {
+		return false
+	}
+
 	upperKey := strings.ToUpper(strings.TrimSpace(key))
+	for _, sfx := range nonSecretKeySuffixes {
+		if strings.HasSuffix(upperKey, sfx) {
+			return false
+		}
+	}
+
 	for _, frag := range sensitiveKeyFragments {
 		if strings.Contains(upperKey, frag) {
 			return true
@@ -688,20 +952,26 @@ func isBroadRootMount(arg, homeDir string) bool {
 // --- Lethal Trifecta Cross-Server Composition Risk Scoring ---
 
 var (
-	trifectaPrivateKeywords = []string{
-		"filesystem", "sqlite", "postgres", "postgresql", "mysql", "mariadb",
-		"mongodb", "redis", "database", "memory", "obsidian", "notes",
-		"local-files", "gdrive", "notion",
+	trifectaPrivateTokens = map[string]bool{
+		"filesystem": true, "fs": true, "sqlite": true, "postgres": true, "postgresql": true,
+		"mysql": true, "mariadb": true, "mongodb": true, "redis": true, "database": true,
+		"db": true, "memory": true, "obsidian": true, "notes": true, "gdrive": true, "notion": true,
 	}
-	trifectaUntrustedKeywords = []string{
-		"github", "gitlab", "fetch", "puppeteer", "playwright", "browser",
-		"search", "brave", "tavily", "firecrawl", "gmail", "email", "imap",
-		"slack", "discord", "linear", "jira", "confluence",
+	trifectaUntrustedTokens = map[string]bool{
+		"github": true, "gitlab": true, "fetch": true, "puppeteer": true, "playwright": true,
+		"browser": true, "search": true, "brave": true, "tavily": true, "firecrawl": true,
+		"gmail": true, "email": true, "imap": true, "slack": true, "discord": true,
+		"linear": true, "jira": true, "confluence": true, "web": true,
 	}
-	trifectaExfilKeywords = []string{
-		"shell", "bash", "terminal", "exec", "powershell",
-		"github", "gitlab", "slack", "discord", "gmail", "email", "smtp",
-		"http", "fetch", "curl", "webhook", "puppeteer", "playwright",
+	trifectaExfilTokens = map[string]bool{
+		"shell": true, "bash": true, "terminal": true, "exec": true, "powershell": true,
+		"github": true, "gitlab": true, "slack": true, "discord": true, "gmail": true,
+		"email": true, "smtp": true, "http": true, "fetch": true, "curl": true,
+		"webhook": true, "puppeteer": true, "playwright": true, "cmd": true,
+	}
+	scriptExtensions = map[string]bool{
+		".js": true, ".ts": true, ".mjs": true, ".cjs": true,
+		".py": true, ".exe": true, ".sh": true, ".cmd": true, ".bat": true,
 	}
 )
 
@@ -718,18 +988,66 @@ func splitAlnumTokens(s string) map[string]bool {
 	return toks
 }
 
-func containsAnyKeyword(corpus string, tokens map[string]bool, keywords []string, exactTokens []string) bool {
-	for _, kw := range keywords {
-		if strings.Contains(corpus, kw) {
-			return true
-		}
-	}
-	for _, tok := range exactTokens {
-		if tokens[tok] {
+func containsAnyToken(tokens map[string]bool, dict map[string]bool) bool {
+	for tok := range tokens {
+		if dict[tok] {
 			return true
 		}
 	}
 	return false
+}
+
+func isLikelyFilesystemPathArg(arg string) bool {
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "@") {
+		return false
+	}
+	if strings.Contains(trimmed, "://") {
+		return false
+	}
+	if trimmed == "." || trimmed == ".." || trimmed == "~" {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "/") ||
+		strings.HasPrefix(trimmed, "./") ||
+		strings.HasPrefix(trimmed, "../") ||
+		strings.HasPrefix(trimmed, "~/") ||
+		strings.HasPrefix(trimmed, `~\`) ||
+		strings.HasPrefix(trimmed, `\`) {
+		return true
+	}
+	if len(trimmed) >= 2 && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) && trimmed[1] == ':' {
+		return true
+	}
+	return strings.ContainsAny(trimmed, `/\`)
+}
+
+func extractServerIdentityParts(srv parsedMCPServer) []string {
+	parts := make([]string, 0, 3+len(srv.Args))
+	parts = append(parts, srv.Name)
+	if cmd := strings.TrimSpace(srv.Command); cmd != "" {
+		if isLikelyFilesystemPathArg(cmd) {
+			parts = append(parts, filepath.Base(cmd))
+		} else {
+			parts = append(parts, cmd)
+		}
+	}
+	if srv.URL != "" {
+		parts = append(parts, srv.URL)
+	}
+	for _, arg := range srv.Args {
+		if isLikelyFilesystemPathArg(arg) {
+			// Ignore directory workspace paths (e.g. /workspace/github/my-memory-app) to avoid
+			// false positives; only inspect executable script basenames if present.
+			ext := strings.ToLower(filepath.Ext(strings.TrimSpace(arg)))
+			if scriptExtensions[ext] {
+				parts = append(parts, filepath.Base(arg))
+			}
+			continue
+		}
+		parts = append(parts, arg)
+	}
+	return parts
 }
 
 func hasSensitiveEnvOrSecret(srv parsedMCPServer) bool {
@@ -737,22 +1055,10 @@ func hasSensitiveEnvOrSecret(srv parsedMCPServer) bool {
 		if isPlaintextSecretEntry(k, v) {
 			return true
 		}
-		upperKey := strings.ToUpper(strings.TrimSpace(k))
-		for _, frag := range sensitiveKeyFragments {
-			if strings.Contains(upperKey, frag) {
-				return true
-			}
-		}
 	}
 	for k, v := range srv.Headers {
 		if isPlaintextSecretEntry(k, v) {
 			return true
-		}
-		upperKey := strings.ToUpper(strings.TrimSpace(k))
-		for _, frag := range sensitiveKeyFragments {
-			if strings.Contains(upperKey, frag) {
-				return true
-			}
 		}
 	}
 	for _, arg := range srv.Args {
@@ -781,13 +1087,11 @@ func evaluateLethalTrifecta(records []scannedServerRecord, homeDir string) (*Let
 			continue
 		}
 
-		parts := make([]string, 0, 3+len(srv.Args))
-		parts = append(parts, srv.Name, srv.Command, srv.URL)
-		parts = append(parts, srv.Args...)
-		corpus := strings.ToLower(strings.Join(parts, " "))
-		tokens := splitAlnumTokens(corpus)
+		identity := strings.ToLower(strings.Join(extractServerIdentityParts(srv), " "))
+		tokens := splitAlnumTokens(identity)
 
-		isPrivate := containsAnyKeyword(corpus, tokens, trifectaPrivateKeywords, []string{"db"}) ||
+		isPrivate := containsAnyToken(tokens, trifectaPrivateTokens) ||
+			strings.Contains(identity, "local-files") ||
 			hasSensitiveEnvOrSecret(srv)
 		if !isPrivate {
 			for _, arg := range srv.Args {
@@ -798,11 +1102,8 @@ func evaluateLethalTrifecta(records []scannedServerRecord, homeDir string) (*Let
 			}
 		}
 
-		isUntrusted := srv.URL != "" ||
-			containsAnyKeyword(corpus, tokens, trifectaUntrustedKeywords, []string{"web"})
-
-		isExfil := srv.URL != "" ||
-			containsAnyKeyword(corpus, tokens, trifectaExfilKeywords, []string{"cmd"})
+		isUntrusted := srv.URL != "" || containsAnyToken(tokens, trifectaUntrustedTokens)
+		isExfil := srv.URL != "" || containsAnyToken(tokens, trifectaExfilTokens)
 
 		if isPrivate || isUntrusted || isExfil {
 			if firstFile == "" {
@@ -1031,8 +1332,10 @@ func parseJSONMCPServersWithFindings(filePath, format string, data []byte) ([]pa
 					srv.Args = append(srv.Args, parts[1:]...)
 				}
 			}
-			if u, ok := obj["url"].(string); ok {
+			if u, ok := obj["url"].(string); ok && strings.TrimSpace(u) != "" {
 				srv.URL = u
+			} else if su, ok := obj["serverUrl"].(string); ok && strings.TrimSpace(su) != "" {
+				srv.URL = su
 			}
 			if !srv.IsCommandArray {
 				if rawArgs, ok := obj["args"].([]any); ok {
@@ -1224,9 +1527,16 @@ func parseTOMLMCPServers(data []byte) ([]parsedMCPServer, error) {
 		fullPath = append(fullPath, currentSection...)
 		fullPath = append(fullPath, keyPath...)
 
-		if srvName, subPath, ok := matchTOMLMCPTable(fullPath); ok && len(subPath) > 0 {
-			srv := ensureServer(srvName)
-			applyTOMLServerField(srv, subPath, val)
+		if srvName, subPath, ok := matchTOMLMCPTable(fullPath); ok {
+			if len(subPath) > 0 {
+				srv := ensureServer(srvName)
+				applyTOMLServerField(srv, subPath, val)
+			} else if tbl, isTbl := val.(map[string]any); isTbl {
+				srv := ensureServer(srvName)
+				for fk, fv := range tbl {
+					applyTOMLServerField(srv, []string{fk}, fv)
+				}
+			}
 		}
 	}
 

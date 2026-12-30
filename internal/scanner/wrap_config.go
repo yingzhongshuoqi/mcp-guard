@@ -4,15 +4,16 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -60,16 +61,16 @@ type ConfigTransformReport struct {
 	Files  []ConfigTransformFileResult `json:"files"`
 }
 
-// NormalizeConfigClient validates and normalizes a client filter flag.
+// NormalizeConfigClient validates and normalizes a client filter flag across all 9 supported clients.
 func NormalizeConfigClient(raw string) (string, error) {
 	norm := strings.ToLower(strings.TrimSpace(raw))
 	switch norm {
 	case "", "all":
 		return "all", nil
-	case "claude", "cursor", "vscode", "windsurf", "codex", "opencode":
+	case "claude", "cursor", "vscode", "windsurf", "codex", "opencode", "antigravity", "hermes":
 		return norm, nil
 	default:
-		return "", fmt.Errorf("unsupported client %q (expected claude, cursor, vscode, windsurf, codex, opencode, or all)", raw)
+		return "", fmt.Errorf("unsupported client %q (expected claude, cursor, vscode, windsurf, codex, opencode, antigravity, hermes, or all)", raw)
 	}
 }
 
@@ -86,6 +87,11 @@ func isTestBinary() bool {
 	return false
 }
 
+// ResolveWrapBinaryPath resolves the wardcage binary path to embed in wrapped configs.
+func ResolveWrapBinaryPath(explicit string) string {
+	return resolveWrapBinaryPath(explicit)
+}
+
 func resolveWrapBinaryPath(explicit string) string {
 	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
 		return filepath.Clean(trimmed)
@@ -96,6 +102,11 @@ func resolveWrapBinaryPath(explicit string) string {
 		}
 	}
 	return "wardcage"
+}
+
+// ResolveWrapConfigPath resolves an explicit config path to a cleaned absolute path.
+func ResolveWrapConfigPath(raw string) string {
+	return resolveWrapConfigPath(raw)
 }
 
 func resolveWrapConfigPath(raw string) string {
@@ -397,170 +408,24 @@ func collectSecretWarnings(srv parsedMCPServer) []string {
 	return warnings
 }
 
+// TransformConfigBytes losslessly wraps or unwraps MCP servers in raw config bytes
+// for JSON, JSONC, or TOML formats without mutating unrelated comments or formatting.
+func TransformConfigBytes(filePath, format string, data []byte, wrap bool, binaryPath, absConfigPath string) ([]byte, ConfigTransformFileResult, error) {
+	if strings.TrimSpace(format) == "" {
+		format = detectConfigFormat(filePath)
+	}
+	switch format {
+	case "toml":
+		return transformTOMLConfig(filePath, format, data, wrap, binaryPath, absConfigPath)
+	default:
+		return transformJSONConfig(filePath, format, data, wrap, binaryPath, absConfigPath)
+	}
+}
+
 // --- JSON / JSONC transformation ---
 
 func transformJSONConfig(filePath, format string, data []byte, wrap bool, binaryPath, absConfigPath string) ([]byte, ConfigTransformFileResult, error) {
-	res := ConfigTransformFileResult{
-		FilePath: filePath,
-		Format:   format,
-	}
-
-	trimmed := bytes.TrimSpace(stripJSONC(data))
-	if len(trimmed) == 0 {
-		return data, res, nil
-	}
-
-	var root map[string]any
-	if err := json.Unmarshal(trimmed, &root); err != nil {
-		return nil, res, fmt.Errorf("parse %q: %w", filePath, err)
-	}
-	if root == nil {
-		return data, res, nil
-	}
-
-	processServerMap := func(m map[string]any) error {
-		names := make([]string, 0, len(m))
-		for k := range m {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-
-		for _, name := range names {
-			obj, ok := m[name].(map[string]any)
-			if !ok || obj == nil {
-				continue
-			}
-
-			srv := parsedMCPServer{
-				Name:    name,
-				Env:     make(map[string]string),
-				Headers: make(map[string]string),
-			}
-			for _, envKey := range []string{"env", "environment"} {
-				if rawEnv, ok := obj[envKey].(map[string]any); ok {
-					for ek, ev := range rawEnv {
-						if ev != nil {
-							srv.Env[ek] = fmt.Sprint(ev)
-						}
-					}
-				}
-			}
-			if rawHdrs, ok := obj["headers"].(map[string]any); ok {
-				for hk, hv := range rawHdrs {
-					if hv != nil {
-						srv.Headers[hk] = fmt.Sprint(hv)
-					}
-				}
-			}
-
-			switch cmdVal := obj["command"].(type) {
-			case string:
-				srv.Command = cmdVal
-				srv.Args = extractAnyStrings(obj["args"])
-			case []any:
-				srv.IsCommandArray = true
-				parts := extractAnyStrings(cmdVal)
-				if len(parts) > 0 {
-					srv.Command = parts[0]
-					srv.Args = parts[1:]
-				}
-			}
-			if u, ok := obj["url"].(string); ok {
-				srv.URL = u
-			}
-
-			res.SecretWarnings = append(res.SecretWarnings, collectSecretWarnings(srv)...)
-
-			if srv.Command == "" {
-				if srv.URL != "" {
-					res.SkippedServers = append(res.SkippedServers, name)
-				}
-				continue
-			}
-
-			alreadyWrapped := isWrappedWithWardCage(srv.Command, srv.Args)
-			if wrap {
-				if alreadyWrapped {
-					res.SkippedServers = append(res.SkippedServers, name)
-					continue
-				}
-				wrapperArgs := buildWrapperArgs(absConfigPath, name, srv.Command, srv.Args)
-				if srv.IsCommandArray {
-					newCmd := make([]string, 0, 1+len(wrapperArgs))
-					newCmd = append(newCmd, binaryPath)
-					newCmd = append(newCmd, wrapperArgs...)
-					obj["command"] = newCmd
-				} else {
-					obj["command"] = binaryPath
-					obj["args"] = wrapperArgs
-				}
-				res.WrappedServers = append(res.WrappedServers, name)
-				res.Changed = true
-			} else {
-				if !alreadyWrapped {
-					res.SkippedServers = append(res.SkippedServers, name)
-					continue
-				}
-				origSlice, err := extractUnwrappedCommand(name, srv.Args)
-				if err != nil {
-					return err
-				}
-				if srv.IsCommandArray {
-					obj["command"] = origSlice
-				} else {
-					obj["command"] = origSlice[0]
-					if len(origSlice) > 1 {
-						obj["args"] = origSlice[1:]
-					} else {
-						delete(obj, "args")
-					}
-				}
-				res.UnwrappedServers = append(res.UnwrappedServers, name)
-				res.Changed = true
-			}
-		}
-		return nil
-	}
-
-	for _, key := range []string{"mcpServers", "servers", "mcp_servers", "mcp"} {
-		if m, ok := root[key].(map[string]any); ok {
-			if err := processServerMap(m); err != nil {
-				return nil, res, fmt.Errorf("%s: %w", filePath, err)
-			}
-		}
-	}
-
-	if projects, ok := root["projects"].(map[string]any); ok {
-		projNames := make([]string, 0, len(projects))
-		for k := range projects {
-			projNames = append(projNames, k)
-		}
-		sort.Strings(projNames)
-		for _, proj := range projNames {
-			projObj, ok := projects[proj].(map[string]any)
-			if !ok {
-				continue
-			}
-			if m, ok := projObj["mcpServers"].(map[string]any); ok {
-				if err := processServerMap(m); err != nil {
-					return nil, res, fmt.Errorf("%s (%s): %w", filePath, proj, err)
-				}
-			}
-		}
-	}
-
-	if !res.Changed {
-		return data, res, nil
-	}
-
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(root); err != nil {
-		return nil, res, fmt.Errorf("encode %q: %w", filePath, err)
-	}
-	return buf.Bytes(), res, nil
+	return transformJSONCLossless(filePath, format, data, wrap, binaryPath, absConfigPath)
 }
 
 func extractAnyStrings(raw any) []string {
@@ -582,13 +447,18 @@ func extractAnyStrings(raw any) []string {
 // --- TOML in-place transformation ---
 
 type tomlFieldSpan struct {
-	valStart      int
-	valEnd        int
-	lineStart     int
-	stmtBeforeEOL int
-	lineEndWithNL int
-	indent        string
-	keyPrefix     string
+	valStart          int
+	valEnd            int
+	lineStart         int
+	stmtBeforeEOL     int
+	lineEndWithNL     int
+	indent            string
+	keyPrefix         string
+	inInlineTable     bool
+	inlineEntryStart  int
+	inlineEntryEnd    int
+	inlineCommaBefore int
+	inlineCommaAfter  int
 }
 
 type tomlServerSpans struct {
@@ -663,6 +533,12 @@ func transformTOMLConfig(filePath, format string, data []byte, wrap bool, binary
 					end:         sp.argsSpan.valEnd,
 					replacement: formattedArgs,
 				})
+			} else if sp.cmdSpan.inInlineTable {
+				edits = append(edits, tomlTextEdit{
+					start:       sp.cmdSpan.valEnd,
+					end:         sp.cmdSpan.valEnd,
+					replacement: ", args = " + formattedArgs,
+				})
 			} else {
 				edits = append(edits, tomlTextEdit{
 					start:       sp.cmdSpan.stmtBeforeEOL,
@@ -694,6 +570,12 @@ func transformTOMLConfig(filePath, format string, data []byte, wrap bool, binary
 						end:         sp.argsSpan.valEnd,
 						replacement: formattedArgs,
 					})
+				} else if sp.cmdSpan.inInlineTable {
+					edits = append(edits, tomlTextEdit{
+						start:       sp.cmdSpan.valEnd,
+						end:         sp.cmdSpan.valEnd,
+						replacement: ", args = " + formattedArgs,
+					})
 				} else {
 					edits = append(edits, tomlTextEdit{
 						start:       sp.cmdSpan.stmtBeforeEOL,
@@ -702,11 +584,37 @@ func transformTOMLConfig(filePath, format string, data []byte, wrap bool, binary
 					})
 				}
 			} else if sp.argsSpan != nil {
-				edits = append(edits, tomlTextEdit{
-					start:       sp.argsSpan.lineStart,
-					end:         sp.argsSpan.lineEndWithNL,
-					replacement: "",
-				})
+				if sp.argsSpan.inInlineTable {
+					if sp.argsSpan.inlineCommaBefore >= 0 {
+						edits = append(edits, tomlTextEdit{
+							start:       sp.argsSpan.inlineCommaBefore,
+							end:         sp.argsSpan.inlineEntryEnd,
+							replacement: "",
+						})
+					} else if sp.argsSpan.inlineCommaAfter >= 0 {
+						delEnd := sp.argsSpan.inlineCommaAfter + 1
+						for delEnd < len(text) && (text[delEnd] == ' ' || text[delEnd] == '\t') {
+							delEnd++
+						}
+						edits = append(edits, tomlTextEdit{
+							start:       sp.argsSpan.inlineEntryStart,
+							end:         delEnd,
+							replacement: "",
+						})
+					} else {
+						edits = append(edits, tomlTextEdit{
+							start:       sp.argsSpan.inlineEntryStart,
+							end:         sp.argsSpan.inlineEntryEnd,
+							replacement: "",
+						})
+					}
+				} else {
+					edits = append(edits, tomlTextEdit{
+						start:       sp.argsSpan.lineStart,
+						end:         sp.argsSpan.lineEndWithNL,
+						replacement: "",
+					})
+				}
 			}
 			res.UnwrappedServers = append(res.UnwrappedServers, name)
 			res.Changed = true
@@ -814,6 +722,22 @@ func scanTOMLServerSpans(text string) (map[string]*tomlServerSpans, []string, er
 		p.pos++
 		p.skipInlineSpaces()
 
+		fullPath := make([]string, 0, len(currentSection)+len(keyPath))
+		fullPath = append(fullPath, currentSection...)
+		fullPath = append(fullPath, keyPath...)
+
+		if srvName, subPath, ok := matchTOMLMCPTable(fullPath); ok && len(subPath) == 0 && !p.eof() && p.peek() == '{' {
+			sp := ensure(srvName)
+			if err := scanTOMLInlineServerSpans(p, sp); err != nil {
+				return nil, nil, err
+			}
+			p.skipInlineSpaces()
+			if !p.eof() && p.peek() == '#' {
+				p.skipLineComment()
+			}
+			continue
+		}
+
 		valStart := p.pos
 		if _, err := p.parseValue(); err != nil {
 			return nil, nil, err
@@ -832,10 +756,6 @@ func scanTOMLServerSpans(text string) (map[string]*tomlServerSpans, []string, er
 			lineEndWithNL++
 		}
 
-		fullPath := make([]string, 0, len(currentSection)+len(keyPath))
-		fullPath = append(fullPath, currentSection...)
-		fullPath = append(fullPath, keyPath...)
-
 		if srvName, subPath, ok := matchTOMLMCPTable(fullPath); ok && len(subPath) == 1 {
 			sp := ensure(srvName)
 			keyPrefix := ""
@@ -847,13 +767,15 @@ func scanTOMLServerSpans(text string) (map[string]*tomlServerSpans, []string, er
 				keyPrefix = strings.Join(prefixParts, ".") + "."
 			}
 			fspan := &tomlFieldSpan{
-				valStart:      valStart,
-				valEnd:        valEnd,
-				lineStart:     lineStart,
-				stmtBeforeEOL: stmtBeforeEOL,
-				lineEndWithNL: lineEndWithNL,
-				indent:        indent,
-				keyPrefix:     keyPrefix,
+				valStart:          valStart,
+				valEnd:            valEnd,
+				lineStart:         lineStart,
+				stmtBeforeEOL:     stmtBeforeEOL,
+				lineEndWithNL:     lineEndWithNL,
+				indent:            indent,
+				keyPrefix:         keyPrefix,
+				inlineCommaBefore: -1,
+				inlineCommaAfter:  -1,
 			}
 			switch subPath[0] {
 			case "command":
@@ -865,6 +787,82 @@ func scanTOMLServerSpans(text string) (map[string]*tomlServerSpans, []string, er
 	}
 
 	return spansMap, order, nil
+}
+
+func scanTOMLInlineServerSpans(p *tomlParser, sp *tomlServerSpans) error {
+	if p.eof() || p.src[p.pos] != '{' {
+		return errors.New("expected '{'")
+	}
+	p.pos++
+
+	prevCommaPos := -1
+	for {
+		p.skipWhitespaceAndComments()
+		if p.eof() {
+			return errors.New("unterminated inline table")
+		}
+		if p.peek() == '}' {
+			p.pos++
+			return nil
+		}
+
+		entryStart := p.pos
+		subKey, err := p.parseKeyPath('=')
+		if err != nil {
+			return err
+		}
+		p.skipInlineSpaces()
+		if p.eof() || p.peek() != '=' {
+			return errors.New("expected '=' in inline table")
+		}
+		p.pos++
+		p.skipInlineSpaces()
+
+		valStart := p.pos
+		if _, err := p.parseValue(); err != nil {
+			return err
+		}
+		valEnd := p.pos
+
+		p.skipWhitespaceAndComments()
+		if p.eof() {
+			return errors.New("unterminated inline table")
+		}
+
+		commaAfter := -1
+		if p.peek() == ',' {
+			commaAfter = p.pos
+			p.pos++
+		}
+
+		if len(subKey) == 1 {
+			fspan := &tomlFieldSpan{
+				valStart:          valStart,
+				valEnd:            valEnd,
+				inInlineTable:     true,
+				inlineEntryStart:  entryStart,
+				inlineEntryEnd:    valEnd,
+				inlineCommaBefore: prevCommaPos,
+				inlineCommaAfter:  commaAfter,
+			}
+			switch subKey[0] {
+			case "command":
+				sp.cmdSpan = fspan
+			case "args":
+				sp.argsSpan = fspan
+			}
+		}
+
+		if commaAfter >= 0 {
+			prevCommaPos = commaAfter
+			continue
+		}
+		if p.peek() == '}' {
+			p.pos++
+			return nil
+		}
+		return fmt.Errorf("expected ',' or '}' in inline table at offset %d", p.pos)
+	}
 }
 
 func formatTOMLKeySegment(seg string) string {
@@ -998,6 +996,23 @@ func findLatestBackup(filePath, backupDir string) (string, error) {
 	return candidates[len(candidates)-1].path, nil
 }
 
+// AtomicWriteFile writes data to targetPath atomically with Windows MSIX sharing-violation retry.
+func AtomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
+	return atomicWriteFile(targetPath, data, perm)
+}
+
+func isTransientWindowsWriteErr(err error) bool {
+	if runtime.GOOS != "windows" || err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		// ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+		return errno == 5 || errno == 32 || errno == 33
+	}
+	return errors.Is(err, os.ErrPermission)
+}
+
 func atomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
 	parentDir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
@@ -1029,11 +1044,26 @@ func atomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
 	if err := os.Chmod(tmpPath, perm); err != nil {
 		return fmt.Errorf("chmod temp file: %w", err)
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return fmt.Errorf("rename temp file to %q: %w", targetPath, err)
+
+	backoffs := []time.Duration{20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond}
+	var renameErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		renameErr = os.Rename(tmpPath, targetPath)
+		if renameErr == nil {
+			committed = true
+			return nil
+		}
+		if !isTransientWindowsWriteErr(renameErr) || attempt == len(backoffs) {
+			break
+		}
+		time.Sleep(backoffs[attempt])
 	}
-	committed = true
-	return nil
+	return fmt.Errorf("rename temp file to %q: %w", targetPath, renameErr)
+}
+
+// BuildUnifiedPreviewDiff renders a line-level unified preview diff between oldText and newText.
+func BuildUnifiedPreviewDiff(filePath, oldText, newText string) string {
+	return buildUnifiedPreviewDiff(filePath, oldText, newText)
 }
 
 // --- Unified-style preview diff ---
