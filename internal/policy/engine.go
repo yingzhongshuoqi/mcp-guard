@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/cel-go/cel"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -35,6 +36,13 @@ type EvalResult struct {
 	PathPrefixes  []string
 }
 
+// ToolAnnotations captures MCP tool hint annotations used to preserve or elevate risk.
+type ToolAnnotations struct {
+	ReadOnlyHint    bool `json:"readOnlyHint"`
+	DestructiveHint bool `json:"destructiveHint"`
+	OpenWorldHint   bool `json:"openWorldHint"`
+}
+
 type toolPolicyKey struct {
 	serverID string
 	toolName string
@@ -53,8 +61,9 @@ type Engine struct {
 	cfg      *config.Config
 	policies map[toolPolicyKey]*compiledToolPolicy
 
-	mu                sync.RWMutex
-	registeredSchemas map[toolPolicyKey]*jsonschema.Schema
+	mu                    sync.RWMutex
+	registeredSchemas     map[toolPolicyKey]*jsonschema.Schema
+	registeredAnnotations map[toolPolicyKey]ToolAnnotations
 }
 
 // NewEngine compiles all configured schema_overrides and cel_condition expressions
@@ -72,9 +81,10 @@ func NewEngineForServer(cfg *config.Config, onlyServerID string) (*Engine, error
 
 	var celEnv *cel.Env
 	eng := &Engine{
-		cfg:               cfg,
-		policies:          make(map[toolPolicyKey]*compiledToolPolicy),
-		registeredSchemas: make(map[toolPolicyKey]*jsonschema.Schema),
+		cfg:                   cfg,
+		policies:              make(map[toolPolicyKey]*compiledToolPolicy),
+		registeredSchemas:     make(map[toolPolicyKey]*jsonschema.Schema),
+		registeredAnnotations: make(map[toolPolicyKey]ToolAnnotations),
 	}
 
 	compileServer := func(serverID string, srv config.ServerConfig) error {
@@ -180,7 +190,45 @@ func (e *Engine) RegisterToolSchema(serverID, rawToolName string, inputSchema js
 	}
 
 	e.mu.Lock()
+	if e.registeredSchemas == nil {
+		e.registeredSchemas = make(map[toolPolicyKey]*jsonschema.Schema)
+	}
 	e.registeredSchemas[key] = compiled
+	e.mu.Unlock()
+	return nil
+}
+
+// RegisterToolAnnotations parses and stores optional MCP tool annotations for a tool.
+// Empty or "null" payloads clear any prior annotations for the tool without error.
+func (e *Engine) RegisterToolAnnotations(serverID, rawToolName string, rawAnnotations json.RawMessage) error {
+	if e == nil {
+		return fmt.Errorf("policy engine is nil")
+	}
+	if strings.TrimSpace(rawToolName) == "" {
+		return fmt.Errorf("tool name cannot be empty")
+	}
+
+	key := toolPolicyKey{serverID: serverID, toolName: rawToolName}
+	trimmed := bytes.TrimSpace(rawAnnotations)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		e.mu.Lock()
+		if e.registeredAnnotations != nil {
+			delete(e.registeredAnnotations, key)
+		}
+		e.mu.Unlock()
+		return nil
+	}
+
+	var ann ToolAnnotations
+	if err := json.Unmarshal(trimmed, &ann); err != nil {
+		return fmt.Errorf("server %q tool %q: invalid annotations: %w", serverID, rawToolName, err)
+	}
+
+	e.mu.Lock()
+	if e.registeredAnnotations == nil {
+		e.registeredAnnotations = make(map[toolPolicyKey]ToolAnnotations)
+	}
+	e.registeredAnnotations[key] = ann
 	e.mu.Unlock()
 	return nil
 }
@@ -225,6 +273,7 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 
 	e.mu.RLock()
 	schema := e.registeredSchemas[key]
+	ann, hasAnn := e.registeredAnnotations[key]
 	e.mu.RUnlock()
 	if schema == nil && cp != nil {
 		schema = cp.overrideSchema
@@ -302,6 +351,20 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 		}
 		if len(cp.allowTool.PathPrefixes) > 0 {
 			res.PathPrefixes = append([]string(nil), cp.allowTool.PathPrefixes...)
+		}
+	} else {
+		riskFloor, inferredTags := inferUndeclaredToolRisk(rawToolName)
+		res.RiskLevel = riskFloor
+		if len(inferredTags) > 0 {
+			res.Tags = inferredTags
+		}
+	}
+
+	// DestructiveHint elevates risk to at least "high"; ReadOnlyHint never downgrades risk.
+	if hasAnn && ann.DestructiveHint {
+		switch strings.ToLower(strings.TrimSpace(res.RiskLevel)) {
+		case "", "low", "medium":
+			res.RiskLevel = "high"
 		}
 	}
 	return res, nil
@@ -481,4 +544,178 @@ func normalizeNumbersForCEL(v any) any {
 	default:
 		return v
 	}
+}
+
+var (
+	highRiskToolTokens = map[string]struct{}{
+		"exec":             {},
+		"shell":            {},
+		"bash":             {},
+		"sh":               {},
+		"cmd":              {},
+		"powershell":       {},
+		"run_sql":          {},
+		"sql":              {},
+		"eval":             {},
+		"browser_evaluate": {},
+		"delete":           {},
+		"remove":           {},
+		"drop":             {},
+		"write":            {},
+		"edit":             {},
+		"patch":            {},
+		"push":             {},
+		"deploy":           {},
+		"k8s":              {},
+		"kubectl":          {},
+		"post":             {},
+		"send":             {},
+		"upload":           {},
+		"curl":             {},
+		"http":             {},
+		"fetch_post":       {},
+		"slack_post":       {},
+		"email":            {},
+	}
+
+	mediumRiskToolTokens = map[string]struct{}{
+		"create": {},
+		"update": {},
+		"put":    {},
+		"set":    {},
+		"modify": {},
+		"append": {},
+		"mkdir":  {},
+		"rename": {},
+		"move":   {},
+		"copy":   {},
+		"chmod":  {},
+		"chown":  {},
+	}
+
+	shellExecTagTokens = map[string]struct{}{
+		"exec":             {},
+		"shell":            {},
+		"bash":             {},
+		"sh":               {},
+		"cmd":              {},
+		"powershell":       {},
+		"eval":             {},
+		"browser_evaluate": {},
+		"run_sql":          {},
+		"sql":              {},
+	}
+
+	writeFSTagTokens = map[string]struct{}{
+		"write":  {},
+		"edit":   {},
+		"patch":  {},
+		"delete": {},
+		"remove": {},
+		"drop":   {},
+		"create": {},
+		"update": {},
+		"put":    {},
+		"modify": {},
+		"append": {},
+		"mkdir":  {},
+		"rename": {},
+		"move":   {},
+		"copy":   {},
+		"chmod":  {},
+		"chown":  {},
+	}
+
+	networkEgressTagTokens = map[string]struct{}{
+		"push":       {},
+		"deploy":     {},
+		"k8s":        {},
+		"kubectl":    {},
+		"post":       {},
+		"send":       {},
+		"upload":     {},
+		"curl":       {},
+		"http":       {},
+		"fetch_post": {},
+		"slack_post": {},
+		"email":      {},
+	}
+)
+
+func inferUndeclaredToolRisk(rawToolName string) (string, []string) {
+	tokens := tokenizeToolName(rawToolName)
+	if len(tokens) == 0 {
+		return "low", nil
+	}
+
+	candidates := make([]string, 0, len(tokens)*2)
+	candidates = append(candidates, tokens...)
+	for i := 0; i+1 < len(tokens); i++ {
+		candidates = append(candidates, tokens[i]+"_"+tokens[i+1])
+	}
+
+	risk := "low"
+	var hasShellExec, hasWriteFS, hasNetworkEgress bool
+	for _, tok := range candidates {
+		if _, ok := highRiskToolTokens[tok]; ok {
+			risk = "high"
+		} else if _, ok := mediumRiskToolTokens[tok]; ok && risk != "high" {
+			risk = "medium"
+		}
+
+		if _, ok := shellExecTagTokens[tok]; ok {
+			hasShellExec = true
+		}
+		if _, ok := writeFSTagTokens[tok]; ok {
+			hasWriteFS = true
+		}
+		if _, ok := networkEgressTagTokens[tok]; ok {
+			hasNetworkEgress = true
+		}
+	}
+
+	var tags []string
+	if hasShellExec {
+		tags = append(tags, "shell_exec")
+	}
+	if hasWriteFS {
+		tags = append(tags, "write_fs")
+	}
+	if hasNetworkEgress {
+		tags = append(tags, "network_egress")
+	}
+	return risk, tags
+}
+
+func tokenizeToolName(rawToolName string) []string {
+	runes := []rune(rawToolName)
+	if len(runes) == 0 {
+		return nil
+	}
+
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := cur[len(cur)-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextIsLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
 }

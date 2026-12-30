@@ -134,15 +134,31 @@ func BuildChildEnv(opts EnvOptions) (env []string, secretValues []string, err er
 		setEnvVar(envMap, "LANG", "C.UTF-8")
 	}
 
-	// 2. Explicit Go test-helper allowlist + caller PassthroughAllowlist.
+	// 2. Explicit Go test-helper allowlist + caller PassthroughAllowlist + config passthrough_env.
 	for _, key := range DefaultTestHelperEnvAllowlist {
 		if val, ok := lookupEnv(key); ok {
 			setEnvVar(envMap, key, val)
 		}
 	}
-	for _, key := range opts.PassthroughAllowlist {
+
+	var srv config.ServerConfig
+	var hasServer bool
+	if opts.Config != nil && opts.ServerID != "" {
+		srv, hasServer = opts.Config.Servers[opts.ServerID]
+	}
+
+	passthroughKeys := make([]string, 0, len(opts.PassthroughAllowlist)+len(srv.PassthroughEnv))
+	passthroughKeys = append(passthroughKeys, opts.PassthroughAllowlist...)
+	if hasServer {
+		passthroughKeys = append(passthroughKeys, srv.PassthroughEnv...)
+	}
+
+	for _, key := range passthroughKeys {
 		key = strings.TrimSpace(key)
 		if key == "" || strings.ContainsRune(key, '=') {
+			continue
+		}
+		if isBlockedPassthroughEnvName(key) && (!hasServer || !isDeclaredInjectedSecret(srv, key)) {
 			continue
 		}
 		if val, ok := lookupEnv(key); ok {
@@ -225,4 +241,45 @@ func setEnvVar(envMap map[string]string, key, val string) {
 		}
 	}
 	envMap[key] = val
+}
+
+var blockedPassthroughSubstrings = []string{
+	"SECRET",
+	"TOKEN",
+	"PASSWORD",
+	"PASSWD",
+	"API_KEY",
+	"APIKEY",
+	"PRIVATE_KEY",
+	"AUTH_KEY",
+	"ACCESS_KEY",
+}
+
+func isBlockedPassthroughEnvName(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	for _, sub := range blockedPassthroughSubstrings {
+		if strings.Contains(upper, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeclaredInjectedSecret(srv config.ServerConfig, key string) bool {
+	if len(srv.InjectedSecrets) == 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		for k := range srv.InjectedSecrets {
+			if strings.EqualFold(k, key) {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := srv.InjectedSecrets[key]
+	return ok
 }
