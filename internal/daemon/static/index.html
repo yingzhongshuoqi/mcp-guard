@@ -176,6 +176,42 @@
       font-size: 0.85rem;
       margin: 0.5rem 0 0 0;
     }
+    .sections-stack {
+      display: flex;
+      flex-direction: column;
+    }
+    .alert-banner {
+      padding: 0.65rem 0.85rem;
+      border-radius: 6px;
+      margin: 0.5rem 0;
+      font-size: 0.875rem;
+      font-weight: 600;
+      background: #fee2e2;
+      color: #991b1b;
+      border: 1px solid #fecaca;
+    }
+    .alert-banner.is-warning {
+      background: #fef3c7;
+      color: #92400e;
+      border-color: #fde68a;
+    }
+    .oobe-server-card {
+      border: 1px solid #d1d5db;
+      border-left: 4px solid #0f766e;
+      border-radius: 6px;
+      padding: 0.75rem 1rem;
+      margin-top: 0.5rem;
+      background: #fcfcfd;
+    }
+    .oobe-server-card.is-unwrapped {
+      border-left-color: #d97706;
+    }
+    select {
+      padding: 0.35rem 0.45rem;
+      border: 1px solid #d1d5db;
+      border-radius: 4px;
+      background: #ffffff;
+    }
   </style>
 </head>
 <body>
@@ -196,45 +232,108 @@
     <pre id="output">Ready.</pre>
   </div>
 
-  <div class="panel">
-    <div class="header-row">
-      <h2 id="heading-pending-hitl">Pending HITL Approvals</h2>
-      <div class="header-controls">
-        <span id="hitl-shortcuts-hint" class="hint-text">Shortcuts: Y approve once / N deny</span>
-        <span id="pending-count" class="badge">0 pending</span>
+  <div id="main-sections" class="sections-stack">
+    <div id="oobe-panel" class="panel" style="order: 1;">
+      <div class="header-row">
+        <h2 id="heading-oobe">Local MCP Security Audit &amp; One-Click Protection Overview</h2>
+        <div class="header-controls">
+          <button id="btn-oobe-refresh" type="button">Refresh Audit</button>
+        </div>
       </div>
-    </div>
-    <p id="hitl-empty">No pending approval requests.</p>
-    <div id="hitl-list"></div>
-  </div>
-
-  <div id="pins-panel" class="panel">
-    <div class="header-row">
-      <h2 id="heading-pins">Tool Pins &amp; Drift</h2>
-      <div class="header-controls">
-        <button id="btn-refresh-pins" type="button">Refresh Pins</button>
+      <div id="oobe-summary"></div>
+      <div id="oobe-alerts"></div>
+      <p id="oobe-servers-empty">No local MCP client configurations detected.</p>
+      <div id="oobe-servers-list"></div>
+      <div class="lease-controls">
+        <label><span id="label-oobe-profile">Profile </span>
+          <select id="oobe-profile">
+            <option value="guarded" selected>guarded</option>
+            <option value="observe">observe</option>
+            <option value="strict">strict</option>
+          </select>
+        </label>
+        <label><span id="label-oobe-mode">Mode </span>
+          <select id="oobe-mode">
+            <option value="auto" selected>auto</option>
+            <option value="wrap">wrap</option>
+            <option value="hook">hook</option>
+            <option value="hybrid">hybrid</option>
+          </select>
+        </label>
       </div>
+      <div class="actions">
+        <button id="btn-oobe-preview" type="button">Preview Diff</button>
+        <button id="btn-oobe-apply" class="primary" type="button">Enable Guarded Protection</button>
+      </div>
+      <div class="lease-controls">
+        <label><span id="label-oobe-tx-id">Transaction ID </span><input id="oobe-tx-id" type="text" style="width: 14rem;" placeholder="latest committed tx"></label>
+        <button id="btn-oobe-rollback" class="danger" type="button">Rollback</button>
+      </div>
+      <div id="oobe-diff-list"></div>
+      <pre id="oobe-output">Ready.</pre>
     </div>
-    <p id="pins-empty">No tool pins recorded.</p>
-    <div id="pins-list"></div>
-    <pre id="pins-output">Ready.</pre>
-  </div>
 
-  <div class="panel">
-    <div class="header-row">
-      <h2 id="heading-session-taint">Session Taint Control</h2>
+    <div id="hitl-panel" class="panel" style="order: 2;">
+      <div class="header-row">
+        <h2 id="heading-pending-hitl">Pending HITL Approvals</h2>
+        <div class="header-controls">
+          <span id="hitl-shortcuts-hint" class="hint-text">Shortcuts: Y approve once / N deny</span>
+          <span id="pending-count" class="badge">0 pending</span>
+        </div>
+      </div>
+      <p id="hitl-empty">No pending approval requests.</p>
+      <div id="hitl-list"></div>
     </div>
-    <div class="lease-controls">
-      <label><span id="label-taint-session-id">Session ID</span> <input id="taint-session-id" type="text" style="width: 14rem;" placeholder="session_id"></label>
-      <button id="btn-inspect-taint" type="button">Inspect Taint</button>
+
+    <div id="pins-panel" class="panel" style="order: 3;">
+      <div class="header-row">
+        <h2 id="heading-pins">Tool Pins &amp; Drift</h2>
+        <div class="header-controls">
+          <button id="btn-refresh-pins" type="button">Refresh Pins</button>
+        </div>
+      </div>
+      <p id="pins-empty">No tool pins recorded.</p>
+      <div id="pins-list"></div>
+      <pre id="pins-output">Ready.</pre>
     </div>
-    <div id="taint-info"></div>
-    <div class="lease-controls">
-      <label><span id="label-taint-clear-reason">Reason</span> <input id="taint-clear-reason" type="text" style="width: 16rem;" placeholder="operator reviewed"></label>
-      <label><input id="taint-clear-confirm" type="checkbox"> <span id="label-taint-clear-confirm">Confirm clear taint</span></label>
-      <button id="btn-clear-taint" class="danger" type="button">Clear Taint</button>
+
+    <div id="observations-panel" class="panel" style="order: 4;">
+      <div class="header-row">
+        <h2 id="heading-observations">Observed Tools &amp; Policy Converge</h2>
+        <div class="header-controls">
+          <button id="btn-refresh-observations" type="button">Refresh Observations</button>
+        </div>
+      </div>
+      <p id="observations-empty">No runtime tool observations recorded.</p>
+      <div id="observations-list"></div>
+      <div id="suggestions-list"></div>
+      <div class="lease-controls">
+        <label><span id="label-converge-config-path">Config YAML </span><input id="converge-config-path" type="text" style="width: 16rem;" placeholder="managed.yaml path"></label>
+        <label><span id="label-converge-server-id">Server Filter </span><input id="converge-server-id" type="text" style="width: 10rem;" placeholder="all servers"></label>
+      </div>
+      <div class="actions">
+        <button id="btn-converge-preview" type="button">Preview Converge</button>
+        <button id="btn-converge-apply" class="secondary" type="button">Apply Converge</button>
+      </div>
+      <pre id="observations-output">Ready.</pre>
     </div>
-    <pre id="taint-output">No session inspected.</pre>
+
+    <div id="taint-panel" class="panel" style="order: 5;">
+      <div class="header-row">
+        <h2 id="heading-session-taint">Session Taint Control</h2>
+      </div>
+      <div class="lease-controls">
+        <label><span id="label-taint-session-id">Session ID</span> <input id="taint-session-id" type="text" style="width: 14rem;" placeholder="session_id"></label>
+        <button id="btn-inspect-taint" type="button">Inspect Taint</button>
+      </div>
+      <div id="taint-info"></div>
+      <div class="lease-controls">
+        <label><span id="label-taint-clear-reason">Reason</span> <input id="taint-clear-reason" type="text" style="width: 16rem;" placeholder="operator reviewed"></label>
+        <label><input id="taint-clear-confirm" type="checkbox"> <span id="label-taint-clear-confirm">Confirm clear taint</span></label>
+        <button id="btn-clear-taint" class="danger" type="button">Clear Taint</button>
+      </div>
+      <pre id="taint-output">No session inspected.</pre>
+    </div>
   </div>
 
   <script>
@@ -315,7 +414,44 @@
           "labelConfirmClearTaint": "Confirm clear taint",
           "btnClearTaint": "Clear Taint",
           "taintOutputEmpty": "No session inspected.",
-          "taintSessionRequired": "Session ID is required."
+          "taintSessionRequired": "Session ID is required.",
+          "headingOobe": "Local MCP Security Audit & One-Click Protection Overview",
+          "btnOobeRefresh": "Refresh Audit",
+          "btnOobePreview": "Preview Diff",
+          "btnOobeApply": "Enable Guarded Protection",
+          "btnOobeRollback": "Rollback",
+          "labelOobeProfile": "Profile ",
+          "labelOobeMode": "Mode ",
+          "labelOobeTxId": "Transaction ID ",
+          "placeholderOobeTxId": "latest committed tx",
+          "oobeEmptyServers": "No local MCP client configurations detected.",
+          "oobeOutputReady": "Ready.",
+          "metaRiskScore": "Risk Score",
+          "metaActiveProfile": "Active Profile",
+          "metaClientsDetected": "Clients Detected",
+          "metaDaemonAddr": "Daemon HTTP",
+          "metaActiveTrees": "Active PID Trees",
+          "metaLastTxId": "Last Transaction",
+          "oobeLethalTrifectaAlert": "ALERT: Lethal Trifecta detected — ",
+          "oobePlaintextSecretAlert": "WARNING: Plaintext secrets detected in client configs: ",
+          "oobeWrapped": "Wrapped",
+          "oobeUnwrapped": "Unprotected",
+          "oobeNativeHook": "Native Hook",
+          "oobeUntrusted": "Untrusted Source",
+          "oobePlaintextSecret": "Plaintext Secret",
+          "oobeBroadRoot": "Broad Root",
+          "headingObservations": "Observed Tools & Policy Converge",
+          "btnRefreshObservations": "Refresh Observations",
+          "observationsEmpty": "No runtime tool observations recorded.",
+          "observationsOutputReady": "Ready.",
+          "labelConvergeConfigPath": "Config YAML ",
+          "placeholderConvergeConfigPath": "managed.yaml path",
+          "labelConvergeServerId": "Server Filter ",
+          "placeholderConvergeServerId": "all servers",
+          "btnConvergePreview": "Preview Converge",
+          "btnConvergeApply": "Apply Converge",
+          "obsHitsSuffix": " hits",
+          "obsSuggestedPrefix": "Suggested: "
         },
         "zh": {
           "pageTitle": "WardCage 控制面板",
@@ -388,7 +524,44 @@
           "labelConfirmClearTaint": "确认清除污点",
           "btnClearTaint": "清除污点",
           "taintOutputEmpty": "尚未查看任何会话。",
-          "taintSessionRequired": "请输入会话 ID。"
+          "taintSessionRequired": "请输入会话 ID。",
+          "headingOobe": "本机 MCP 安全体检与一键防护总览",
+          "btnOobeRefresh": "刷新体检",
+          "btnOobePreview": "预览变更 Diff",
+          "btnOobeApply": "启用 Guarded 防护",
+          "btnOobeRollback": "事务回滚",
+          "labelOobeProfile": "安全姿态 ",
+          "labelOobeMode": "保护模式 ",
+          "labelOobeTxId": "事务 ID ",
+          "placeholderOobeTxId": "留空默认最近一次事务",
+          "oobeEmptyServers": "未检测到本机 MCP 客户端配置。",
+          "oobeOutputReady": "就绪。",
+          "metaRiskScore": "风险评分",
+          "metaActiveProfile": "当前姿态",
+          "metaClientsDetected": "已发现客户端",
+          "metaDaemonAddr": "守护进程地址",
+          "metaActiveTrees": "托管进程树",
+          "metaLastTxId": "最近事务",
+          "oobeLethalTrifectaAlert": "高危告警：检测到致命三元组 — ",
+          "oobePlaintextSecretAlert": "警告：客户端配置中发现明文密钥数：",
+          "oobeWrapped": "已接管",
+          "oobeUnwrapped": "未受保护",
+          "oobeNativeHook": "原生 Hook",
+          "oobeUntrusted": "非信任外部源",
+          "oobePlaintextSecret": "明文密钥",
+          "oobeBroadRoot": "过宽根目录",
+          "headingObservations": "运行时工具观测与策略收敛",
+          "btnRefreshObservations": "刷新观测记录",
+          "observationsEmpty": "暂无运行时工具观测记录。",
+          "observationsOutputReady": "就绪。",
+          "labelConvergeConfigPath": "目标策略文件 ",
+          "placeholderConvergeConfigPath": "留空默认 managed.yaml",
+          "labelConvergeServerId": "服务过滤 ",
+          "placeholderConvergeServerId": "留空表示全部服务",
+          "btnConvergePreview": "预览策略收敛",
+          "btnConvergeApply": "应用收敛策略",
+          "obsHitsSuffix": " 次调用",
+          "obsSuggestedPrefix": "建议策略："
         }
       }/*I18N_END*/;
 
@@ -478,6 +651,39 @@
       var taintInfoEl = document.getElementById("taint-info");
       var taintOutEl = document.getElementById("taint-output");
 
+      var oobePanelEl = document.getElementById("oobe-panel");
+      var hitlPanelEl = document.getElementById("hitl-panel");
+      var headingOobeEl = document.getElementById("heading-oobe");
+      var btnOobeRefreshEl = document.getElementById("btn-oobe-refresh");
+      var oobeSummaryEl = document.getElementById("oobe-summary");
+      var oobeAlertsEl = document.getElementById("oobe-alerts");
+      var oobeServersEmptyEl = document.getElementById("oobe-servers-empty");
+      var oobeServersListEl = document.getElementById("oobe-servers-list");
+      var labelOobeProfileEl = document.getElementById("label-oobe-profile");
+      var oobeProfileSelect = document.getElementById("oobe-profile");
+      var labelOobeModeEl = document.getElementById("label-oobe-mode");
+      var oobeModeSelect = document.getElementById("oobe-mode");
+      var btnOobePreviewEl = document.getElementById("btn-oobe-preview");
+      var btnOobeApplyEl = document.getElementById("btn-oobe-apply");
+      var labelOobeTxIdEl = document.getElementById("label-oobe-tx-id");
+      var oobeTxIdInput = document.getElementById("oobe-tx-id");
+      var btnOobeRollbackEl = document.getElementById("btn-oobe-rollback");
+      var oobeDiffListEl = document.getElementById("oobe-diff-list");
+      var oobeOutEl = document.getElementById("oobe-output");
+
+      var headingObservationsEl = document.getElementById("heading-observations");
+      var btnRefreshObservationsEl = document.getElementById("btn-refresh-observations");
+      var observationsEmptyEl = document.getElementById("observations-empty");
+      var observationsListEl = document.getElementById("observations-list");
+      var suggestionsListEl = document.getElementById("suggestions-list");
+      var labelConvergeConfigPathEl = document.getElementById("label-converge-config-path");
+      var convergeConfigPathInput = document.getElementById("converge-config-path");
+      var labelConvergeServerIdEl = document.getElementById("label-converge-server-id");
+      var convergeServerIdInput = document.getElementById("converge-server-id");
+      var btnConvergePreviewEl = document.getElementById("btn-converge-preview");
+      var btnConvergeApplyEl = document.getElementById("btn-converge-apply");
+      var observationsOutEl = document.getElementById("observations-output");
+
       var pendingCards = new Map();
       var cardDrafts = new Map();
       var cardYamlVisible = new Map();
@@ -485,8 +691,12 @@
       var outputState = { kind: "ready", detail: "" };
       var pinsOutputState = { kind: "ready", raw: "" };
       var taintOutputState = { kind: "empty", raw: "" };
+      var oobeOutputState = { kind: "ready", raw: "" };
+      var observationsOutputState = { kind: "ready", raw: "" };
       var lastTaintState = null;
       var lastPins = [];
+      var lastOobeOverview = null;
+      var lastObservationsData = null;
       var sseBackoffMs = 1000;
       var sseReconnectTimer = null;
 
@@ -649,6 +859,28 @@
         taintOutEl.textContent = text;
       }
 
+      function renderOobeOutputState() {
+        if (oobeOutputState.kind === "ready") {
+          oobeOutEl.textContent = t("oobeOutputReady");
+        }
+      }
+
+      function setOobeOutputRaw(text) {
+        oobeOutputState = { kind: "raw", raw: text };
+        oobeOutEl.textContent = text;
+      }
+
+      function renderObservationsOutputState() {
+        if (observationsOutputState.kind === "ready") {
+          observationsOutEl.textContent = t("observationsOutputReady");
+        }
+      }
+
+      function setObservationsOutputRaw(text) {
+        observationsOutputState = { kind: "raw", raw: text };
+        observationsOutEl.textContent = text;
+      }
+
       function applyLanguage() {
         document.documentElement.lang = currentLang;
         updateDocumentTitle();
@@ -660,12 +892,31 @@
         statusEl.textContent = controlToken ? t("tokenLoaded") : t("tokenMissing");
         btnHealthEl.textContent = t("btnHealth");
         btnKillEl.textContent = t("btnKill");
+        headingOobeEl.textContent = t("headingOobe");
+        btnOobeRefreshEl.textContent = t("btnOobeRefresh");
+        oobeServersEmptyEl.textContent = t("oobeEmptyServers");
+        labelOobeProfileEl.textContent = t("labelOobeProfile");
+        labelOobeModeEl.textContent = t("labelOobeMode");
+        btnOobePreviewEl.textContent = t("btnOobePreview");
+        btnOobeApplyEl.textContent = t("btnOobeApply");
+        labelOobeTxIdEl.textContent = t("labelOobeTxId");
+        oobeTxIdInput.placeholder = t("placeholderOobeTxId");
+        btnOobeRollbackEl.textContent = t("btnOobeRollback");
         headingPendingHitlEl.textContent = t("headingPendingHitl");
         hitlShortcutsHintEl.textContent = t("hitlShortcutsHint");
         emptyEl.textContent = t("hitlEmpty");
         headingPinsEl.textContent = t("headingPins");
         btnRefreshPinsEl.textContent = t("btnRefreshPins");
         pinsEmptyEl.textContent = t("pinsEmpty");
+        headingObservationsEl.textContent = t("headingObservations");
+        btnRefreshObservationsEl.textContent = t("btnRefreshObservations");
+        observationsEmptyEl.textContent = t("observationsEmpty");
+        labelConvergeConfigPathEl.textContent = t("labelConvergeConfigPath");
+        convergeConfigPathInput.placeholder = t("placeholderConvergeConfigPath");
+        labelConvergeServerIdEl.textContent = t("labelConvergeServerId");
+        convergeServerIdInput.placeholder = t("placeholderConvergeServerId");
+        btnConvergePreviewEl.textContent = t("btnConvergePreview");
+        btnConvergeApplyEl.textContent = t("btnConvergeApply");
         headingSessionTaintEl.textContent = t("headingSessionTaint");
         labelTaintSessionIdEl.textContent = t("labelSessionId");
         taintSessionInput.placeholder = t("placeholderSessionId");
@@ -678,8 +929,16 @@
         renderOutputState();
         renderPinsOutputState();
         renderTaintOutputState();
+        renderOobeOutputState();
+        renderObservationsOutputState();
         renderPending();
         renderPins(lastPins);
+        if (lastOobeOverview) {
+          renderOobeOverview(lastOobeOverview);
+        }
+        if (lastObservationsData) {
+          renderObservations(lastObservationsData);
+        }
         if (lastTaintState) {
           renderTaintState(lastTaintState);
         }
@@ -819,6 +1078,9 @@
         var cards = Array.from(pendingCards.values());
         pendingCountEl.textContent = String(cards.length) + t("pendingCountSuffix");
         emptyEl.style.display = cards.length === 0 ? "block" : "none";
+        if (hitlPanelEl && oobePanelEl) {
+          hitlPanelEl.style.order = cards.length > 0 ? "0" : "2";
+        }
         updateDocumentTitle();
 
         cards.forEach(function (card) {
@@ -1366,10 +1628,315 @@
         });
       });
 
+      function clearChildren(el) {
+        while (el.firstChild) {
+          el.removeChild(el.firstChild);
+        }
+      }
+
+      function renderOobeOverview(ov) {
+        lastOobeOverview = ov;
+        clearChildren(oobeSummaryEl);
+        clearChildren(oobeAlertsEl);
+        clearChildren(oobeServersListEl);
+        if (!ov || typeof ov !== "object") {
+          oobeServersEmptyEl.style.display = "block";
+          return;
+        }
+
+        var grid = document.createElement("div");
+        grid.className = "meta-grid";
+        appendMetaRow(grid, t("metaRiskScore"), String(ov.risk_score != null ? ov.risk_score : 0) + " (" + String(ov.risk_level || "LOW") + ")");
+        appendMetaRow(grid, t("metaActiveProfile"), String(ov.active_profile || "none"));
+        var clients = Array.isArray(ov.clients_detected) ? ov.clients_detected : [];
+        appendMetaRow(grid, t("metaClientsDetected"), clients.length > 0 ? clients.join(", ") : t("taintNone"));
+        if (ov.http_addr) {
+          appendMetaRow(grid, t("metaDaemonAddr"), String(ov.http_addr));
+        }
+        appendMetaRow(grid, t("metaActiveTrees"), String(ov.active_pid_trees != null ? ov.active_pid_trees : 0));
+        if (ov.last_tx_id) {
+          appendMetaRow(grid, t("metaLastTxId"), String(ov.last_tx_id));
+          if (!oobeTxIdInput.value) {
+            oobeTxIdInput.value = String(ov.last_tx_id);
+          }
+        }
+        oobeSummaryEl.appendChild(grid);
+
+        if (ov.managed_config_path && !convergeConfigPathInput.value) {
+          convergeConfigPathInput.value = String(ov.managed_config_path);
+        }
+
+        if (ov.lethal_trifecta) {
+          var ltBanner = document.createElement("div");
+          ltBanner.className = "alert-banner";
+          var reasons = Array.isArray(ov.lethal_trifecta_reasons) ? ov.lethal_trifecta_reasons.join("; ") : "";
+          ltBanner.textContent = t("oobeLethalTrifectaAlert") + reasons;
+          oobeAlertsEl.appendChild(ltBanner);
+        }
+        if (ov.plaintext_secret_warnings && ov.plaintext_secret_warnings > 0) {
+          var secBanner = document.createElement("div");
+          secBanner.className = "alert-banner is-warning";
+          secBanner.textContent = t("oobePlaintextSecretAlert") + String(ov.plaintext_secret_warnings);
+          oobeAlertsEl.appendChild(secBanner);
+        }
+
+        var servers = Array.isArray(ov.servers) ? ov.servers : [];
+        oobeServersEmptyEl.style.display = servers.length === 0 ? "block" : "none";
+        servers.forEach(function (srv) {
+          var card = document.createElement("div");
+          card.className = srv.wrapped ? "oobe-server-card" : "oobe-server-card is-unwrapped";
+
+          var header = document.createElement("div");
+          header.className = "header-row";
+          var title = document.createElement("strong");
+          title.textContent = String(srv.client || "") + " / " + String(srv.name || "") + " (" + String(srv.transport || "") + ")";
+          header.appendChild(title);
+
+          var badges = document.createElement("div");
+          badges.className = "header-controls";
+          var wrapBadge = document.createElement("span");
+          wrapBadge.className = srv.wrapped ? "badge pin-trusted" : "badge pin-pending";
+          wrapBadge.textContent = srv.wrapped ? t("oobeWrapped") : t("oobeUnwrapped");
+          badges.appendChild(wrapBadge);
+
+          if (srv.native_hooked) {
+            var hookBadge = document.createElement("span");
+            hookBadge.className = "badge stream-ok";
+            hookBadge.textContent = t("oobeNativeHook");
+            badges.appendChild(hookBadge);
+          }
+          if (srv.untrusted_source) {
+            var untrustedBadge = document.createElement("span");
+            untrustedBadge.className = "badge pin-pending";
+            untrustedBadge.textContent = t("oobeUntrusted");
+            badges.appendChild(untrustedBadge);
+          }
+          if (srv.plaintext_secret) {
+            var secBadge = document.createElement("span");
+            secBadge.className = "badge pin-drift";
+            secBadge.textContent = t("oobePlaintextSecret");
+            badges.appendChild(secBadge);
+          }
+          if (srv.broad_root_mount) {
+            var broadBadge = document.createElement("span");
+            broadBadge.className = "badge pin-drift";
+            broadBadge.textContent = t("oobeBroadRoot");
+            badges.appendChild(broadBadge);
+          }
+          header.appendChild(badges);
+          card.appendChild(header);
+          oobeServersListEl.appendChild(card);
+        });
+      }
+
+      function renderOobeDiffs(changes, managedDiff) {
+        clearChildren(oobeDiffListEl);
+        if (managedDiff) {
+          var mPre = document.createElement("pre");
+          mPre.textContent = String(managedDiff);
+          oobeDiffListEl.appendChild(mPre);
+        }
+        var list = Array.isArray(changes) ? changes : [];
+        list.forEach(function (ch) {
+          if (ch && ch.unified_diff) {
+            var pre = document.createElement("pre");
+            pre.textContent = String(ch.unified_diff);
+            oobeDiffListEl.appendChild(pre);
+          }
+        });
+      }
+
+      function fetchOOBEOverview() {
+        if (!controlToken) {
+          return;
+        }
+        fetch("/api/v1/oobe/overview", {
+          method: "GET",
+          headers: authHeaders(false)
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            setOobeOutputRaw(resp.status + " " + body);
+            if (resp.ok) {
+              try {
+                renderOobeOverview(JSON.parse(body));
+              } catch (e) {}
+            }
+          });
+        }).catch(function (err) {
+          setOobeOutputRaw(String(err));
+        });
+      }
+
+      btnOobeRefreshEl.addEventListener("click", function () {
+        fetchOOBEOverview();
+      });
+
+      btnOobePreviewEl.addEventListener("click", function () {
+        fetch("/api/v1/oobe/preview", {
+          method: "POST",
+          headers: authHeaders(true),
+          body: JSON.stringify({
+            profile: String(oobeProfileSelect.value || "guarded"),
+            mode: String(oobeModeSelect.value || "auto")
+          })
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            setOobeOutputRaw(resp.status + " " + body);
+            if (resp.ok) {
+              try {
+                var parsed = JSON.parse(body);
+                renderOobeDiffs(parsed.changes, parsed.managed_yaml_diff);
+              } catch (e) {}
+            }
+          });
+        }).catch(function (err) {
+          setOobeOutputRaw(String(err));
+        });
+      });
+
+      btnOobeApplyEl.addEventListener("click", function () {
+        fetch("/api/v1/oobe/apply", {
+          method: "POST",
+          headers: authHeaders(true),
+          body: JSON.stringify({
+            profile: String(oobeProfileSelect.value || "guarded"),
+            mode: String(oobeModeSelect.value || "auto"),
+            confirm: true
+          })
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            setOobeOutputRaw(resp.status + " " + body);
+            if (resp.ok) {
+              try {
+                var parsed = JSON.parse(body);
+                if (parsed && parsed.tx_id) {
+                  oobeTxIdInput.value = String(parsed.tx_id);
+                }
+                renderOobeDiffs(parsed.changes || parsed.files, "");
+              } catch (e) {}
+              fetchOOBEOverview();
+            }
+          });
+        }).catch(function (err) {
+          setOobeOutputRaw(String(err));
+        });
+      });
+
+      btnOobeRollbackEl.addEventListener("click", function () {
+        fetch("/api/v1/oobe/rollback", {
+          method: "POST",
+          headers: authHeaders(true),
+          body: JSON.stringify({
+            tx_id: String(oobeTxIdInput.value || "").trim(),
+            confirm: true
+          })
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            setOobeOutputRaw(resp.status + " " + body);
+            if (resp.ok) {
+              clearChildren(oobeDiffListEl);
+              fetchOOBEOverview();
+            }
+          });
+        }).catch(function (err) {
+          setOobeOutputRaw(String(err));
+        });
+      });
+
+      function renderObservations(data) {
+        lastObservationsData = data;
+        clearChildren(observationsListEl);
+        clearChildren(suggestionsListEl);
+        var obs = (data && Array.isArray(data.observations)) ? data.observations : [];
+        var sug = (data && Array.isArray(data.suggestions)) ? data.suggestions : [];
+        observationsEmptyEl.style.display = (obs.length === 0 && sug.length === 0) ? "block" : "none";
+
+        obs.forEach(function (item) {
+          var row = document.createElement("div");
+          row.className = "oobe-server-card";
+          var title = document.createElement("strong");
+          title.textContent = String(item.server_id || "") + " / " + String(item.tool_name || "") + " (" + String(item.hit_count || 0) + t("obsHitsSuffix") + ")";
+          row.appendChild(title);
+          var grid = document.createElement("div");
+          grid.className = "meta-grid";
+          appendMetaRow(grid, t("riskPrefix"), String(item.inferred_risk || "low"));
+          appendMetaRow(grid, t("metaActiveTaints"), Array.isArray(item.inferred_tags) && item.inferred_tags.length > 0 ? item.inferred_tags.join(", ") : t("taintNone"));
+          row.appendChild(grid);
+          observationsListEl.appendChild(row);
+        });
+
+        sug.forEach(function (sp) {
+          var card = document.createElement("div");
+          card.className = "oobe-server-card";
+          var names = Array.isArray(sp.tools) ? sp.tools.map(function (x) { return x.name; }).join(", ") : "";
+          var title = document.createElement("div");
+          title.textContent = t("obsSuggestedPrefix") + String(sp.server_id || "") + " [" + String(sp.server_kind || "") + "]: " + names;
+          card.appendChild(title);
+          suggestionsListEl.appendChild(card);
+        });
+      }
+
+      function fetchObservations() {
+        if (!controlToken) {
+          return;
+        }
+        fetch("/api/v1/observations", {
+          method: "GET",
+          headers: authHeaders(false)
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            setObservationsOutputRaw(resp.status + " " + body);
+            if (resp.ok) {
+              try {
+                renderObservations(JSON.parse(body));
+              } catch (e) {}
+            }
+          });
+        }).catch(function (err) {
+          setObservationsOutputRaw(String(err));
+        });
+      }
+
+      function runPolicyConverge(apply) {
+        fetch("/api/v1/policy/converge", {
+          method: "POST",
+          headers: authHeaders(true),
+          body: JSON.stringify({
+            config_path: String(convergeConfigPathInput.value || "").trim(),
+            server_id: String(convergeServerIdInput.value || "").trim(),
+            apply: Boolean(apply)
+          })
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            setObservationsOutputRaw(resp.status + " " + body);
+            if (resp.ok && apply) {
+              fetchOOBEOverview();
+              fetchObservations();
+            }
+          });
+        }).catch(function (err) {
+          setObservationsOutputRaw(String(err));
+        });
+      }
+
+      btnRefreshObservationsEl.addEventListener("click", function () {
+        fetchObservations();
+      });
+
+      btnConvergePreviewEl.addEventListener("click", function () {
+        runPolicyConverge(false);
+      });
+
+      btnConvergeApplyEl.addEventListener("click", function () {
+        runPolicyConverge(true);
+      });
+
       window.setInterval(updateCountdowns, 1000);
       applyLanguage();
       startHITLStream();
       fetchPins();
+      fetchOOBEOverview();
+      fetchObservations();
     })();
   </script>
 </body>

@@ -141,12 +141,14 @@ type hitlBroker struct {
 	pending   map[string]*hitlPending
 	subs      map[uint64]chan sseEvent
 	nextSubID uint64
+	subNotify chan struct{}
 }
 
 func newHITLBroker() *hitlBroker {
 	return &hitlBroker{
-		pending: make(map[string]*hitlPending),
-		subs:    make(map[uint64]chan sseEvent),
+		pending:   make(map[string]*hitlPending),
+		subs:      make(map[uint64]chan sseEvent),
+		subNotify: make(chan struct{}),
 	}
 }
 
@@ -237,6 +239,18 @@ func (b *hitlBroker) PendingCards() []ipc.HITLCard {
 	return b.pendingCardsLocked()
 }
 
+func (b *hitlBroker) SubscriberCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs)
+}
+
+func (b *hitlBroker) ResumeKilled() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.killed = false
+}
+
 func (b *hitlBroker) Subscribe() ([]ipc.HITLCard, <-chan sseEvent, func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -245,6 +259,10 @@ func (b *hitlBroker) Subscribe() ([]ipc.HITLCard, <-chan sseEvent, func()) {
 	subID := b.nextSubID
 	ch := make(chan sseEvent, sseSubscriberBufSize)
 	b.subs[subID] = ch
+	if b.subNotify != nil {
+		close(b.subNotify)
+	}
+	b.subNotify = make(chan struct{})
 
 	snapshot := b.pendingCardsLocked()
 	unsub := func() {
@@ -259,6 +277,10 @@ func (b *hitlBroker) Subscribe() ([]ipc.HITLCard, <-chan sseEvent, func()) {
 }
 
 func (b *hitlBroker) SubmitAndWait(ctx context.Context, shutdownCh <-chan struct{}, card ipc.HITLCard, timeoutSec int) (hitlWaitResult, error) {
+	return b.SubmitAndWaitWithNoSub(ctx, shutdownCh, card, timeoutSec, 0)
+}
+
+func (b *hitlBroker) SubmitAndWaitWithNoSub(ctx context.Context, shutdownCh <-chan struct{}, card ipc.HITLCard, timeoutSec int, noSubWait time.Duration) (hitlWaitResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -303,46 +325,81 @@ func (b *hitlBroker) SubmitAndWait(ctx context.Context, shutdownCh <-chan struct
 		return hitlWaitResult{}, fmt.Errorf("duplicate hitl approval_id %q", normalized.ApprovalID)
 	}
 	b.pending[normalized.ApprovalID] = entry
+	hasSub := len(b.subs) > 0
+	subCh := b.subNotify
 	b.broadcastLocked("hitl_request", normalized)
 	b.mu.Unlock()
 
 	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
 	defer timer.Stop()
 
-	select {
-	case res := <-entry.ch:
-		return res, nil
+	var noSubTimer *time.Timer
+	var noSubC <-chan time.Time
+	if noSubWait > 0 && !hasSub {
+		noSubTimer = time.NewTimer(noSubWait)
+		defer noSubTimer.Stop()
+		noSubC = noSubTimer.C
+	} else {
+		subCh = nil
+	}
 
-	case <-timer.C:
-		if res, ok := b.finishEntry(normalized.ApprovalID, entry, hitlWaitResult{
-			Approved:          false,
-			Decision:          "timeout",
-			EffectiveMaxCalls: 0,
-		}); ok {
+	for {
+		select {
+		case res := <-entry.ch:
 			return res, nil
-		}
-		return <-entry.ch, nil
 
-	case <-shutdownCh:
-		if res, ok := b.finishEntry(normalized.ApprovalID, entry, hitlWaitResult{
-			Approved:          false,
-			Decision:          "killed",
-			EffectiveMaxCalls: 0,
-			Killed:            true,
-		}); ok {
-			return res, nil
-		}
-		return <-entry.ch, nil
+		case <-subCh:
+			if noSubTimer != nil {
+				noSubTimer.Stop()
+			}
+			noSubC = nil
+			subCh = nil
 
-	case <-ctx.Done():
-		if _, ok := b.finishEntry(normalized.ApprovalID, entry, hitlWaitResult{
-			Approved:          false,
-			Decision:          "canceled",
-			EffectiveMaxCalls: 0,
-		}); ok {
-			return hitlWaitResult{}, ctx.Err()
+		case <-noSubC:
+			noSubC = nil
+			if b.SubscriberCount() > 0 {
+				continue
+			}
+			if res, ok := b.finishEntry(normalized.ApprovalID, entry, hitlWaitResult{
+				Approved:          false,
+				Decision:          "no_subscriber",
+				EffectiveMaxCalls: 0,
+			}); ok {
+				return res, nil
+			}
+			return <-entry.ch, nil
+
+		case <-timer.C:
+			if res, ok := b.finishEntry(normalized.ApprovalID, entry, hitlWaitResult{
+				Approved:          false,
+				Decision:          "timeout",
+				EffectiveMaxCalls: 0,
+			}); ok {
+				return res, nil
+			}
+			return <-entry.ch, nil
+
+		case <-shutdownCh:
+			if res, ok := b.finishEntry(normalized.ApprovalID, entry, hitlWaitResult{
+				Approved:          false,
+				Decision:          "killed",
+				EffectiveMaxCalls: 0,
+				Killed:            true,
+			}); ok {
+				return res, nil
+			}
+			return <-entry.ch, nil
+
+		case <-ctx.Done():
+			if _, ok := b.finishEntry(normalized.ApprovalID, entry, hitlWaitResult{
+				Approved:          false,
+				Decision:          "canceled",
+				EffectiveMaxCalls: 0,
+			}); ok {
+				return hitlWaitResult{}, ctx.Err()
+			}
+			return <-entry.ch, nil
 		}
-		return <-entry.ch, nil
 	}
 }
 
@@ -525,6 +582,9 @@ func (d *Daemon) RequestHITL(ctx context.Context, card ipc.HITLCard, timeoutSec 
 			timeoutSec = defaultHITLTTLSec
 		}
 	}
+	if strings.TrimSpace(card.ApprovalID) == "" {
+		card.ApprovalID = generateHITLApprovalID()
+	}
 	if d.IsKilled() {
 		return &ipc.Response{
 			OK:                true,
@@ -536,11 +596,16 @@ func (d *Daemon) RequestHITL(ctx context.Context, card ipc.HITLCard, timeoutSec 
 		}, nil
 	}
 
-	res, err := d.hitl.SubmitAndWait(ctx, d.shutdownCh, card, timeoutSec)
+	var noSubWait time.Duration
+	if d.hitl.SubscriberCount() == 0 {
+		noSubWait = d.effectiveNoSubWaitTimeout(timeoutSec)
+	}
+
+	res, err := d.hitl.SubmitAndWaitWithNoSub(ctx, d.shutdownCh, card, timeoutSec, noSubWait)
 	if err != nil {
 		return nil, err
 	}
-	return &ipc.Response{
+	resp := &ipc.Response{
 		OK:                true,
 		Approved:          res.Approved,
 		Decision:          res.Decision,
@@ -549,7 +614,11 @@ func (d *Daemon) RequestHITL(ctx context.Context, card ipc.HITLCard, timeoutSec 
 		EffectiveMaxCalls: res.EffectiveMaxCalls,
 		LeaseID:           res.LeaseID,
 		RemainingCalls:    res.RemainingCalls,
-	}, nil
+	}
+	if res.Decision == "no_subscriber" {
+		resp.Error = fmt.Sprintf("HITL requires human approval (no console subscriber connected): run 'wardcage ui --open' and retry (approval_id=%s)", card.ApprovalID)
+	}
+	return resp, nil
 }
 
 // ExecDockerSandbox executes a command inside a hardened ephemeral Layer 3 Docker container.

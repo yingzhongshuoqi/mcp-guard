@@ -12,10 +12,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
@@ -23,39 +27,59 @@ import (
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/observability"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
 const (
-	tokenByteLen           = 32
-	tokenFileName          = "control.token"
-	defaultShutdownTimeout = 10 * time.Second
-	maxIPCRequestBytes     = 1024 * 1024
-	subWriteTimeout        = 25 * time.Millisecond
+	tokenByteLen            = 32
+	tokenFileName           = "control.token"
+	defaultShutdownTimeout  = 10 * time.Second
+	defaultNoSubWaitTimeout = 1 * time.Second
+	autoOpenUIDebounce      = 5 * time.Minute
+	defaultDaemonVersion    = "0.3.0"
+	envDaemonIdleTimeout    = "WARDCAGE_DAEMON_IDLE_TIMEOUT"
+	adaptivePortStart       = 8788
+	adaptivePortEnd         = 8807
+	maxIPCRequestBytes      = 1024 * 1024
+	subWriteTimeout         = 25 * time.Millisecond
 )
 
 // Options configures the WardCage daemon control plane and HTTP server.
 type Options struct {
-	Config          *config.Config
-	StateDir        string
-	ListenAddr      string
-	WriteTokenFile  bool
-	MCPHandler      http.Handler
-	Store           *store.Store
-	DockerRunner    *dockersandbox.Runner
-	ShutdownTimeout time.Duration
-	AuditFaultHook  func([]store.AuditEntry) error
+	Config           *config.Config
+	StateDir         string
+	ListenAddr       string
+	StrictPort       bool
+	WriteTokenFile   bool
+	MCPHandler       http.Handler
+	Store            *store.Store
+	DockerRunner     *dockersandbox.Runner
+	ShutdownTimeout  time.Duration
+	IdleTimeout      time.Duration
+	NoSubWaitTimeout time.Duration
+	AutoOpenUIOnHITL *bool
+	OpenUICallback   func(launchURL string)
+	Version          string
+	AuditFaultHook   func([]store.AuditEntry) error
 }
 
 // Daemon hosts the cross-platform IPC control plane and anti-CSRF HTTP server.
 type Daemon struct {
-	cfg             *config.Config
-	stateDir        string
-	listenAddr      string
-	writeTokenFile  bool
-	mcpHandler      http.Handler
-	shutdownTimeout time.Duration
+	cfg               *config.Config
+	stateDir          string
+	listenAddr        string
+	strictPort        bool
+	writeTokenFile    bool
+	mcpHandler        http.Handler
+	shutdownTimeout   time.Duration
+	idleTimeout       time.Duration
+	noSubWaitTimeout  time.Duration
+	noSubWaitExplicit bool
+	autoOpenUIOnHITL  *bool
+	openUICallback    func(launchURL string)
+	version           string
 
 	token      string
 	tokenBytes []byte
@@ -88,7 +112,14 @@ type Daemon struct {
 	dockerClient *dockersandbox.Client
 	dockerRunner *dockersandbox.Runner
 
+	activeHTTPRequests atomic.Int64
+	inFlightHTTP       atomic.Int64
+	lastActivityNs     atomic.Int64
+	lastAutoOpenMu     sync.Mutex
+	lastAutoOpenAt     time.Time
+
 	shutdownCh chan struct{}
+	closedCh   chan struct{}
 	killed     atomic.Bool
 	closeOnce  sync.Once
 	wg         sync.WaitGroup
@@ -129,32 +160,80 @@ func New(opts Options) (*Daemon, error) {
 		shutdownTimeout = defaultShutdownTimeout
 	}
 
+	idleTimeout := opts.IdleTimeout
+	if idleTimeout <= 0 && cfg.Daemon.IdleTimeoutSec > 0 {
+		idleTimeout = time.Duration(cfg.Daemon.IdleTimeoutSec) * time.Second
+	}
+	if idleTimeout <= 0 {
+		if rawIdle := strings.TrimSpace(os.Getenv(envDaemonIdleTimeout)); rawIdle != "" {
+			parsed, perr := parseIdleTimeoutEnv(rawIdle)
+			if perr != nil {
+				return nil, fmt.Errorf("invalid %s %q: %w", envDaemonIdleTimeout, rawIdle, perr)
+			}
+			idleTimeout = parsed
+		}
+	}
+
+	noSubWaitTimeout := defaultNoSubWaitTimeout
+	noSubWaitExplicit := false
+	if opts.NoSubWaitTimeout > 0 {
+		noSubWaitTimeout = opts.NoSubWaitTimeout
+		noSubWaitExplicit = true
+	} else if cfg.Daemon.HitlNoSubFailFastMs > 0 {
+		noSubWaitTimeout = time.Duration(cfg.Daemon.HitlNoSubFailFastMs) * time.Millisecond
+		noSubWaitExplicit = true
+	}
+
+	var autoOpenUI *bool
+	if opts.AutoOpenUIOnHITL != nil {
+		v := *opts.AutoOpenUIOnHITL
+		autoOpenUI = &v
+	} else if cfg.Daemon.AutoOpenUIOnHITL != nil {
+		v := *cfg.Daemon.AutoOpenUIOnHITL
+		autoOpenUI = &v
+	}
+
+	ver := strings.TrimSpace(opts.Version)
+	if ver == "" {
+		ver = defaultDaemonVersion
+	}
+
 	rawToken := make([]byte, tokenByteLen)
 	if _, err := rand.Read(rawToken); err != nil {
 		return nil, fmt.Errorf("generate control token: %w", err)
 	}
 	token := base64.RawURLEncoding.EncodeToString(rawToken)
 
-	return &Daemon{
-		cfg:             cfg,
-		stateDir:        stateDir,
-		listenAddr:      listenAddr,
-		writeTokenFile:  opts.WriteTokenFile || cfg.Daemon.WriteTokenFile,
-		mcpHandler:      opts.MCPHandler,
-		shutdownTimeout: shutdownTimeout,
-		token:           token,
-		tokenBytes:      []byte(token),
-		store:           opts.Store,
-		metrics:         observability.NewMetrics(),
-		auditFaultHook:  opts.AuditFaultHook,
-		conns:           make(map[ipc.Conn]struct{}),
-		subs:            make(map[ipc.Conn]struct{}),
-		trees:           make(map[int]ManagedTree),
-		hitl:            newHITLBroker(),
-		taint:           newTaintTracker(),
-		dockerRunner:    opts.DockerRunner,
-		shutdownCh:      make(chan struct{}),
-	}, nil
+	d := &Daemon{
+		cfg:               cfg,
+		stateDir:          stateDir,
+		listenAddr:        listenAddr,
+		strictPort:        opts.StrictPort,
+		writeTokenFile:    opts.WriteTokenFile || cfg.Daemon.WriteTokenFile,
+		mcpHandler:        opts.MCPHandler,
+		shutdownTimeout:   shutdownTimeout,
+		idleTimeout:       idleTimeout,
+		noSubWaitTimeout:  noSubWaitTimeout,
+		noSubWaitExplicit: noSubWaitExplicit,
+		autoOpenUIOnHITL:  autoOpenUI,
+		openUICallback:    opts.OpenUICallback,
+		version:           ver,
+		token:             token,
+		tokenBytes:        []byte(token),
+		store:             opts.Store,
+		metrics:           observability.NewMetrics(),
+		auditFaultHook:    opts.AuditFaultHook,
+		conns:             make(map[ipc.Conn]struct{}),
+		subs:              make(map[ipc.Conn]struct{}),
+		trees:             make(map[int]ManagedTree),
+		hitl:              newHITLBroker(),
+		taint:             newTaintTracker(),
+		dockerRunner:      opts.DockerRunner,
+		shutdownCh:        make(chan struct{}),
+		closedCh:          make(chan struct{}),
+	}
+	d.touchActivity()
+	return d, nil
 }
 
 // Start binds the IPC and HTTP listeners, optionally writes the token file when explicitly configured,
@@ -236,7 +315,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		return fmt.Errorf("listen ipc: %w", err)
 	}
 
-	httpLn, err := net.Listen("tcp", d.listenAddr)
+	httpLn, err := d.listenHTTP()
 	if err != nil {
 		_ = ipcLn.Close()
 		cleanupObservability()
@@ -287,6 +366,30 @@ func (d *Daemon) Start(ctx context.Context) error {
 		}
 	}
 
+	var idleTimeoutStr string
+	if d.idleTimeout > 0 {
+		idleTimeoutStr = d.idleTimeout.String()
+	}
+	runtimeInfo := ipc.RuntimeInfo{
+		PID:         os.Getpid(),
+		HTTPAddr:    httpLn.Addr().String(),
+		IPCAddr:     ipcLn.Addr().String(),
+		Version:     d.version,
+		IdleTimeout: idleTimeoutStr,
+		StartedAt:   time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := ipc.WriteRuntimeInfo(d.stateDir, runtimeInfo); err != nil {
+		if tokenFilePath != "" {
+			_ = os.Remove(tokenFilePath)
+		}
+		_ = httpLn.Close()
+		_ = ipcLn.Close()
+		cleanupObservability()
+		cleanupStore()
+		d.mu.Unlock()
+		return fmt.Errorf("write runtime info: %w", err)
+	}
+
 	httpBaseCtx, httpCancel := context.WithCancel(context.Background())
 	srv := &http.Server{
 		Handler:           d.httpHandler(),
@@ -305,11 +408,16 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.auditWriter = auditWriter
 	d.otelExporter = otelExporter
 	d.started = true
+	d.touchActivity()
 	d.mu.Unlock()
 
 	d.wg.Add(2)
 	go d.serveIPC(ipcLn)
 	go d.serveHTTP(srv, httpLn)
+	if d.idleTimeout > 0 {
+		d.wg.Add(1)
+		go d.monitorIdle(d.idleTimeout)
+	}
 
 	return nil
 }
@@ -319,6 +427,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 func (d *Daemon) Close() error {
 	var firstErr error
 	d.closeOnce.Do(func() {
+		defer close(d.closedCh)
 		d.mu.Lock()
 		d.closed = true
 		ipcLn := d.ipcLn
@@ -412,6 +521,9 @@ func (d *Daemon) Close() error {
 			if err := os.Remove(tokenPath); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 				firstErr = err
 			}
+		}
+		if err := ipc.RemoveRuntimeInfo(d.stateDir, os.Getpid()); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	})
 	return firstErr
@@ -759,6 +871,7 @@ func (d *Daemon) serveHTTP(srv *http.Server, ln net.Listener) {
 func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 	defer d.wg.Done()
 	defer func() {
+		d.touchActivity()
 		d.mu.Lock()
 		delete(d.conns, conn)
 		delete(d.subs, conn)
@@ -786,6 +899,7 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 			})
 			continue
 		}
+		d.touchActivity()
 
 		switch req.Op {
 		case ipc.OpPing:
@@ -926,6 +1040,36 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				DaemonPID:       os.Getpid(),
 			})
 
+		case ipc.OpDaemonStop:
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:        req.ID,
+				OK:        true,
+				Killed:    d.IsKilled(),
+				DaemonPID: os.Getpid(),
+			})
+			go func() {
+				_ = d.Close()
+			}()
+			return
+
+		case ipc.OpDaemonResume:
+			if err := d.Resume(context.Background()); err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:     req.ID,
+					OK:     false,
+					Code:   ipc.CodeAuditUnavailable,
+					Killed: d.IsKilled(),
+					Error:  err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:        req.ID,
+				OK:        true,
+				Killed:    false,
+				DaemonPID: os.Getpid(),
+			})
+
 		case ipc.OpVerifyToolPin:
 			if strings.TrimSpace(req.ServerID) == "" {
 				_ = writeIPCJSON(conn, ipc.Response{
@@ -946,15 +1090,7 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				})
 				continue
 			}
-			items := make([]store.PinVerifyInput, len(req.Pins))
-			for i, p := range req.Pins {
-				items[i] = store.PinVerifyInput{
-					ToolName:       p.ToolName,
-					PinHash:        p.PinHash,
-					SchemaSnapshot: p.SchemaSnapshot,
-				}
-			}
-			pins, err := st.VerifyBatch(context.Background(), req.ServerID, req.TrustOnFirstUse, items)
+			pinRecords, err := VerifyToolPinsWithMode(context.Background(), st, req.ServerID, req.TrustOnFirstUse, req.Profile, req.Pins)
 			if err != nil {
 				code := ipc.CodeInternalError
 				if strings.Contains(err.Error(), "cannot be empty") {
@@ -968,10 +1104,31 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				})
 				continue
 			}
+			if d.getAuditWriter() != nil {
+				sessID := strings.TrimSpace(req.SessionID)
+				if sessID == "" {
+					sessID = "daemon"
+				}
+				for _, pr := range pinRecords {
+					if !pr.AutoRefreshed {
+						continue
+					}
+					_, _, _ = d.RecordAudit(context.Background(), ipc.AuditRecord{
+						TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
+						SessionID:     sessID,
+						ServerID:      req.ServerID,
+						ToolName:      pr.ToolName,
+						ArgsSHA256:    pr.PinHash,
+						Decision:      store.DecisionAllow,
+						RiskLevel:     "low",
+						OperationName: "PIN_AUTO_REFRESH",
+					}, false)
+				}
+			}
 			_ = writeIPCJSON(conn, ipc.Response{
 				ID:         req.ID,
 				OK:         true,
-				PinResults: toIPCPinRecords(pins),
+				PinResults: pinRecords,
 			})
 
 		case ipc.OpTrustToolPin:
@@ -1223,6 +1380,82 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				AuditEntryHash: entryHash,
 			})
 
+		case ipc.OpRecordObservation:
+			if req.Observation == nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInvalidRequest,
+					Error: "observation payload is required",
+				})
+				continue
+			}
+			st := d.getStore()
+			if st == nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: "observation store unavailable",
+				})
+				continue
+			}
+			if err := st.RecordObservation(context.Background(), store.ObservationInput{
+				ServerID:        req.Observation.ServerID,
+				ToolName:        req.Observation.ToolName,
+				ArgShape:        req.Observation.ArgShape,
+				ServerKind:      req.Observation.ServerKind,
+				LastDecision:    req.Observation.LastDecision,
+				InferredRisk:    req.Observation.InferredRisk,
+				InferredTags:    req.Observation.InferredTags,
+				ArgKeys:         req.Observation.ArgKeys,
+				PathRoots:       req.Observation.PathRoots,
+				AnnotationsJSON: req.Observation.AnnotationsJSON,
+			}); err != nil {
+				code := ipc.CodeInternalError
+				if strings.Contains(err.Error(), "cannot be empty") {
+					code = ipc.CodeInvalidRequest
+				}
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  code,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID: req.ID,
+				OK: true,
+			})
+
+		case ipc.OpListObservations:
+			st := d.getStore()
+			if st == nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: "observation store unavailable",
+				})
+				continue
+			}
+			obsList, err := st.ListObservations(context.Background(), req.ServerID, req.SinceUnixMs)
+			if err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:           req.ID,
+				OK:           true,
+				Observations: toIPCObservationRecords(obsList),
+			})
+
 		default:
 			_ = writeIPCJSON(conn, ipc.Response{
 				ID:    req.ID,
@@ -1234,11 +1467,33 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 	}
 }
 
+func toIPCObservationRecords(obs []store.ObservationRecord) []ipc.ObservationRecord {
+	out := make([]ipc.ObservationRecord, len(obs))
+	for i, rec := range obs {
+		out[i] = ipc.ObservationRecord{
+			ServerID:        rec.ServerID,
+			ToolName:        rec.ToolName,
+			ArgShape:        rec.ArgShape,
+			ServerKind:      rec.ServerKind,
+			HitCount:        rec.HitCount,
+			LastDecision:    rec.LastDecision,
+			InferredRisk:    rec.InferredRisk,
+			InferredTags:    append([]string(nil), rec.InferredTags...),
+			ArgKeys:         append([]string(nil), rec.ArgKeys...),
+			PathRoots:       append([]string(nil), rec.PathRoots...),
+			AnnotationsJSON: rec.AnnotationsJSON,
+			FirstSeenAt:     rec.FirstSeenAt,
+			LastSeenAt:      rec.LastSeenAt,
+		}
+	}
+	return out
+}
+
 func toIPCPinRecords(pins []store.ToolPin) []ipc.PinRecord {
 	out := make([]ipc.PinRecord, len(pins))
 	for i, p := range pins {
 		var diffSummary []string
-		if p.Status == store.PinStatusDriftBlocked && p.PrevSchemaSnapshot != "" {
+		if (p.Status == store.PinStatusDriftBlocked || p.Status == store.PinStatusPendingTrust) && p.PrevSchemaSnapshot != "" {
 			diffSummary = scanner.DiffToolSnapshots(p.PrevSchemaSnapshot, p.SchemaSnapshot).Summary
 		}
 		out[i] = ipc.PinRecord{
@@ -1253,9 +1508,267 @@ func toIPCPinRecords(pins []store.ToolPin) []ipc.PinRecord {
 			FirstSeenAt:        p.FirstSeenAt,
 			UpdatedAt:          p.UpdatedAt,
 			Drifted:            p.Drifted || p.Status == store.PinStatusDriftBlocked,
+			AutoRefreshed:      p.AutoRefreshed,
 		}
 	}
 	return out
+}
+
+// Resume clears the daemon kill-switch state and writes a synchronous TAINT_CLEARED audit entry.
+func (d *Daemon) Resume(ctx context.Context) error {
+	if d == nil {
+		return errors.New("daemon: nil daemon")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d.getAuditWriter() != nil {
+		auditCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, _, err := d.RecordAudit(auditCtx, ipc.AuditRecord{
+			TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
+			SessionID:     "daemon",
+			ServerID:      "daemon",
+			ToolName:      "kill_switch_resume",
+			Decision:      store.DecisionTaintCleared,
+			RiskLevel:     "high",
+			OperationName: "kill_switch_cleared",
+		}, true)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	d.killed.Store(false)
+	if d.hitl != nil {
+		d.hitl.ResumeKilled()
+	}
+	d.touchActivity()
+	return nil
+}
+
+// TouchActivity records control-plane/HTTP activity to defer idle auto-exit.
+func (d *Daemon) TouchActivity() {
+	if d == nil {
+		return
+	}
+	d.touchActivity()
+}
+
+func (d *Daemon) touchActivity() {
+	d.lastActivityNs.Store(time.Now().UnixNano())
+}
+
+// OnActiveRequestChange updates the active HTTP proxy request count and refreshes activity timestamp.
+func (d *Daemon) OnActiveRequestChange(delta int64) {
+	if d == nil {
+		return
+	}
+	d.activeHTTPRequests.Add(delta)
+	d.touchActivity()
+}
+
+// ActiveHTTPRequests returns the current count of active HTTP proxy requests reported via OnActiveRequestChange.
+func (d *Daemon) ActiveHTTPRequests() int64 {
+	if d == nil {
+		return 0
+	}
+	return d.activeHTTPRequests.Load()
+}
+
+// IdleTimeout returns the configured idle auto-exit duration (0 when disabled).
+func (d *Daemon) IdleTimeout() time.Duration {
+	if d == nil {
+		return 0
+	}
+	return d.idleTimeout
+}
+
+func (d *Daemon) monitorIdle(idleTimeout time.Duration) {
+	defer d.wg.Done()
+	tick := idleTimeout / 4
+	if tick < 25*time.Millisecond {
+		tick = 25 * time.Millisecond
+	}
+	if tick > 30*time.Second {
+		tick = 30 * time.Second
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-d.shutdownCh:
+			return
+		case <-ticker.C:
+			d.mu.Lock()
+			treesEmpty := len(d.trees) == 0
+			subsEmpty := len(d.subs) == 0
+			closed := d.closed
+			d.mu.Unlock()
+			if closed {
+				return
+			}
+			if !treesEmpty || !subsEmpty {
+				continue
+			}
+			if d.hitl != nil && (d.hitl.SubscriberCount() > 0 || len(d.hitl.PendingCards()) > 0) {
+				continue
+			}
+			if d.activeHTTPRequests.Load() > 0 || d.inFlightHTTP.Load() > 0 {
+				continue
+			}
+			last := time.Unix(0, d.lastActivityNs.Load())
+			if time.Since(last) >= idleTimeout {
+				go func() {
+					_ = d.Close()
+				}()
+				return
+			}
+		}
+	}
+}
+
+func (d *Daemon) listenHTTP() (net.Listener, error) {
+	addr := strings.TrimSpace(d.listenAddr)
+	if addr == "" {
+		addr = config.DefaultListen
+	}
+	if d.strictPort || addr != config.DefaultListen {
+		return net.Listen("tcp", addr)
+	}
+	ln, err := net.Listen("tcp", config.DefaultListen)
+	if err == nil {
+		return ln, nil
+	}
+	if !isAddrInUse(err) {
+		return nil, err
+	}
+	for port := adaptivePortStart; port <= adaptivePortEnd; port++ {
+		candidate := fmt.Sprintf("127.0.0.1:%d", port)
+		ln, perr := net.Listen("tcp", candidate)
+		if perr == nil {
+			return ln, nil
+		}
+		if !isAddrInUse(perr) {
+			return nil, perr
+		}
+	}
+	return net.Listen("tcp", "127.0.0.1:0")
+}
+
+func isAddrInUse(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && (errno == syscall.EADDRINUSE || errno == syscall.Errno(10048)) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "address already in use") ||
+		strings.Contains(lower, "only one usage of each socket address")
+}
+
+func parseIdleTimeoutEnv(raw string) (time.Duration, error) {
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d < 0 {
+			return 0, errors.New("duration cannot be negative")
+		}
+		return d, nil
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs < 0 {
+			return 0, errors.New("seconds cannot be negative")
+		}
+		return time.Duration(secs) * time.Second, nil
+	}
+	return 0, errors.New("expected Go duration (e.g. 15m) or integer seconds")
+}
+
+func (d *Daemon) shouldAutoOpenUIOnHITL() bool {
+	if d == nil {
+		return false
+	}
+	if d.autoOpenUIOnHITL != nil && !*d.autoOpenUIOnHITL {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("CI")) != "" {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("SSH_CONNECTION")) != "" || strings.TrimSpace(os.Getenv("SSH_TTY")) != "" {
+		return false
+	}
+	if runtime.GOOS == "linux" && strings.TrimSpace(os.Getenv("DISPLAY")) == "" && strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == "" {
+		return false
+	}
+	if d.openUICallback == nil && sandbox.IsTestBinary() {
+		return false
+	}
+	return true
+}
+
+func (d *Daemon) tryAutoOpenUI() bool {
+	if !d.shouldAutoOpenUIOnHITL() {
+		return false
+	}
+	launchURL := d.LaunchURL()
+	if launchURL == "" {
+		return false
+	}
+	now := time.Now()
+	d.lastAutoOpenMu.Lock()
+	if !d.lastAutoOpenAt.IsZero() && now.Sub(d.lastAutoOpenAt) < autoOpenUIDebounce {
+		d.lastAutoOpenMu.Unlock()
+		return false
+	}
+	d.lastAutoOpenAt = now
+	d.lastAutoOpenMu.Unlock()
+
+	if d.openUICallback != nil {
+		go d.openUICallback(launchURL)
+	} else {
+		go defaultOpenUIBrowser(launchURL)
+	}
+	return true
+}
+
+func (d *Daemon) effectiveNoSubWaitTimeout(timeoutSec int) time.Duration {
+	opened := d.tryAutoOpenUI()
+	if d.noSubWaitExplicit {
+		return d.noSubWaitTimeout
+	}
+	if opened {
+		grace := 5 * time.Second
+		if timeoutSec > 0 {
+			if maxT := time.Duration(timeoutSec) * time.Second; maxT < grace {
+				grace = maxT
+			}
+		}
+		return grace
+	}
+	return d.noSubWaitTimeout
+}
+
+func defaultOpenUIBrowser(launchURL string) {
+	if sandbox.IsTestBinary() || strings.TrimSpace(launchURL) == "" {
+		return
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", launchURL)
+	case "darwin":
+		cmd = exec.Command("open", launchURL)
+	default:
+		cmd = exec.Command("xdg-open", launchURL)
+	}
+	sandbox.ConfigureNoWindowCmd(cmd)
+	if err := cmd.Start(); err == nil && cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
 }
 
 func readIPCLine(r *bufio.Reader, maxBytes int) ([]byte, error) {

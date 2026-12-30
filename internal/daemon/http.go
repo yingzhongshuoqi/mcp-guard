@@ -12,13 +12,23 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/observability"
+	"github.com/yingzhongshuoqi/wardcage/internal/oobe"
 	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
@@ -29,6 +39,13 @@ var staticIndexHTML []byte
 
 func (d *Daemon) httpHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.inFlightHTTP.Add(1)
+		d.touchActivity()
+		defer func() {
+			d.inFlightHTTP.Add(-1)
+			d.touchActivity()
+		}()
+
 		// Layer 1: Strict Host whitelist (127.0.0.1:<port> or localhost:<port>).
 		if !d.isAllowedHost(r.Host) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
@@ -39,6 +56,16 @@ func (d *Daemon) httpHandler() http.Handler {
 		if origins := r.Header.Values("Origin"); len(origins) > 0 {
 			if len(origins) != 1 || !d.isAllowedOrigin(origins[0]) {
 				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+		}
+
+		// Layer 2b: Reject cross-site Sec-Fetch-Site when present.
+		if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+			switch strings.ToLower(sfs) {
+			case "same-origin", "same-site", "none":
+			default:
+				http.Error(w, "forbidden sec-fetch-site", http.StatusForbidden)
 				return
 			}
 		}
@@ -173,6 +200,24 @@ func (d *Daemon) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 
 	case strings.HasPrefix(r.URL.Path, "/api/v1/sessions/"):
 		d.handleSessionTaint(w, r)
+
+	case r.URL.Path == "/api/v1/oobe/overview":
+		d.handleOOBEOverview(w, r)
+
+	case r.URL.Path == "/api/v1/oobe/preview":
+		d.handleOOBEPreview(w, r)
+
+	case r.URL.Path == "/api/v1/oobe/apply":
+		d.handleOOBEApply(w, r)
+
+	case r.URL.Path == "/api/v1/oobe/rollback":
+		d.handleOOBERollback(w, r)
+
+	case r.URL.Path == "/api/v1/observations":
+		d.handleObservations(w, r)
+
+	case r.URL.Path == "/api/v1/policy/converge":
+		d.handlePolicyConverge(w, r)
 
 	default:
 		http.NotFound(w, r)
@@ -873,4 +918,538 @@ func writeJSONResponse(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
+}
+
+func (d *Daemon) handleOOBEOverview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ov, err := oobe.Overview(r.Context(), oobe.SetupOptions{
+		StateDir: d.stateDir,
+	})
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": fmt.Sprintf("oobe overview: %v", err),
+		})
+		return
+	}
+	type oobeOverviewResponse struct {
+		*oobe.OverviewResult
+		HTTPAddr       string `json:"http_addr"`
+		ActivePIDTrees int    `json:"active_pid_trees"`
+		DaemonPID      int    `json:"daemon_pid"`
+		Killed         bool   `json:"killed"`
+	}
+	writeJSONResponse(w, http.StatusOK, oobeOverviewResponse{
+		OverviewResult: ov,
+		HTTPAddr:       d.HTTPAddr(),
+		ActivePIDTrees: d.activeTreeCount(),
+		DaemonPID:      os.Getpid(),
+		Killed:         d.IsKilled(),
+	})
+}
+
+func (d *Daemon) handleOOBEPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Clients     []string `json:"clients"`
+		Profile     string   `json:"profile"`
+		Mode        string   `json:"mode"`
+		IncludeDiff *bool    `json:"include_diff"`
+	}
+	if !readStrictJSONObject(w, r, &req) {
+		return
+	}
+	includeDiff := true
+	if req.IncludeDiff != nil {
+		includeDiff = *req.IncludeDiff
+	}
+	res, err := oobe.Preview(r.Context(), oobe.SetupOptions{
+		StateDir:    d.stateDir,
+		Clients:     req.Clients,
+		Profile:     req.Profile,
+		Mode:        req.Mode,
+		IncludeDiff: includeDiff,
+	})
+	if err != nil {
+		status := http.StatusInternalServerError
+		if strings.Contains(strings.ToLower(err.Error()), "invalid ") || strings.Contains(strings.ToLower(err.Error()), "unsupported ") {
+			status = http.StatusBadRequest
+		}
+		writeJSONResponse(w, status, map[string]any{
+			"error": err.Error(),
+		})
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, res)
+}
+
+func (d *Daemon) handleOOBEApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Clients   []string `json:"clients"`
+		Profile   string   `json:"profile"`
+		Mode      string   `json:"mode"`
+		Confirm   bool     `json:"confirm"`
+		SkipProbe bool     `json:"skip_probe"`
+	}
+	if !readStrictJSONObject(w, r, &req) {
+		return
+	}
+	if !req.Confirm {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "oobe apply requires confirm=true",
+		})
+		return
+	}
+	res, err := oobe.Apply(r.Context(), oobe.SetupOptions{
+		StateDir:    d.stateDir,
+		Clients:     req.Clients,
+		Profile:     req.Profile,
+		Mode:        req.Mode,
+		IncludeDiff: true,
+		SkipDaemon:  true,
+		SkipProbe:   req.SkipProbe,
+		Confirm:     true,
+	})
+	if err != nil {
+		status := http.StatusInternalServerError
+		if strings.Contains(strings.ToLower(err.Error()), "invalid ") || strings.Contains(strings.ToLower(err.Error()), "unsupported ") {
+			status = http.StatusBadRequest
+		}
+		writeJSONResponse(w, status, map[string]any{
+			"error": err.Error(),
+		})
+		return
+	}
+	type oobeApplyResponse struct {
+		*oobe.ApplyResult
+		Files []oobe.ClientChangeResult `json:"files"`
+	}
+	writeJSONResponse(w, http.StatusOK, oobeApplyResponse{
+		ApplyResult: res,
+		Files:       res.Changes,
+	})
+}
+
+func (d *Daemon) handleOOBERollback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		TxID    string `json:"tx_id"`
+		Confirm bool   `json:"confirm"`
+		Force   bool   `json:"force"`
+		DryRun  bool   `json:"dry_run"`
+	}
+	if !readStrictJSONObject(w, r, &req) {
+		return
+	}
+	if !req.Confirm {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "oobe rollback requires confirm=true",
+		})
+		return
+	}
+	res, err := oobe.Rollback(r.Context(), d.stateDir, req.TxID, req.DryRun, req.Force)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, scanner.ErrTxNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, scanner.ErrTxConflict):
+			status = http.StatusConflict
+		case strings.Contains(strings.ToLower(err.Error()), "invalid tx_id"):
+			status = http.StatusBadRequest
+		}
+		writeJSONResponse(w, status, map[string]any{
+			"error": err.Error(),
+		})
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, res)
+}
+
+func (d *Daemon) handleObservations(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st := d.getStore()
+	if st == nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": "observation store unavailable",
+		})
+		return
+	}
+	serverID := strings.TrimSpace(r.URL.Query().Get("server_id"))
+	var sinceUnixMs int64
+	if rawSince := strings.TrimSpace(r.URL.Query().Get("since_unix_ms")); rawSince != "" {
+		parsed, err := strconv.ParseInt(rawSince, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid since_unix_ms query parameter",
+			})
+			return
+		}
+		sinceUnixMs = parsed
+	}
+	obs, err := st.ListObservations(r.Context(), serverID, sinceUnixMs)
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": fmt.Sprintf("list observations: %v", err),
+		})
+		return
+	}
+	suggestions := store.BuildSuggestedServerPolicies(obs)
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"observations": obs,
+		"suggestions":  suggestions,
+	})
+}
+
+func (d *Daemon) handlePolicyConverge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ConfigPath string `json:"config_path"`
+		ServerID   string `json:"server_id"`
+		Apply      bool   `json:"apply"`
+	}
+	if !readStrictJSONObject(w, r, &req) {
+		return
+	}
+
+	st := d.getStore()
+	if st == nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": "observation store unavailable",
+		})
+		return
+	}
+
+	configPath := strings.TrimSpace(req.ConfigPath)
+	if configPath == "" {
+		configPath = filepath.Join(d.stateDir, "managed.yaml")
+	} else {
+		configPath = filepath.Clean(configPath)
+	}
+	if abs, err := filepath.Abs(configPath); err == nil {
+		configPath = filepath.Clean(abs)
+	}
+	ext := strings.ToLower(filepath.Ext(configPath))
+	if ext != ".yaml" && ext != ".yml" {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "config_path must reference a .yaml or .yml file",
+		})
+		return
+	}
+	if !d.isAllowedConvergeConfigPath(configPath) {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "config_path must be within daemon state_dir",
+		})
+		return
+	}
+
+	origBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, os.ErrNotExist) {
+			status = http.StatusNotFound
+		}
+		writeJSONResponse(w, status, map[string]any{
+			"error": fmt.Sprintf("read config %q: %v", configPath, err),
+		})
+		return
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": fmt.Sprintf("load config %q: %v", configPath, err),
+		})
+		return
+	}
+
+	serverFilter := strings.TrimSpace(req.ServerID)
+	obs, err := st.ListObservations(r.Context(), serverFilter, 0)
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": fmt.Sprintf("list observations: %v", err),
+		})
+		return
+	}
+	suggestions := store.BuildSuggestedServerPolicies(obs)
+	convergeConfigWithSuggestions(cfg, suggestions, serverFilter)
+	if err := cfg.Validate(); err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": fmt.Sprintf("validate converged config: %v", err),
+		})
+		return
+	}
+
+	newBytes, err := marshalConfigWithLeadingComments(origBytes, cfg)
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": fmt.Sprintf("marshal converged config: %v", err),
+		})
+		return
+	}
+
+	diff := scanner.BuildUnifiedPreviewDiff(configPath, string(origBytes), string(newBytes))
+	changed := diff != ""
+
+	var txID string
+	applied := false
+	if req.Apply && changed {
+		manifest, txErr := scanner.ExecuteFileTransaction(d.stateDir, "policy-converge", configPath, []scanner.TxWriteFile{
+			{
+				Path:    configPath,
+				NewData: newBytes,
+				Perm:    0o600,
+				Mode:    "policy_converge",
+			},
+		})
+		if txErr != nil {
+			writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+				"error": fmt.Sprintf("commit converged config: %v", txErr),
+			})
+			return
+		}
+		txID = manifest.TxID
+		applied = true
+	}
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"applied":      applied,
+		"changed":      changed,
+		"config_path":  configPath,
+		"tx_id":        txID,
+		"unified_diff": diff,
+		"suggestions":  suggestions,
+	})
+}
+
+func (d *Daemon) isAllowedConvergeConfigPath(targetPath string) bool {
+	stateRoot := filepath.Clean(d.stateDir)
+	if abs, err := filepath.Abs(stateRoot); err == nil {
+		stateRoot = filepath.Clean(abs)
+	}
+	targetClean := filepath.Clean(targetPath)
+	if abs, err := filepath.Abs(targetClean); err == nil {
+		targetClean = filepath.Clean(abs)
+	}
+	if !isStrictlyWithinDir(stateRoot, targetClean) {
+		return false
+	}
+
+	realRoot, err := filepath.EvalSymlinks(stateRoot)
+	if err != nil {
+		return true
+	}
+	if realTarget, err := filepath.EvalSymlinks(targetClean); err == nil {
+		return isStrictlyWithinDir(realRoot, realTarget)
+	}
+	if realParent, err := filepath.EvalSymlinks(filepath.Dir(targetClean)); err == nil {
+		return isSameOrWithinDir(realRoot, realParent)
+	}
+	return true
+}
+
+func isStrictlyWithinDir(root, target string) bool {
+	rel, ok := relPathWithinDir(root, target)
+	if !ok {
+		return false
+	}
+	return rel != "" && rel != "."
+}
+
+func isSameOrWithinDir(root, target string) bool {
+	_, ok := relPathWithinDir(root, target)
+	return ok
+}
+
+func relPathWithinDir(root, target string) (string, bool) {
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	var rel string
+	var err error
+	if runtime.GOOS == "windows" {
+		if !strings.EqualFold(filepath.VolumeName(cleanRoot), filepath.VolumeName(cleanTarget)) {
+			return "", false
+		}
+		rel, err = filepath.Rel(strings.ToLower(cleanRoot), strings.ToLower(cleanTarget))
+	} else {
+		rel, err = filepath.Rel(cleanRoot, cleanTarget)
+	}
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+func convergeConfigWithSuggestions(cfg *config.Config, suggestions []store.SuggestedServerPolicy, serverFilter string) {
+	if cfg == nil {
+		return
+	}
+	if cfg.Servers == nil {
+		cfg.Servers = make(map[string]config.ServerConfig)
+	}
+
+	for _, sp := range suggestions {
+		srv, exists := cfg.Servers[sp.ServerID]
+		if !exists {
+			srv = config.ServerConfig{
+				Transport: "stdio",
+				TimeoutMs: config.DefaultServerTimeoutMs,
+			}
+		}
+
+		isLocal := sp.ServerKind == store.ServerKindLocalResource && config.IsLocalResourceServer(sp.ServerID, srv)
+		toolIdx := make(map[string]int, len(srv.AllowTools))
+		for i, t := range srv.AllowTools {
+			toolIdx[t.Name] = i
+		}
+
+		for _, tp := range sp.Tools {
+			if tp.Name == "" || tp.Name == "*" || strings.Contains(tp.Name, "*") {
+				continue
+			}
+			var pathFields, pathPrefixes []string
+			if isLocal {
+				pathFields = append([]string(nil), tp.PathArgFields...)
+				pathPrefixes = append([]string(nil), tp.PathPrefixes...)
+			}
+			if idx, ok := toolIdx[tp.Name]; ok {
+				existing := srv.AllowTools[idx]
+				if riskSeverityRank(tp.RiskLevel) > riskSeverityRank(existing.RiskLevel) {
+					existing.RiskLevel = tp.RiskLevel
+				}
+				existing.Tags = mergeStringSlicesUnique(existing.Tags, tp.Tags)
+				existing.RequireHitl = existing.RequireHitl || tp.RequireHitl
+				if isLocal {
+					existing.PathArgFields = mergeStringSlicesUnique(existing.PathArgFields, pathFields)
+					existing.PathPrefixes = mergeStringSlicesUnique(existing.PathPrefixes, pathPrefixes)
+				}
+				srv.AllowTools[idx] = existing
+			} else {
+				toolIdx[tp.Name] = len(srv.AllowTools)
+				srv.AllowTools = append(srv.AllowTools, config.AllowToolConfig{
+					Name:          tp.Name,
+					RiskLevel:     tp.RiskLevel,
+					Tags:          mergeStringSlicesUnique(nil, tp.Tags),
+					RequireHitl:   tp.RequireHitl,
+					PathArgFields: pathFields,
+					PathPrefixes:  pathPrefixes,
+				})
+			}
+		}
+
+		srv.TrustOnFirstUse = false
+		srv.TrustOnFirstUseSet = true
+		cfg.Servers[sp.ServerID] = srv
+	}
+
+	if len(suggestions) > 0 {
+		allConverged := serverFilter == ""
+		if !allConverged {
+			allConverged = true
+			for _, srv := range cfg.Servers {
+				if srv.TrustOnFirstUse {
+					allConverged = false
+					break
+				}
+			}
+		}
+		if allConverged {
+			tofu := false
+			cfg.Security.Profile = "strict"
+			cfg.Security.DefaultAction = config.DefaultActionDeny
+			cfg.Security.TrustOnFirstUse = &tofu
+		}
+	}
+}
+
+func riskSeverityRank(risk string) int {
+	switch strings.ToLower(strings.TrimSpace(risk)) {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func mergeStringSlicesUnique(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, item := range list {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" || seen[trimmed] {
+				continue
+			}
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
+}
+
+func marshalConfigWithLeadingComments(origBytes []byte, cfg *config.Config) ([]byte, error) {
+	var header strings.Builder
+	for _, line := range strings.Split(strings.ReplaceAll(string(origBytes), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			header.WriteString(line)
+			header.WriteByte('\n')
+			continue
+		}
+		break
+	}
+
+	var yamlBuf bytes.Buffer
+	enc := yaml.NewEncoder(&yamlBuf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+
+	if header.Len() == 0 {
+		return yamlBuf.Bytes(), nil
+	}
+	var out bytes.Buffer
+	out.WriteString(strings.TrimRight(header.String(), "\n"))
+	out.WriteString("\n\n")
+	out.Write(yamlBuf.Bytes())
+	return out.Bytes(), nil
 }

@@ -82,6 +82,25 @@ func TestDaemonStaticHTMLBilingualToggleAndPersistence(t *testing.T) {
 		`id="pins-list"`,
 		`id="pins-output"`,
 		`/api/v1/pins`,
+		// Phase 2B Web OOBE & Observations controls & hooks.
+		`Local MCP Security Audit & One-Click Protection Overview`,
+		`本机 MCP 安全体检与一键防护总览`,
+		`id="oobe-panel"`,
+		`id="hitl-panel"`,
+		`id="btn-oobe-refresh"`,
+		`id="btn-oobe-preview"`,
+		`id="btn-oobe-apply"`,
+		`id="btn-oobe-rollback"`,
+		`id="observations-panel"`,
+		`id="btn-refresh-observations"`,
+		`id="btn-converge-preview"`,
+		`id="btn-converge-apply"`,
+		`/api/v1/oobe/overview`,
+		`/api/v1/oobe/preview`,
+		`/api/v1/oobe/apply`,
+		`/api/v1/oobe/rollback`,
+		`/api/v1/observations`,
+		`/api/v1/policy/converge`,
 	}
 	for _, want := range requiredControlsAndHooks {
 		if !strings.Contains(html, want) {
@@ -174,6 +193,17 @@ func TestDaemonStaticHTMLI18nDictionaryParity(t *testing.T) {
 		"btnInspectTaint",
 		"btnClearTaint",
 		"taintSessionRequired",
+		"headingOobe",
+		"btnOobeRefresh",
+		"btnOobePreview",
+		"btnOobeApply",
+		"btnOobeRollback",
+		"oobeLethalTrifectaAlert",
+		"oobePlaintextSecretAlert",
+		"headingObservations",
+		"btnRefreshObservations",
+		"btnConvergePreview",
+		"btnConvergeApply",
 	}
 	for _, k := range requiredKeys {
 		if _, ok := en[k]; !ok {

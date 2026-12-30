@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2196,5 +2198,462 @@ func TestDaemonStaticHTMLAntiASI09Invariants(t *testing.T) {
 		if strings.Contains(html, bad) {
 			t.Errorf("static/index.html contains forbidden pattern %q", bad)
 		}
+	}
+}
+
+func TestDaemonAdaptivePortAndStrictPort(t *testing.T) {
+	// 1. Occupy default port 127.0.0.1:8787 (if free) and confirm adaptive fallback binds != 8787
+	//    and derives allowedOrigins from the actual bound port.
+	blocker, err := net.Listen("tcp", config.DefaultListen)
+	if err == nil {
+		defer func() { _ = blocker.Close() }()
+	}
+
+	d := startTestDaemon(t, Options{
+		StateDir:   t.TempDir(),
+		ListenAddr: config.DefaultListen,
+	})
+	_, portStr, err := net.SplitHostPort(d.HTTPAddr())
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", d.HTTPAddr(), err)
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("Atoi(%q): %v", portStr, err)
+	}
+	if portNum == 8787 {
+		t.Fatalf("expected adaptive fallback off occupied 8787, got %d", portNum)
+	}
+	if portNum < adaptivePortStart || portNum > adaptivePortEnd {
+		// Still acceptable if 8788..8807 were all busy (:0 fallback), just ensure valid port.
+		if portNum <= 0 {
+			t.Fatalf("expected valid bound port, got %d", portNum)
+		}
+	}
+
+	token := extractTokenFromLaunchURL(t, d.LaunchURL())
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+
+	// Origin matching actual bound port succeeds; stale 8787 origin is rejected with 403.
+	reqOK, _ := http.NewRequest(http.MethodGet, d.BaseURL()+"/api/v1/health", nil)
+	reqOK.Header.Set("Authorization", "Bearer "+token)
+	reqOK.Header.Set("Origin", "http://127.0.0.1:"+portStr)
+	respOK, err := httpClient.Do(reqOK)
+	if err != nil {
+		t.Fatalf("GET health with derived origin: %v", err)
+	}
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for derived origin, got %d", respOK.StatusCode)
+	}
+
+	reqStale, _ := http.NewRequest(http.MethodGet, d.BaseURL()+"/api/v1/health", nil)
+	reqStale.Header.Set("Authorization", "Bearer "+token)
+	reqStale.Header.Set("Origin", "http://127.0.0.1:8787")
+	respStale, err := httpClient.Do(reqStale)
+	if err != nil {
+		t.Fatalf("GET health with stale origin: %v", err)
+	}
+	_ = respStale.Body.Close()
+	if respStale.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for stale 8787 origin, got %d", respStale.StatusCode)
+	}
+
+	// 2. StrictPort=true on default occupied port fails fast.
+	dStrict, err := New(Options{
+		StateDir:   t.TempDir(),
+		ListenAddr: config.DefaultListen,
+		StrictPort: true,
+	})
+	if err != nil {
+		t.Fatalf("New strict: %v", err)
+	}
+	if err := dStrict.Start(context.Background()); err == nil {
+		_ = dStrict.Close()
+		t.Fatal("expected StrictPort=true on occupied 8787 to fail fast")
+	}
+
+	// 3. Explicit non-default occupied port fails fast even when StrictPort=false.
+	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen ephemeral: %v", err)
+	}
+	defer func() { _ = occupiedLn.Close() }()
+
+	dExplicit, err := New(Options{
+		StateDir:   t.TempDir(),
+		ListenAddr: occupiedLn.Addr().String(),
+	})
+	if err != nil {
+		t.Fatalf("New explicit: %v", err)
+	}
+	if err := dExplicit.Start(context.Background()); err == nil {
+		_ = dExplicit.Close()
+		t.Fatal("expected explicit occupied non-default port to fail fast")
+	}
+}
+
+func TestDaemonRuntimeJSONAndNoTokenLeak(t *testing.T) {
+	stateDir := t.TempDir()
+	d, err := New(Options{
+		StateDir:    stateDir,
+		ListenAddr:  "127.0.0.1:0",
+		IdleTimeout: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	rtPath := ipc.RuntimeInfoPath(stateDir)
+	raw, err := os.ReadFile(rtPath)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("ReadFile runtime.json: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, serr := os.Stat(rtPath); serr == nil && fi.Mode().Perm() != 0o600 {
+			_ = d.Close()
+			t.Fatalf("runtime.json perm = %#o, want 0600", fi.Mode().Perm())
+		}
+	}
+
+	token := extractTokenFromLaunchURL(t, d.LaunchURL())
+	rawStr := string(raw)
+	for _, forbidden := range []string{token, "#token=", "launch_url", `"token"`} {
+		if strings.Contains(rawStr, forbidden) {
+			_ = d.Close()
+			t.Fatalf("runtime.json leaked forbidden substring %q:\n%s", forbidden, rawStr)
+		}
+	}
+
+	info, err := ipc.ReadRuntimeInfo(stateDir)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("ReadRuntimeInfo: %v", err)
+	}
+	if info.PID != os.Getpid() || info.HTTPAddr != d.HTTPAddr() || info.IPCAddr != d.Addr() || info.IdleTimeout == "" || info.StartedAt == "" {
+		_ = d.Close()
+		t.Fatalf("unexpected RuntimeInfo: %+v", info)
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(rtPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected runtime.json removed on Close, got err=%v", err)
+	}
+}
+
+func TestDaemonIdleTimeoutReferenceCounted(t *testing.T) {
+	// 1. Active HTTP request / OnActiveRequestChange keeps daemon alive until released, then auto-exits.
+	stateDir := t.TempDir()
+	d, err := New(Options{
+		StateDir:    stateDir,
+		ListenAddr:  "127.0.0.1:0",
+		IdleTimeout: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	d.OnActiveRequestChange(1)
+	if d.ActiveHTTPRequests() != 1 {
+		t.Fatalf("ActiveHTTPRequests = %d, want 1", d.ActiveHTTPRequests())
+	}
+
+	select {
+	case <-d.shutdownCh:
+		t.Fatal("daemon exited while activeHTTPRequests == 1")
+	case <-time.After(220 * time.Millisecond):
+	}
+
+	d.OnActiveRequestChange(-1)
+	if d.ActiveHTTPRequests() != 0 {
+		t.Fatalf("ActiveHTTPRequests = %d, want 0", d.ActiveHTTPRequests())
+	}
+
+	select {
+	case <-d.shutdownCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not auto-exit after activeHTTPRequests dropped to 0")
+	}
+
+	// 2. WARDCAGE_DAEMON_IDLE_TIMEOUT env var configures idle timeout when Options.IdleTimeout == 0.
+	t.Setenv(envDaemonIdleTimeout, "80ms")
+	dEnv, err := New(Options{
+		StateDir:   t.TempDir(),
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("New env idle: %v", err)
+	}
+	if dEnv.IdleTimeout() != 80*time.Millisecond {
+		t.Fatalf("IdleTimeout = %s, want 80ms", dEnv.IdleTimeout())
+	}
+	if err := dEnv.Start(context.Background()); err != nil {
+		t.Fatalf("Start env idle: %v", err)
+	}
+	defer func() { _ = dEnv.Close() }()
+
+	select {
+	case <-dEnv.shutdownCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon with WARDCAGE_DAEMON_IDLE_TIMEOUT did not auto-exit")
+	}
+}
+
+func TestDaemonStopAndResumeLifecycle(t *testing.T) {
+	stateDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "stop_resume.db")
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	d, err := New(Options{
+		StateDir:   stateDir,
+		ListenAddr: "127.0.0.1:0",
+		Store:      st,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// 1. Trigger kill switch, then resume via DaemonResume.
+	if _, err := client.KillAll(ctx); err != nil {
+		t.Fatalf("KillAll: %v", err)
+	}
+	if !d.IsKilled() {
+		t.Fatal("expected IsKilled == true after KillAll")
+	}
+
+	resResp, err := client.DaemonResume(ctx)
+	if err != nil {
+		t.Fatalf("DaemonResume: %v", err)
+	}
+	if !resResp.OK || resResp.Killed || d.IsKilled() {
+		t.Fatalf("expected DaemonResume to clear killed state, resp=%+v isKilled=%v", resResp, d.IsKilled())
+	}
+
+	// Verify synchronous TAINT_CLEARED audit entry recorded for kill_switch_resume.
+	var auditBuf bytes.Buffer
+	verRes, err := store.ExportAuditJSONL(ctx, st, &auditBuf)
+	if err != nil || !verRes.Valid {
+		t.Fatalf("ExportAuditJSONL: ver=%+v err=%v", verRes, err)
+	}
+	if !strings.Contains(auditBuf.String(), store.DecisionTaintCleared) || !strings.Contains(auditBuf.String(), "kill_switch_resume") {
+		t.Fatalf("expected TAINT_CLEARED / kill_switch_resume audit entry, got:\n%s", auditBuf.String())
+	}
+
+	// 2. Verify HITL broker accepts requests again after DaemonResume (not stuck killed).
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	token := extractTokenFromLaunchURL(t, d.LaunchURL())
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, d.BaseURL()+"/api/v1/hitl/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+token)
+	sseResp, err := (&http.Client{}).Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect SSE: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	sseReader := bufio.NewReader(sseResp.Body)
+
+	hitlDone := make(chan *ipc.Response, 1)
+	go func() {
+		r, _ := client.RequestHITL(ctx, ipc.HITLCard{
+			ApprovalID: "hitl_after_resume",
+			SessionID:  "sess-resume",
+			ServerID:   "fs",
+			ToolName:   "write_file",
+			RiskLevel:  "high",
+		}, 10)
+		hitlDone <- r
+	}()
+	_, _ = readSSEEvent(t, sseReader, 2*time.Second)
+	decReq, _ := http.NewRequest(http.MethodPost, d.BaseURL()+"/api/v1/hitl/hitl_after_resume/decision", strings.NewReader(`{"decision":"approve_once"}`))
+	decReq.Header.Set("Authorization", "Bearer "+token)
+	decReq.Header.Set("Content-Type", "application/json")
+	decResp, err := httpClient.Do(decReq)
+	if err != nil {
+		t.Fatalf("POST decision: %v", err)
+	}
+	_ = decResp.Body.Close()
+	if got := <-hitlDone; got == nil || !got.Approved || got.Decision != "approve_once" {
+		t.Fatalf("expected HITL approval after DaemonResume, got %+v", got)
+	}
+	sseCancel()
+
+	// 3. DaemonStop gracefully shuts down without engaging kill switch.
+	stopResp, err := client.DaemonStop(ctx)
+	if err != nil {
+		t.Fatalf("DaemonStop: %v", err)
+	}
+	if !stopResp.OK || stopResp.DaemonPID != os.Getpid() {
+		t.Fatalf("unexpected DaemonStop response: %+v", stopResp)
+	}
+	select {
+	case <-d.shutdownCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not shut down after DaemonStop")
+	}
+	select {
+	case <-d.closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not finish closing after DaemonStop")
+	}
+	if d.IsKilled() {
+		t.Fatal("DaemonStop must NOT set d.killed = true")
+	}
+	if _, err := os.Stat(ipc.RuntimeInfoPath(stateDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected runtime.json removed after DaemonStop, err=%v", err)
+	}
+}
+
+func TestDaemonHITLZeroSubscriberAwarenessAndDebounce(t *testing.T) {
+	// 1. Headless (CI=1): fails fast with Decision="no_subscriber" and does NOT invoke OpenUICallback.
+	t.Setenv("CI", "1")
+	var openCalls atomic.Int32
+	dHeadless := startTestDaemon(t, Options{
+		StateDir:         t.TempDir(),
+		NoSubWaitTimeout: 50 * time.Millisecond,
+		OpenUICallback: func(string) {
+			openCalls.Add(1)
+		},
+	})
+	resp, err := dHeadless.RequestHITL(context.Background(), ipc.HITLCard{
+		SessionID: "sess-nosub",
+		ServerID:  "fs",
+		ToolName:  "delete_file",
+		RiskLevel: "critical",
+	}, 15)
+	if err != nil {
+		t.Fatalf("headless RequestHITL: %v", err)
+	}
+	if resp.Approved || resp.Decision != "no_subscriber" || resp.ApprovalID == "" {
+		t.Fatalf("expected no_subscriber with generated approval_id, got %+v", resp)
+	}
+	if !strings.Contains(resp.Error, "wardcage ui --open") || !strings.Contains(resp.Error, resp.ApprovalID) {
+		t.Fatalf("expected actionable guidance with approval_id, got %q", resp.Error)
+	}
+	if openCalls.Load() != 0 {
+		t.Fatalf("expected 0 OpenUICallback calls under CI=1, got %d", openCalls.Load())
+	}
+	if len(dHeadless.hitl.PendingCards()) != 0 {
+		t.Fatalf("expected pending card removed after no_subscriber cancel")
+	}
+
+	// 2. Interactive desktop: invokes OpenUICallback once with 5-min debounce.
+	t.Setenv("CI", "")
+	t.Setenv("SSH_CONNECTION", "")
+	t.Setenv("SSH_TTY", "")
+	if runtime.GOOS == "linux" {
+		t.Setenv("DISPLAY", ":0")
+	}
+	autoOpen := true
+	var interactiveCalls atomic.Int32
+	openedURLCh := make(chan string, 2)
+	dInteractive := startTestDaemon(t, Options{
+		StateDir:         t.TempDir(),
+		NoSubWaitTimeout: 40 * time.Millisecond,
+		AutoOpenUIOnHITL: &autoOpen,
+		OpenUICallback: func(u string) {
+			interactiveCalls.Add(1)
+			openedURLCh <- u
+		},
+	})
+
+	for i := 0; i < 2; i++ {
+		r, rerr := dInteractive.RequestHITL(context.Background(), ipc.HITLCard{
+			SessionID: "sess-int",
+			ServerID:  "fs",
+			ToolName:  "write_file",
+			RiskLevel: "high",
+		}, 15)
+		if rerr != nil || r.Decision != "no_subscriber" {
+			t.Fatalf("call %d: resp=%+v err=%v", i, r, rerr)
+		}
+	}
+	select {
+	case gotURL := <-openedURLCh:
+		if gotURL != dInteractive.LaunchURL() {
+			t.Fatalf("OpenUICallback URL = %q, want %q", gotURL, dInteractive.LaunchURL())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for OpenUICallback")
+	}
+	if interactiveCalls.Load() != 1 {
+		t.Fatalf("expected 5-min debounce to limit OpenUICallback to 1 call, got %d", interactiveCalls.Load())
+	}
+
+	// 3. If an SSE subscriber connects during the grace window, HITL wait continues and succeeds.
+	dConnect := startTestDaemon(t, Options{
+		StateDir:         t.TempDir(),
+		NoSubWaitTimeout: 120 * time.Millisecond,
+		AutoOpenUIOnHITL: &autoOpen,
+		OpenUICallback:   func(string) {},
+	})
+	tok := extractTokenFromLaunchURL(t, dConnect.LaunchURL())
+
+	doneCh := make(chan *ipc.Response, 1)
+	go func() {
+		r, _ := dConnect.RequestHITL(context.Background(), ipc.HITLCard{
+			ApprovalID: "hitl_late_sub",
+			SessionID:  "sess-late",
+			ServerID:   "fs",
+			ToolName:   "write_file",
+			RiskLevel:  "high",
+		}, 10)
+		doneCh <- r
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, dConnect.BaseURL()+"/api/v1/hitl/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+tok)
+	sseResp, err := (&http.Client{}).Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect SSE: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	sseReader := bufio.NewReader(sseResp.Body)
+	_, _ = readSSEEvent(t, sseReader, 2*time.Second)
+
+	// Wait past the 120ms noSubWait window to confirm it was cancelled when subscriber connected.
+	time.Sleep(150 * time.Millisecond)
+	decReq, _ := http.NewRequest(http.MethodPost, dConnect.BaseURL()+"/api/v1/hitl/hitl_late_sub/decision", strings.NewReader(`{"decision":"approve_once"}`))
+	decReq.Header.Set("Authorization", "Bearer "+tok)
+	decReq.Header.Set("Content-Type", "application/json")
+	decResp, err := (&http.Client{Timeout: 3 * time.Second}).Do(decReq)
+	if err != nil {
+		t.Fatalf("POST decision: %v", err)
+	}
+	_ = decResp.Body.Close()
+
+	got := <-doneCh
+	if got == nil || !got.Approved || got.Decision != "approve_once" {
+		t.Fatalf("expected late SSE subscriber to allow approval, got %+v", got)
 	}
 }
