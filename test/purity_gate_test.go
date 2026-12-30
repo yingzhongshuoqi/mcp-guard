@@ -93,6 +93,8 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 		"./internal/scanner",
 		"./internal/sandbox",
 		"./internal/taint",
+		"./internal/initgen",
+		"./internal/i18n",
 	}
 	strictLightForbiddenDeps := append([]string{
 		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
