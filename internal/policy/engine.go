@@ -51,7 +51,6 @@ type compiledToolPolicy struct {
 // and pre-compiled CEL expressions (cel-go) with bounded evaluation timeouts.
 type Engine struct {
 	cfg      *config.Config
-	celEnv   *cel.Env
 	policies map[toolPolicyKey]*compiledToolPolicy
 
 	mu                sync.RWMutex
@@ -61,33 +60,28 @@ type Engine struct {
 // NewEngine compiles all configured schema_overrides and cel_condition expressions
 // at startup so invalid policy configurations fail fast.
 func NewEngine(cfg *config.Config) (*Engine, error) {
+	return NewEngineForServer(cfg, "")
+}
+
+// NewEngineForServer compiles configured schema_overrides and cel_condition expressions
+// for onlyServerID (or all configured servers when onlyServerID is empty).
+func NewEngineForServer(cfg *config.Config, onlyServerID string) (*Engine, error) {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
 
-	celEnv, err := cel.NewEnv(
-		cel.Variable("args", cel.MapType(cel.StringType, cel.DynType)),
-		cel.Variable("tool", cel.StringType),
-		cel.Variable("server_id", cel.StringType),
-		cel.Variable("risk_level", cel.StringType),
-		cel.Variable("tags", cel.ListType(cel.StringType)),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create cel environment: %w", err)
-	}
-
+	var celEnv *cel.Env
 	eng := &Engine{
 		cfg:               cfg,
-		celEnv:            celEnv,
 		policies:          make(map[toolPolicyKey]*compiledToolPolicy),
 		registeredSchemas: make(map[toolPolicyKey]*jsonschema.Schema),
 	}
 
-	for serverID, srv := range cfg.Servers {
+	compileServer := func(serverID string, srv config.ServerConfig) error {
 		for _, toolCfg := range srv.AllowTools {
 			key := toolPolicyKey{serverID: serverID, toolName: toolCfg.Name}
 			if _, exists := eng.policies[key]; exists {
-				return nil, fmt.Errorf("server %q: duplicate allow_tools entry %q", serverID, toolCfg.Name)
+				return fmt.Errorf("server %q: duplicate allow_tools entry %q", serverID, toolCfg.Name)
 			}
 
 			cp := &compiledToolPolicy{
@@ -97,32 +91,61 @@ func NewEngine(cfg *config.Config) (*Engine, error) {
 			if len(toolCfg.SchemaOverrides) > 0 {
 				normOverrides, err := normalizeSchemaMap(toolCfg.SchemaOverrides)
 				if err != nil {
-					return nil, fmt.Errorf("server %q tool %q: invalid schema_overrides: %w", serverID, toolCfg.Name, err)
+					return fmt.Errorf("server %q tool %q: invalid schema_overrides: %w", serverID, toolCfg.Name, err)
 				}
 				compiledOverride, err := compileSchemaMap(normOverrides)
 				if err != nil {
-					return nil, fmt.Errorf("server %q tool %q: compile schema_overrides: %w", serverID, toolCfg.Name, err)
+					return fmt.Errorf("server %q tool %q: compile schema_overrides: %w", serverID, toolCfg.Name, err)
 				}
 				cp.normalizedOverrides = normOverrides
 				cp.overrideSchema = compiledOverride
 			}
 
 			if expr := strings.TrimSpace(toolCfg.CelCondition); expr != "" {
+				if celEnv == nil {
+					var err error
+					celEnv, err = cel.NewEnv(
+						cel.Variable("args", cel.MapType(cel.StringType, cel.DynType)),
+						cel.Variable("tool", cel.StringType),
+						cel.Variable("server_id", cel.StringType),
+						cel.Variable("risk_level", cel.StringType),
+						cel.Variable("tags", cel.ListType(cel.StringType)),
+					)
+					if err != nil {
+						return fmt.Errorf("create cel environment: %w", err)
+					}
+				}
 				ast, iss := celEnv.Compile(expr)
 				if iss != nil && iss.Err() != nil {
-					return nil, fmt.Errorf("server %q tool %q: compile cel_condition: %w", serverID, toolCfg.Name, iss.Err())
+					return fmt.Errorf("server %q tool %q: compile cel_condition: %w", serverID, toolCfg.Name, iss.Err())
 				}
 				if ast.OutputType() != cel.BoolType && ast.OutputType() != cel.DynType {
-					return nil, fmt.Errorf("server %q tool %q: cel_condition must return bool, got %s", serverID, toolCfg.Name, ast.OutputType())
+					return fmt.Errorf("server %q tool %q: cel_condition must return bool, got %s", serverID, toolCfg.Name, ast.OutputType())
 				}
 				prg, err := celEnv.Program(ast, cel.InterruptCheckFrequency(celInterruptFreq))
 				if err != nil {
-					return nil, fmt.Errorf("server %q tool %q: build cel program: %w", serverID, toolCfg.Name, err)
+					return fmt.Errorf("server %q tool %q: build cel program: %w", serverID, toolCfg.Name, err)
 				}
 				cp.celProg = prg
 			}
 
 			eng.policies[key] = cp
+		}
+		return nil
+	}
+
+	if onlyServerID != "" {
+		if srv, ok := cfg.Servers[onlyServerID]; ok {
+			if err := compileServer(onlyServerID, srv); err != nil {
+				return nil, err
+			}
+		}
+		return eng, nil
+	}
+
+	for serverID, srv := range cfg.Servers {
+		if err := compileServer(serverID, srv); err != nil {
+			return nil, err
 		}
 	}
 

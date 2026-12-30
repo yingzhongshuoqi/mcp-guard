@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,7 +144,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 	policyEngine := opts.PolicyEngine
 	if policyEngine == nil {
-		policyEngine, err = policy.NewEngine(cfg)
+		policyEngine, err = policy.NewEngineForServer(cfg, opts.ServerID)
 		if err != nil {
 			return fmt.Errorf("init policy engine: %w", err)
 		}
@@ -268,6 +270,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	var cachedPins []scanner.PinVerifyInput
 	var revalMu sync.Mutex
 	var revalSeq atomic.Uint64
+	var postCatalogFreed atomic.Bool
 
 	var controlPlaneLost atomic.Bool
 	var shuttingDown atomic.Bool
@@ -578,6 +581,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							cachedPins = pins
 							catalogMu.Unlock()
 							env.Result = rewritten
+							if postCatalogFreed.CompareAndSwap(false, true) {
+								runtime.GC()
+								debug.FreeOSMemory()
+							}
 						}
 					case "resources/list", "prompts/list":
 						if verr := validateListScanResult(opts.ServerID, entry.meta.method, env.Result); verr != nil {
@@ -807,6 +814,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			catalogMu.Lock()
 			cachedPins = pins
 			catalogMu.Unlock()
+			if postCatalogFreed.CompareAndSwap(false, true) {
+				runtime.GC()
+				debug.FreeOSMemory()
+			}
 
 			if sm.ToolCatalogState() != protocol.ToolCatalogStaleRevalidating {
 				return nil

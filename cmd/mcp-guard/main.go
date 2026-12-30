@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -303,6 +304,11 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		fmt.Fprintln(stderr, "mcp-guard wrap: missing target command after --")
 		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard wrap [flags] -- <command> [args...]", fs))
 		return 2
+	}
+
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(8 << 20)
+		debug.SetGCPercent(20)
 	}
 
 	cfg, err := loadConfigOrDefault(configPath)
