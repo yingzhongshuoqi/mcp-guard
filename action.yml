@@ -1,0 +1,256 @@
+name: 'MCP-Guard Scan'
+description: 'Audit MCP client and workspace configurations (7 clients + Lethal Trifecta) and emit OASIS SARIF 2.1.0 for GitHub Code Scanning.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  version:
+    description: "mcp-guard version to run: release tag (e.g. 'v0.2.0'), 'latest', or 'source' (builds from the action repository)"
+    required: false
+    default: 'latest'
+  sarif-file:
+    description: 'Output path for the generated OASIS SARIF 2.1.0 report'
+    required: false
+    default: 'mcp-guard.sarif'
+  fail-on:
+    description: 'Minimum finding severity to fail the step: none, low, medium, high, or critical'
+    required: false
+    default: 'high'
+  workspace:
+    description: 'Workspace root directory scanned for project-local MCP configurations'
+    required: false
+    default: '.'
+  paths:
+    description: 'Optional comma-separated explicit MCP config file paths to scan'
+    required: false
+    default: ''
+
+outputs:
+  sarif-file:
+    description: 'Path to the generated SARIF 2.1.0 file'
+    value: ${{ steps.scan.outputs.sarif-file }}
+  findings-count:
+    description: 'Total number of security findings recorded in the SARIF report'
+    value: ${{ steps.scan.outputs.findings-count }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install or build mcp-guard
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        REPO="yingzhongshuoqi/mcp-guard"
+        BIN_NAME="mcp-guard"
+        BIN_DIR="${RUNNER_TEMP}/mcp-guard-bin"
+        mkdir -p "${BIN_DIR}"
+
+        EXT=""
+        OS_NAME=""
+        case "${RUNNER_OS:-$(uname -s)}" in
+          Linux|linux)
+            OS_NAME="linux"
+            ;;
+          macOS|Darwin|darwin)
+            OS_NAME="darwin"
+            ;;
+          Windows|MINGW*|MSYS*|CYGWIN*)
+            OS_NAME="windows"
+            EXT=".exe"
+            ;;
+          *)
+            echo "::error::Unsupported runner OS: ${RUNNER_OS:-$(uname -s)}"
+            exit 1
+            ;;
+        esac
+
+        ARCH_NAME=""
+        case "${RUNNER_ARCH:-$(uname -m)}" in
+          X64|x86_64|amd64)
+            ARCH_NAME="amd64"
+            ;;
+          ARM64|arm64|aarch64)
+            ARCH_NAME="arm64"
+            ;;
+          *)
+            echo "::error::Unsupported runner architecture: ${RUNNER_ARCH:-$(uname -m)}"
+            exit 1
+            ;;
+        esac
+
+        TARGET_BIN="${BIN_DIR}/${BIN_NAME}${EXT}"
+
+        if [ "${INPUT_VERSION}" = "source" ]; then
+          echo "Building mcp-guard from action source (${GITHUB_ACTION_PATH})..."
+          (
+            cd "${GITHUB_ACTION_PATH}"
+            CGO_ENABLED=0 go build -trimpath -o "${TARGET_BIN}" ./cmd/mcp-guard
+          )
+        else
+          TAG="${INPUT_VERSION}"
+          if [ -z "${TAG}" ] || [ "${TAG}" = "latest" ]; then
+            EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
+            TAG="${EFFECTIVE_URL##*/}"
+            if [ -z "${TAG}" ] || [ "${TAG}" = "latest" ] || [ "${TAG}" = "releases" ]; then
+              AUTH_ARGS=()
+              if [ -n "${GH_TOKEN:-}" ]; then
+                AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
+              fi
+              TAG="$(curl -fsSL "${AUTH_ARGS[@]}" "https://api.github.com/repos/${REPO}/releases/latest" \
+                | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                | head -n 1)"
+            fi
+            [ -n "${TAG}" ] || { echo "::error::Failed to resolve latest release tag from GitHub"; exit 1; }
+          else
+            case "${TAG}" in
+              v*) ;;
+              *) TAG="v${TAG}" ;;
+            esac
+          fi
+
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR:-}"' EXIT
+
+          SUMS_FILE="${TMP_DIR}/SHA256SUMS.txt"
+          curl -fsSL -o "${SUMS_FILE}" "${BASE_URL}/SHA256SUMS.txt" \
+            || { echo "::error::Failed to download ${BASE_URL}/SHA256SUMS.txt"; exit 1; }
+
+          VER_NO_V="${TAG#v}"
+          if [ "${OS_NAME}" = "windows" ]; then
+            CANDIDATES=(
+              "${BIN_NAME}_${TAG}_${OS_NAME}_${ARCH_NAME}.zip"
+              "${BIN_NAME}_${TAG}_${OS_NAME}_${ARCH_NAME}.exe"
+              "${BIN_NAME}_${VER_NO_V}_${OS_NAME}_${ARCH_NAME}.zip"
+              "${BIN_NAME}_${VER_NO_V}_${OS_NAME}_${ARCH_NAME}.exe"
+            )
+          else
+            CANDIDATES=(
+              "${BIN_NAME}_${TAG}_${OS_NAME}_${ARCH_NAME}.tar.gz"
+              "${BIN_NAME}_${TAG}_${OS_NAME}_${ARCH_NAME}"
+              "${BIN_NAME}_${VER_NO_V}_${OS_NAME}_${ARCH_NAME}.tar.gz"
+              "${BIN_NAME}_${VER_NO_V}_${OS_NAME}_${ARCH_NAME}"
+            )
+          fi
+
+          ASSET_NAME=""
+          EXPECTED_SHA=""
+          for candidate in "${CANDIDATES[@]}"; do
+            found="$(awk -v name="${candidate}" '{ f=$2; sub(/\r$/,"",f); sub(/^\*/,"",f); sub(/^\.\//,"",f); if (f == name) { print tolower($1); exit 0 } }' "${SUMS_FILE}")"
+            if [ -n "${found}" ]; then
+              ASSET_NAME="${candidate}"
+              EXPECTED_SHA="${found}"
+              break
+            fi
+          done
+
+          [ -n "${EXPECTED_SHA}" ] || { echo "::error::No matching release asset for ${OS_NAME}/${ARCH_NAME} in ${TAG} SHA256SUMS.txt"; exit 1; }
+
+          DOWNLOAD_PATH="${TMP_DIR}/${ASSET_NAME}"
+          curl -fsSL -o "${DOWNLOAD_PATH}" "${BASE_URL}/${ASSET_NAME}" \
+            || { echo "::error::Failed to download ${BASE_URL}/${ASSET_NAME}"; exit 1; }
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(sha256sum "${DOWNLOAD_PATH}" | awk '{print tolower($1)}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(shasum -a 256 "${DOWNLOAD_PATH}" | awk '{print tolower($1)}')"
+          elif command -v openssl >/dev/null 2>&1; then
+            ACTUAL_SHA="$(openssl dgst -sha256 "${DOWNLOAD_PATH}" | awk '{print tolower($NF)}')"
+          else
+            echo "::error::No SHA-256 verification utility found"
+            exit 1
+          fi
+
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "::error::SHA-256 mismatch for ${ASSET_NAME}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
+            exit 1
+          fi
+
+          case "${ASSET_NAME}" in
+            *.tar.gz)
+              mkdir -p "${TMP_DIR}/extract"
+              tar -xzf "${DOWNLOAD_PATH}" -C "${TMP_DIR}/extract"
+              EXTRACTED="$(find "${TMP_DIR}/extract" -type f -name "${BIN_NAME}${EXT}" | head -n 1)"
+              [ -n "${EXTRACTED}" ] && [ -f "${EXTRACTED}" ] || { echo "::error::Binary not found inside ${ASSET_NAME}"; exit 1; }
+              cp "${EXTRACTED}" "${TARGET_BIN}"
+              ;;
+            *.zip)
+              mkdir -p "${TMP_DIR}/extract"
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q -o "${DOWNLOAD_PATH}" -d "${TMP_DIR}/extract"
+              else
+                WIN_ZIP="${DOWNLOAD_PATH}"
+                WIN_DEST="${TMP_DIR}/extract"
+                if command -v cygpath >/dev/null 2>&1; then
+                  WIN_ZIP="$(cygpath -w "${DOWNLOAD_PATH}")"
+                  WIN_DEST="$(cygpath -w "${TMP_DIR}/extract")"
+                fi
+                powershell.exe -NoProfile -Command "Expand-Archive -Path '${WIN_ZIP}' -DestinationPath '${WIN_DEST}' -Force"
+              fi
+              EXTRACTED="$(find "${TMP_DIR}/extract" -type f -name "${BIN_NAME}${EXT}" | head -n 1)"
+              [ -n "${EXTRACTED}" ] && [ -f "${EXTRACTED}" ] || { echo "::error::Binary not found inside ${ASSET_NAME}"; exit 1; }
+              cp "${EXTRACTED}" "${TARGET_BIN}"
+              ;;
+            *)
+              cp "${DOWNLOAD_PATH}" "${TARGET_BIN}"
+              ;;
+          esac
+          chmod 0755 "${TARGET_BIN}" || true
+        fi
+
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+        echo "bin-path=${TARGET_BIN}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run mcp-guard SARIF scan
+      id: scan
+      shell: bash
+      env:
+        BIN_PATH: ${{ steps.install.outputs.bin-path }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_WORKSPACE: ${{ inputs.workspace }}
+        INPUT_PATHS: ${{ inputs.paths }}
+      run: |
+        set -euo pipefail
+
+        SARIF_DIR="$(dirname "${INPUT_SARIF_FILE}")"
+        if [ -n "${SARIF_DIR}" ] && [ "${SARIF_DIR}" != "." ]; then
+          mkdir -p "${SARIF_DIR}"
+        fi
+
+        ARGS=(scan --format sarif --fail-on "${INPUT_FAIL_ON}")
+        if [ -n "${INPUT_WORKSPACE}" ]; then
+          ARGS+=(--workspace "${INPUT_WORKSPACE}")
+        fi
+        if [ -n "${INPUT_PATHS}" ]; then
+          ARGS+=(--paths "${INPUT_PATHS}")
+        fi
+
+        set +e
+        "${BIN_PATH}" "${ARGS[@]}" > "${INPUT_SARIF_FILE}"
+        SCAN_EXIT=$?
+        set -e
+
+        FINDINGS_COUNT=0
+        if [ -s "${INPUT_SARIF_FILE}" ]; then
+          if command -v python3 >/dev/null 2>&1; then
+            FINDINGS_COUNT="$(python3 -c 'import json, sys; data=json.load(open(sys.argv[1], encoding="utf-8")); print(sum(len(r.get("results", [])) for r in data.get("runs", [])))' "${INPUT_SARIF_FILE}" 2>/dev/null || echo 0)"
+          elif command -v jq >/dev/null 2>&1; then
+            FINDINGS_COUNT="$(jq '[.runs[].results | length] | add // 0' "${INPUT_SARIF_FILE}" 2>/dev/null || echo 0)"
+          else
+            FINDINGS_COUNT="$(grep -c '"ruleId"' "${INPUT_SARIF_FILE}" || true)"
+          fi
+        fi
+
+        {
+          echo "sarif-file=${INPUT_SARIF_FILE}"
+          echo "findings-count=${FINDINGS_COUNT}"
+        } >> "${GITHUB_OUTPUT}"
+
+        exit "${SCAN_EXIT}"

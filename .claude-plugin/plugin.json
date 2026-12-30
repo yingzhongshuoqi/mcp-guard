@@ -1,0 +1,38 @@
+{
+  "name": "mcp-guard",
+  "version": "0.2.0",
+  "description": "Zero-trust MCP security gateway hooks for Claude Code (PreToolUse policy, path, and secret checks; PostToolUse redaction, invisible-character stripping, and poisoning fencing).",
+  "repository": "https://github.com/yingzhongshuoqi/mcp-guard",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "security",
+    "zero-trust",
+    "hooks",
+    "prompt-injection"
+  ],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mcp-guard hook claude-code --event PreToolUse"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mcp-guard hook claude-code --event PostToolUse"
+          }
+        ]
+      }
+    ]
+  }
+}
