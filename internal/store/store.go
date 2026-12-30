@@ -29,14 +29,16 @@ var (
 
 // ToolPin represents a persisted tool pin record in SQLite.
 type ToolPin struct {
-	ServerID       string `json:"server_id"`
-	ToolName       string `json:"tool_name"`
-	PinHash        string `json:"pin_hash"`
-	SchemaSnapshot string `json:"schema_snapshot"`
-	Status         string `json:"status"`
-	FirstSeenAt    int64  `json:"first_seen_at"`
-	UpdatedAt      int64  `json:"updated_at"`
-	Drifted        bool   `json:"drifted,omitempty"`
+	ServerID           string `json:"server_id"`
+	ToolName           string `json:"tool_name"`
+	PinHash            string `json:"pin_hash"`
+	SchemaSnapshot     string `json:"schema_snapshot"`
+	PrevPinHash        string `json:"prev_pin_hash,omitempty"`
+	PrevSchemaSnapshot string `json:"prev_schema_snapshot,omitempty"`
+	Status             string `json:"status"`
+	FirstSeenAt        int64  `json:"first_seen_at"`
+	UpdatedAt          int64  `json:"updated_at"`
+	Drifted            bool   `json:"drifted,omitempty"`
 }
 
 // PinVerifyInput represents a single tool definition hash to verify/persist.
@@ -67,13 +69,15 @@ type Store struct {
 
 const toolPinsDDL = `
 CREATE TABLE IF NOT EXISTS tool_pins (
-    server_id       TEXT NOT NULL,
-    tool_name       TEXT NOT NULL,
-    pin_hash        TEXT NOT NULL,
-    schema_snapshot TEXT NOT NULL,
-    status          TEXT NOT NULL CHECK (status IN ('PENDING_TRUST', 'TRUSTED', 'DRIFT_BLOCKED')),
-    first_seen_at   INTEGER NOT NULL,
-    updated_at      INTEGER NOT NULL,
+    server_id            TEXT NOT NULL,
+    tool_name            TEXT NOT NULL,
+    pin_hash             TEXT NOT NULL,
+    schema_snapshot      TEXT NOT NULL,
+    prev_pin_hash        TEXT NOT NULL DEFAULT '',
+    prev_schema_snapshot TEXT NOT NULL DEFAULT '',
+    status               TEXT NOT NULL CHECK (status IN ('PENDING_TRUST', 'TRUSTED', 'DRIFT_BLOCKED')),
+    first_seen_at        INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
     PRIMARY KEY (server_id, tool_name)
 );`
 
@@ -171,6 +175,10 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 	if _, err := db.Exec(toolPinsDDL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create tool_pins table: %w", err)
+	}
+	if err := migrateToolPinsTable(db); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	if _, err := db.Exec(scopedLeasesDDL); err != nil {
 		_ = db.Close()
@@ -299,17 +307,17 @@ func (s *Store) VerifyBatch(ctx context.Context, serverID string, trustOnFirstUs
 		now := time.Now().UnixMilli()
 
 		for _, item := range items {
-			var existingHash, existingSnapshot, existingStatus string
+			var existingHash, existingSnapshot, existingPrevHash, existingPrevSnap, existingStatus string
 			var firstSeenAt, updatedAt int64
 
 			row := conn.QueryRowContext(
 				ctx,
-				`SELECT pin_hash, schema_snapshot, status, first_seen_at, updated_at
+				`SELECT pin_hash, schema_snapshot, prev_pin_hash, prev_schema_snapshot, status, first_seen_at, updated_at
 				 FROM tool_pins
 				 WHERE server_id = ? AND tool_name = ?`,
 				serverID, item.ToolName,
 			)
-			scanErr := row.Scan(&existingHash, &existingSnapshot, &existingStatus, &firstSeenAt, &updatedAt)
+			scanErr := row.Scan(&existingHash, &existingSnapshot, &existingPrevHash, &existingPrevSnap, &existingStatus, &firstSeenAt, &updatedAt)
 			if errors.Is(scanErr, sql.ErrNoRows) {
 				status := PinStatusPendingTrust
 				if trustOnFirstUse {
@@ -317,8 +325,8 @@ func (s *Store) VerifyBatch(ctx context.Context, serverID string, trustOnFirstUs
 				}
 				if _, err := conn.ExecContext(
 					ctx,
-					`INSERT INTO tool_pins (server_id, tool_name, pin_hash, schema_snapshot, status, first_seen_at, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+					`INSERT INTO tool_pins (server_id, tool_name, pin_hash, schema_snapshot, prev_pin_hash, prev_schema_snapshot, status, first_seen_at, updated_at)
+					 VALUES (?, ?, ?, ?, '', '', ?, ?, ?)`,
 					serverID, item.ToolName, item.PinHash, item.SchemaSnapshot, status, now, now,
 				); err != nil {
 					return fmt.Errorf("store: insert tool_pin (%s/%s): %w", serverID, item.ToolName, err)
@@ -341,37 +349,47 @@ func (s *Store) VerifyBatch(ctx context.Context, serverID string, trustOnFirstUs
 
 			if existingHash == item.PinHash {
 				results = append(results, ToolPin{
-					ServerID:       serverID,
-					ToolName:       item.ToolName,
-					PinHash:        existingHash,
-					SchemaSnapshot: existingSnapshot,
-					Status:         existingStatus,
-					FirstSeenAt:    firstSeenAt,
-					UpdatedAt:      updatedAt,
-					Drifted:        existingStatus == PinStatusDriftBlocked,
+					ServerID:           serverID,
+					ToolName:           item.ToolName,
+					PinHash:            existingHash,
+					SchemaSnapshot:     existingSnapshot,
+					PrevPinHash:        existingPrevHash,
+					PrevSchemaSnapshot: existingPrevSnap,
+					Status:             existingStatus,
+					FirstSeenAt:        firstSeenAt,
+					UpdatedAt:          updatedAt,
+					Drifted:            existingStatus == PinStatusDriftBlocked,
 				})
 				continue
 			}
 
-			// Hash mismatch -> DRIFT_BLOCKED; store latest hash/snapshot so --force can re-anchor after inspection.
+			// Hash mismatch -> DRIFT_BLOCKED; preserve last TRUSTED / pre-drift baseline across repeated drifts.
+			prevHash := existingHash
+			prevSnap := existingSnapshot
+			if existingStatus == PinStatusDriftBlocked && existingPrevHash != "" {
+				prevHash = existingPrevHash
+				prevSnap = existingPrevSnap
+			}
 			if _, err := conn.ExecContext(
 				ctx,
 				`UPDATE tool_pins
-				 SET pin_hash = ?, schema_snapshot = ?, status = ?, updated_at = ?
+				 SET pin_hash = ?, schema_snapshot = ?, prev_pin_hash = ?, prev_schema_snapshot = ?, status = ?, updated_at = ?
 				 WHERE server_id = ? AND tool_name = ?`,
-				item.PinHash, item.SchemaSnapshot, PinStatusDriftBlocked, now, serverID, item.ToolName,
+				item.PinHash, item.SchemaSnapshot, prevHash, prevSnap, PinStatusDriftBlocked, now, serverID, item.ToolName,
 			); err != nil {
 				return fmt.Errorf("store: update drift tool_pin (%s/%s): %w", serverID, item.ToolName, err)
 			}
 			results = append(results, ToolPin{
-				ServerID:       serverID,
-				ToolName:       item.ToolName,
-				PinHash:        item.PinHash,
-				SchemaSnapshot: item.SchemaSnapshot,
-				Status:         PinStatusDriftBlocked,
-				FirstSeenAt:    firstSeenAt,
-				UpdatedAt:      now,
-				Drifted:        true,
+				ServerID:           serverID,
+				ToolName:           item.ToolName,
+				PinHash:            item.PinHash,
+				SchemaSnapshot:     item.SchemaSnapshot,
+				PrevPinHash:        prevHash,
+				PrevSchemaSnapshot: prevSnap,
+				Status:             PinStatusDriftBlocked,
+				FirstSeenAt:        firstSeenAt,
+				UpdatedAt:          now,
+				Drifted:            true,
 			})
 		}
 		return nil
@@ -448,14 +466,14 @@ func (s *Store) TrustToolPins(ctx context.Context, serverID, toolName string, fo
 			if toolName == "" {
 				res, err = conn.ExecContext(
 					ctx,
-					`UPDATE tool_pins SET status = ?, updated_at = ?
+					`UPDATE tool_pins SET status = ?, prev_pin_hash = '', prev_schema_snapshot = '', updated_at = ?
 					 WHERE server_id = ? AND status IN (?, ?)`,
 					PinStatusTrusted, now, serverID, PinStatusPendingTrust, PinStatusDriftBlocked,
 				)
 			} else {
 				res, err = conn.ExecContext(
 					ctx,
-					`UPDATE tool_pins SET status = ?, updated_at = ?
+					`UPDATE tool_pins SET status = ?, prev_pin_hash = '', prev_schema_snapshot = '', updated_at = ?
 					 WHERE server_id = ? AND tool_name = ? AND status IN (?, ?)`,
 					PinStatusTrusted, now, serverID, toolName, PinStatusPendingTrust, PinStatusDriftBlocked,
 				)
@@ -464,14 +482,14 @@ func (s *Store) TrustToolPins(ctx context.Context, serverID, toolName string, fo
 			if toolName == "" {
 				res, err = conn.ExecContext(
 					ctx,
-					`UPDATE tool_pins SET status = ?, updated_at = ?
+					`UPDATE tool_pins SET status = ?, prev_pin_hash = '', prev_schema_snapshot = '', updated_at = ?
 					 WHERE server_id = ? AND status = ?`,
 					PinStatusTrusted, now, serverID, PinStatusPendingTrust,
 				)
 			} else {
 				res, err = conn.ExecContext(
 					ctx,
-					`UPDATE tool_pins SET status = ?, updated_at = ?
+					`UPDATE tool_pins SET status = ?, prev_pin_hash = '', prev_schema_snapshot = '', updated_at = ?
 					 WHERE server_id = ? AND tool_name = ? AND status = ?`,
 					PinStatusTrusted, now, serverID, toolName, PinStatusPendingTrust,
 				)
@@ -502,27 +520,49 @@ func (s *Store) ListToolPins(ctx context.Context, serverID string) ([]ToolPin, e
 		ctx = context.Background()
 	}
 
+	hasPrevCols, err := s.toolPinsHasPrevColumns(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	serverID = strings.TrimSpace(serverID)
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if serverID == "" {
-		rows, err = s.db.QueryContext(
-			ctx,
-			`SELECT server_id, tool_name, pin_hash, schema_snapshot, status, first_seen_at, updated_at
-			 FROM tool_pins
-			 ORDER BY server_id ASC, tool_name ASC`,
-		)
+	var rows *sql.Rows
+	if hasPrevCols {
+		if serverID == "" {
+			rows, err = s.db.QueryContext(
+				ctx,
+				`SELECT server_id, tool_name, pin_hash, schema_snapshot, prev_pin_hash, prev_schema_snapshot, status, first_seen_at, updated_at
+				 FROM tool_pins
+				 ORDER BY server_id ASC, tool_name ASC`,
+			)
+		} else {
+			rows, err = s.db.QueryContext(
+				ctx,
+				`SELECT server_id, tool_name, pin_hash, schema_snapshot, prev_pin_hash, prev_schema_snapshot, status, first_seen_at, updated_at
+				 FROM tool_pins
+				 WHERE server_id = ?
+				 ORDER BY tool_name ASC`,
+				serverID,
+			)
+		}
 	} else {
-		rows, err = s.db.QueryContext(
-			ctx,
-			`SELECT server_id, tool_name, pin_hash, schema_snapshot, status, first_seen_at, updated_at
-			 FROM tool_pins
-			 WHERE server_id = ?
-			 ORDER BY tool_name ASC`,
-			serverID,
-		)
+		if serverID == "" {
+			rows, err = s.db.QueryContext(
+				ctx,
+				`SELECT server_id, tool_name, pin_hash, schema_snapshot, status, first_seen_at, updated_at
+				 FROM tool_pins
+				 ORDER BY server_id ASC, tool_name ASC`,
+			)
+		} else {
+			rows, err = s.db.QueryContext(
+				ctx,
+				`SELECT server_id, tool_name, pin_hash, schema_snapshot, status, first_seen_at, updated_at
+				 FROM tool_pins
+				 WHERE server_id = ?
+				 ORDER BY tool_name ASC`,
+				serverID,
+			)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: list tool_pins: %w", err)
@@ -532,8 +572,14 @@ func (s *Store) ListToolPins(ctx context.Context, serverID string) ([]ToolPin, e
 	pins := make([]ToolPin, 0)
 	for rows.Next() {
 		var p ToolPin
-		if err := rows.Scan(&p.ServerID, &p.ToolName, &p.PinHash, &p.SchemaSnapshot, &p.Status, &p.FirstSeenAt, &p.UpdatedAt); err != nil {
-			return nil, fmt.Errorf("store: scan tool_pin: %w", err)
+		if hasPrevCols {
+			if err := rows.Scan(&p.ServerID, &p.ToolName, &p.PinHash, &p.SchemaSnapshot, &p.PrevPinHash, &p.PrevSchemaSnapshot, &p.Status, &p.FirstSeenAt, &p.UpdatedAt); err != nil {
+				return nil, fmt.Errorf("store: scan tool_pin: %w", err)
+			}
+		} else {
+			if err := rows.Scan(&p.ServerID, &p.ToolName, &p.PinHash, &p.SchemaSnapshot, &p.Status, &p.FirstSeenAt, &p.UpdatedAt); err != nil {
+				return nil, fmt.Errorf("store: scan tool_pin: %w", err)
+			}
 		}
 		p.Drifted = p.Status == PinStatusDriftBlocked
 		pins = append(pins, p)
@@ -542,6 +588,81 @@ func (s *Store) ListToolPins(ctx context.Context, serverID string) ([]ToolPin, e
 		return nil, fmt.Errorf("store: iterate tool_pins: %w", err)
 	}
 	return pins, nil
+}
+
+func migrateToolPinsTable(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(tool_pins);")
+	if err != nil {
+		return fmt.Errorf("store: inspect tool_pins schema: %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("store: scan tool_pins column info: %w", err)
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("store: iterate tool_pins column info: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("store: close tool_pins column info: %w", err)
+	}
+
+	if !cols["prev_pin_hash"] {
+		if _, err := db.Exec(`ALTER TABLE tool_pins ADD COLUMN prev_pin_hash TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("store: add prev_pin_hash column: %w", err)
+		}
+	}
+	if !cols["prev_schema_snapshot"] {
+		if _, err := db.Exec(`ALTER TABLE tool_pins ADD COLUMN prev_schema_snapshot TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("store: add prev_schema_snapshot column: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) toolPinsHasPrevColumns(ctx context.Context) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "PRAGMA table_info(tool_pins);")
+	if err != nil {
+		return false, fmt.Errorf("store: inspect tool_pins columns: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var hasPrevHash, hasPrevSnap bool
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return false, fmt.Errorf("store: scan tool_pins column: %w", err)
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "prev_pin_hash":
+			hasPrevHash = true
+		case "prev_schema_snapshot":
+			hasPrevSnap = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("store: iterate tool_pins columns: %w", err)
+	}
+	return hasPrevHash && hasPrevSnap, nil
 }
 
 func generateLeaseID() (string, error) {

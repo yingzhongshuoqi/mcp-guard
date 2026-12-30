@@ -60,14 +60,17 @@ type PinVerifyInput struct {
 
 // PinRecord represents a stored tool pin record returned over IPC.
 type PinRecord struct {
-	ServerID       string `json:"server_id"`
-	ToolName       string `json:"tool_name"`
-	PinHash        string `json:"pin_hash"`
-	SchemaSnapshot string `json:"schema_snapshot"`
-	Status         string `json:"status"`
-	FirstSeenAt    int64  `json:"first_seen_at"`
-	UpdatedAt      int64  `json:"updated_at"`
-	Drifted        bool   `json:"drifted,omitempty"`
+	ServerID           string   `json:"server_id"`
+	ToolName           string   `json:"tool_name"`
+	PinHash            string   `json:"pin_hash"`
+	SchemaSnapshot     string   `json:"schema_snapshot"`
+	PrevPinHash        string   `json:"prev_pin_hash,omitempty"`
+	PrevSchemaSnapshot string   `json:"prev_schema_snapshot,omitempty"`
+	DiffSummary        []string `json:"diff_summary,omitempty"`
+	Status             string   `json:"status"`
+	FirstSeenAt        int64    `json:"first_seen_at"`
+	UpdatedAt          int64    `json:"updated_at"`
+	Drifted            bool     `json:"drifted,omitempty"`
 }
 
 // HITLNormalizedArgs describes sanitized tool call arguments displayed on an approval card.

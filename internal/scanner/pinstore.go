@@ -34,14 +34,17 @@ type PinVerifyInput struct {
 
 // PinVerifyResult describes the persisted or in-memory state of a tool pin after verification or listing.
 type PinVerifyResult struct {
-	ServerID       string `json:"server_id"`
-	ToolName       string `json:"tool_name"`
-	PinHash        string `json:"pin_hash"`
-	SchemaSnapshot string `json:"schema_snapshot"`
-	Status         string `json:"status"`
-	FirstSeenAt    int64  `json:"first_seen_at"`
-	UpdatedAt      int64  `json:"updated_at"`
-	Drifted        bool   `json:"drifted,omitempty"`
+	ServerID           string   `json:"server_id"`
+	ToolName           string   `json:"tool_name"`
+	PinHash            string   `json:"pin_hash"`
+	SchemaSnapshot     string   `json:"schema_snapshot"`
+	PrevPinHash        string   `json:"prev_pin_hash,omitempty"`
+	PrevSchemaSnapshot string   `json:"prev_schema_snapshot,omitempty"`
+	DiffSummary        []string `json:"diff_summary,omitempty"`
+	Status             string   `json:"status"`
+	FirstSeenAt        int64    `json:"first_seen_at"`
+	UpdatedAt          int64    `json:"updated_at"`
+	Drifted            bool     `json:"drifted,omitempty"`
 }
 
 // PinStore abstracts tool pin persistence across Daemon IPC, SQLite adapter, and standalone memory modes.
@@ -125,20 +128,36 @@ func (m *MemoryPinStore) VerifyBatch(ctx context.Context, serverID string, trust
 		if existing.PinHash == item.PinHash {
 			rec := existing
 			rec.Drifted = existing.Status == PinStatusDriftBlocked
+			if rec.Status == PinStatusDriftBlocked && rec.PrevSchemaSnapshot != "" && len(rec.DiffSummary) == 0 {
+				rec.DiffSummary = DiffToolSnapshots(rec.PrevSchemaSnapshot, rec.SchemaSnapshot).Summary
+			}
 			results = append(results, rec)
 			continue
 		}
 
-		// Hash mismatch -> DRIFT_BLOCKED; update stored hash & snapshot for post-inspection --force trust.
+		// Hash mismatch -> DRIFT_BLOCKED; preserve last TRUSTED / pre-drift baseline across repeated drifts.
+		prevHash := existing.PinHash
+		prevSnap := existing.SchemaSnapshot
+		if existing.Status == PinStatusDriftBlocked && existing.PrevPinHash != "" {
+			prevHash = existing.PrevPinHash
+			prevSnap = existing.PrevSchemaSnapshot
+		}
+		var diffSummary []string
+		if prevSnap != "" {
+			diffSummary = DiffToolSnapshots(prevSnap, item.SchemaSnapshot).Summary
+		}
 		updated := PinVerifyResult{
-			ServerID:       serverID,
-			ToolName:       item.ToolName,
-			PinHash:        item.PinHash,
-			SchemaSnapshot: item.SchemaSnapshot,
-			Status:         PinStatusDriftBlocked,
-			FirstSeenAt:    existing.FirstSeenAt,
-			UpdatedAt:      now,
-			Drifted:        true,
+			ServerID:           serverID,
+			ToolName:           item.ToolName,
+			PinHash:            item.PinHash,
+			SchemaSnapshot:     item.SchemaSnapshot,
+			PrevPinHash:        prevHash,
+			PrevSchemaSnapshot: prevSnap,
+			DiffSummary:        diffSummary,
+			Status:             PinStatusDriftBlocked,
+			FirstSeenAt:        existing.FirstSeenAt,
+			UpdatedAt:          now,
+			Drifted:            true,
 		}
 		m.pins[k] = updated
 		results = append(results, updated)
@@ -202,6 +221,9 @@ func (m *MemoryPinStore) Trust(ctx context.Context, serverID, toolName string, f
 			continue
 		}
 		rec.Status = PinStatusTrusted
+		rec.PrevPinHash = ""
+		rec.PrevSchemaSnapshot = ""
+		rec.DiffSummary = nil
 		rec.UpdatedAt = now
 		rec.Drifted = false
 		m.pins[k] = rec
@@ -228,6 +250,9 @@ func (m *MemoryPinStore) List(ctx context.Context, serverID string) ([]PinVerify
 			continue
 		}
 		rec.Drifted = rec.Status == PinStatusDriftBlocked
+		if rec.Status == PinStatusDriftBlocked && rec.PrevSchemaSnapshot != "" && len(rec.DiffSummary) == 0 {
+			rec.DiffSummary = DiffToolSnapshots(rec.PrevSchemaSnapshot, rec.SchemaSnapshot).Summary
+		}
 		out = append(out, rec)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -315,15 +340,22 @@ func ToIPCPinVerifyInputs(items []PinVerifyInput) []ipc.PinVerifyInput {
 func FromIPCPinRecords(recs []ipc.PinRecord) []PinVerifyResult {
 	out := make([]PinVerifyResult, len(recs))
 	for i, rec := range recs {
+		var diffSummary []string
+		if len(rec.DiffSummary) > 0 {
+			diffSummary = append([]string(nil), rec.DiffSummary...)
+		}
 		out[i] = PinVerifyResult{
-			ServerID:       rec.ServerID,
-			ToolName:       rec.ToolName,
-			PinHash:        rec.PinHash,
-			SchemaSnapshot: rec.SchemaSnapshot,
-			Status:         rec.Status,
-			FirstSeenAt:    rec.FirstSeenAt,
-			UpdatedAt:      rec.UpdatedAt,
-			Drifted:        rec.Drifted || rec.Status == PinStatusDriftBlocked,
+			ServerID:           rec.ServerID,
+			ToolName:           rec.ToolName,
+			PinHash:            rec.PinHash,
+			SchemaSnapshot:     rec.SchemaSnapshot,
+			PrevPinHash:        rec.PrevPinHash,
+			PrevSchemaSnapshot: rec.PrevSchemaSnapshot,
+			DiffSummary:        diffSummary,
+			Status:             rec.Status,
+			FirstSeenAt:        rec.FirstSeenAt,
+			UpdatedAt:          rec.UpdatedAt,
+			Drifted:            rec.Drifted || rec.Status == PinStatusDriftBlocked,
 		}
 	}
 	return out
