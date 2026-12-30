@@ -1,0 +1,496 @@
+# MCP-Guard
+
+[简体中文](README.md) | **English**
+
+**MCP-Guard** is a local zero-trust MCP (Model Context Protocol) security gateway and policy control plane for AI Coding Agents (Claude Code, Cursor, Codex CLI, Hermes Agent, etc.). Built in pure Go (`CGO_ENABLED=0`) as a single static binary with only 5 direct external dependencies, it provides protocol-level security, dynamic taint tracking, least-privilege sandboxing, and tamper-evident auditing for both local STDIO and remote Streamable HTTP MCP Servers with near-zero intrusion.
+
+---
+
+## 30-Second Quickstart
+
+> New to MCP-Guard? Follow the step-by-step **[Getting Started & Observe-then-Converge Guide](docs/getting-started.md)** or copy ready-to-run configs from **[`examples/`](examples/)**.
+
+### 1. Install `mcp-guard`
+
+- **Linux / macOS (auto-verifies `SHA256SUMS.txt`)**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/yingzhongshuoqi/mcp-guard/main/scripts/install.sh | bash
+  ```
+- **Windows PowerShell (auto-verifies `SHA256SUMS.txt`)**:
+  ```powershell
+  # Installs to %LOCALAPPDATA%\Programs\mcp-guard\bin without touching PATH
+  irm https://raw.githubusercontent.com/yingzhongshuoqi/mcp-guard/main/scripts/install.ps1 | iex
+
+  # Opt-in: also add the install directory to your User PATH
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/yingzhongshuoqi/mcp-guard/main/scripts/install.ps1))) -AddToPath
+  ```
+- **Package Managers**:
+  ```bash
+  # Homebrew (macOS / Linux)
+  brew tap yingzhongshuoqi/tap && brew install mcp-guard
+
+  # Scoop (Windows)
+  scoop bucket add yingzhongshuoqi https://github.com/yingzhongshuoqi/scoop-bucket && scoop install yingzhongshuoqi/mcp-guard
+
+  # WinGet (Windows)
+  winget install yingzhongshuoqi.MCPGuard
+  ```
+- **Go Install (Go 1.23+, `CGO_ENABLED=0`)**:
+  ```bash
+  CGO_ENABLED=0 go install github.com/yingzhongshuoqi/mcp-guard/cmd/mcp-guard@latest
+  ```
+
+### 2. Generate Config & Client Snippets (Zero Mutation to Existing Configs)
+
+```bash
+# Starter "observe first, then converge" mode (or omit --mode for default strict zero-trust)
+mcp-guard init --preset filesystem --mode observe
+
+# Start the local control plane & open the bilingual (中文 / EN) anti-ASI09 Web Console
+mcp-guard daemon --config ./mcp-guard.yaml
+mcp-guard ui --open
+```
+
+- **Bilingual CLI & Web Console**: CLI supports global or subcommand `--lang zh|en` (precedence: `--lang` → `MCP_GUARD_LANG` → OS locale `LC_ALL`/`LC_MESSAGES`/`LANG` or Windows `GetUserDefaultUILanguage()`); the embedded Web Console provides a top-header **`中文 / EN`** toggle (auto-detected from `navigator.language`, persisted in `localStorage`).
+- **Windows Explorer Double-Click UX**: Double-clicking `mcp-guard.exe` with no arguments (detected via Win32 `GetConsoleProcessList == 1`) will not flash-close — it prints a bilingual welcome box (`mcp-guard init`/`scan`/`ui`), connects to or starts a temporary local daemon, opens the `#token=` Web Console in your default browser via `ShellExecuteW` (no console popup; falls back cleanly to printing the URL), and pauses at `按回车键退出... (Press Enter to exit...)`. Normal terminal/CI/non-Windows no-args runs keep exit code `2` + usage output unchanged.
+- **Ready-to-Run Examples ([`examples/`](examples/))**:
+  - [`examples/filesystem-quickstart.yaml`](examples/filesystem-quickstart.yaml) — minimal zero-trust local `filesystem` config
+  - [`examples/git-and-filesystem.yaml`](examples/git-and-filesystem.yaml) — daily coding `filesystem` + `git` with HITL on `write_file` and `git_push`
+  - [`examples/github-streamable-http.yaml`](examples/github-streamable-http.yaml) — remote Streamable HTTP `github` with `untrusted_source: true`, SSRF protection, secret redaction, and HITL on `create_issue_comment`
+  - [`examples/observe-and-converge.yaml`](examples/observe-and-converge.yaml) — beginner-friendly "observe first, then converge" starter config
+
+---
+
+## 1. Architecture Overview: Light/Heavy Decoupled Zero-Trust Model
+
+MCP-Guard strictly decouples the high-frequency data plane from the heavy control plane, enforced at compile time by [`test/purity_gate_test.go`](test/purity_gate_test.go):
+
+```mermaid
+flowchart LR
+    Agent["AI Coding Agent<br/>(Claude Code / Cursor / Codex)"]
+    SPA["Embedded Anti-ASI09 Web Console<br/>(127.0.0.1:8787 / #token in-memory)"]
+
+    subgraph Light["Light Data Plane (mcp-guard wrap / proxy)"]
+        Wrap["mcp-guard wrap<br/>Bounded-frame STDIO proxy<br/>(No SQLite / No Docker / No UI)"]
+        HTTPProxy["mcp-guard proxy<br/>Streamable HTTP POST/GET SSE<br/>(Anti-DNS-rebinding SSRF / Session issuance)"]
+        Pipeline["7-Stage Serial Interception Pipeline<br/>JCS Pinning · Static Scan · Taint · CEL/Schema · Redact & Fence"]
+        L12["Layer 1 Atomic Path / Managed File<br/>Layer 2 OS Isolation (Setpgid / JobObject / Landlock)"]
+    end
+
+    subgraph Heavy["Resident Control Plane (mcp-guard daemon)"]
+        IPC["Cross-Platform Secure IPC<br/>(UDS + flock / Named Pipe + SDDL + LockFileEx)"]
+        Control["HTTP Control Plane & Kill Switch<br/>(5-Layer Anti-CSRF / Kill Switch / PID Tree Tracking)"]
+        SQLite["Exclusive SQLite WAL (modernc.org/sqlite)<br/>tool_pins · scoped_leases · audit_ledger SHA-256 Chain"]
+        L3["Layer 3 Docker Container Sandbox<br/>(internal/dockersandbox daemon-only)"]
+        Obs["Pure-Go OTel GenAI Ring Buffer (4 MiB)<br/>Prometheus /api/v1/metrics"]
+    end
+
+    UpstreamSTDIO["Local STDIO MCP Server"]
+    UpstreamHTTP["Remote Streamable HTTP MCP Server"]
+
+    Agent <-->|STDIO JSON-RPC 2.0| Wrap
+    Agent <-->|"HTTP POST/GET (/mcp/{server_id})"| HTTPProxy
+    Wrap --> Pipeline
+    HTTPProxy --> Pipeline
+    Pipeline <-->|UDS / Named Pipe| IPC
+    Pipeline --> L12
+    L12 <-->|Env Stripping + Secret Injection| UpstreamSTDIO
+    HTTPProxy <-->|"Dialer Control Anti-SSRF"| UpstreamHTTP
+    IPC --> Control
+    Control --> SQLite
+    Control --> L3
+    Control --> Obs
+    SPA <-->|"Host/Origin/Bearer + fetch SSE"| Control
+```
+
+### 1.1 Dependency Allowlist & `CGO_ENABLED=0` Purity Gate
+
+`go.mod` strictly locks the following **5 direct external dependencies** (continuously enforced by `TestPurityGate_GoModAllowlist` and `TestPurityGate_GoListDepsAndImports`):
+
+| Package | Scope | Purpose |
+| :--- | :--- | :--- |
+| `gopkg.in/yaml.v3` | `internal/config` | `mcp-guard.yaml` parsing and strict validation |
+| `golang.org/x/sys` | `internal/ipc`, `internal/sandbox`, `internal/dockersandbox`, `internal/i18n` | Linux `openat2`/Landlock/`flock` and Windows JobObject/Named Pipe/SDDL/locale primitives |
+| `modernc.org/sqlite` | `internal/store` | Pure-Go (CGO-free) SQLite WAL storage engine |
+| `github.com/google/cel-go` | `internal/policy` | Fine-grained argument-level CEL policy evaluation (5 ms timeout, fail-closed) |
+| `github.com/santhosh-tekuri/jsonschema/v6` | `internal/policy` | Strict tool argument JSON Schema validation and `schema_overrides` |
+
+Package boundary invariants:
+- `internal/protocol` depends strictly on the Go standard library.
+- Strict light packages (`internal/protocol`, `internal/ipc`, `internal/config`, `internal/scanner`, `internal/sandbox`, `internal/taint`, `internal/initgen`, `internal/i18n`) must never import `sqlite`, `cel-go`, `jsonschema`, `daemon`, `dockersandbox`, `observability`, or `embed`.
+- `internal/dockersandbox`, `internal/observability`, and `internal/store` (except offline `trust`/`audit` subcommands in `cmd/mcp-guard`) are exclusively imported by `internal/daemon`.
+
+---
+
+## 2. Core Security Capabilities (M0 – M5 End-to-End)
+
+### M0 – M1: Protocol Proxy Foundation & Cross-Platform Control Plane
+
+- **Bounded STDIO Proxy (`mcp-guard wrap`)**: Custom bounded line-frame reader enforces `max_frame_bytes` (default `4 MiB`, returning `-32002` on overflow), never emits non-JSON-RPC bytes to `stdout`, derives deterministic `session_id`, and supports `--strict-daemon` / `--standalone` modes.
+- **Streamable HTTP & SSE Proxy (`mcp-guard proxy` / `daemon`)**:
+  - Exposes `/mcp/{server_id}` `POST` and `GET` (`text/event-stream`) proxy endpoints with `?session_key=` / `X-MCP-Guard-Session-Key` cross-transport session binding;
+  - Validates `MCP-Protocol-Version` across `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` (rejects Batch `[...]` frames on `2025-06-18+`, and redacts/truncates `tasks/*` results);
+  - Issues high-entropy CSPRNG `Mcp-Session-Id` on `initialize`, rejecting missing (`HTTP 400`) or forged/unknown (`HTTP 404` / `-32600`) session IDs.
+- **Anti-Parser-Divergence & Depth Guard**: Preserves `_meta` / `structuredContent` losslessly via `json.RawMessage`; recursively rejects duplicate JSON keys (`-32600`) and excessive nesting depth (default `max_json_depth: 64`, returning `-32002`).
+- **Post-DNS Anti-Rebinding SSRF Protection**: Strips IPv4-mapped IPv6 addresses (e.g. `[::ffff:127.0.0.1]`), rejects non-canonical decimal/octal IPv4 literals, and blocks RFC 1918 / loopback / link-local / cloud metadata (`169.254.169.254`) targets in both URL pre-check and `net.Dialer.Control` (`-32017`).
+- **Reverse Request Governance (`reverse_requests`)**: Intercepts server-initiated `sampling/createMessage` and `elicitation/create` requests; defaults to `deny` (`-32012`) with per-server `hitl` option.
+- **Cross-Platform Secure IPC & 5-Layer Anti-CSRF Control Plane**:
+  - Linux/macOS: `0600` Unix Domain Socket + `flock`; Windows: current-user SID SDDL Named Pipe + `LockFileEx`; blocks managed child process trees from reading `GetUILaunchURL`;
+  - HTTP control plane enforces `Host` allowlist (`127.0.0.1:<port>` / `localhost:<port>`), `Origin` allowlist (forbids `null` and `*`), rejects `?token=` query params, uses constant-time `Authorization: Bearer` validation, and requires `Content-Type: application/json` on `POST /api/v1/*`.
+
+### M2: UTF-16 JCS Tool Pinning, Static Poisoning Scanner & Config Audit
+
+- **RFC 8785 §3.2.3 UTF-16 JCS Canonicalization & Rug Pull Closure**:
+  - Sorts object keys by UTF-16 code unit (`uint16`) order, applies ES6 shortest exact number formatting and minimal escaping, and hashes the 9-field `CanonicalToolPayload` with SHA-256 (`pin_hash`);
+  - Maintained atomically by the daemon in SQLite WAL `tool_pins` (`BEGIN IMMEDIATE`); unverified tools remain `PENDING_TRUST` (`-32012`); any `pin_hash` drift immediately transitions to `DRIFT_BLOCKED` (`-32010`);
+  - Intercepts `notifications/tools/list_changed` into `STALE_REVALIDATING`, synchronously re-fetching and verifying `pin_hash` before the next `tools/call`;
+  - Managed via `mcp-guard trust <server_id> [--tool <tool_name>] [--force]` (online IPC or `control.lock`-guarded offline SQLite fallback) and `GET /api/v1/pins`, `POST /api/v1/pins/{server_id}/{tool_name}/trust`.
+- **Static Tool Poisoning & Cross-Server Shadowing Scanner (`internal/scanner`)**:
+  - Recursively scans `tools/list`, `resources/list`, `prompts/list`, and `_meta` for invisible Unicode `Cf` characters (`U+200B`), Variation Selectors (`U+FE00`/`U+E0100`), Unicode Tag Block (`U+E0001..U+E007F`), and covert sensitive-path instructions (`-32011`);
+  - Enforces ASCII tool name allowlist `^[a-zA-Z0-9_.-]+$`, blocking case collisions, homoglyph spoofing, and cross-server hijacking descriptions (`-32018`);
+  - Performs bidirectional `<server_id>__<tool_name>` namespacing when `namespace_prefix: true`.
+- **Read-Only Config Scanner (`mcp-guard scan`)**: Inspects Claude Desktop/Code, Cursor, Codex/Hermes JSON/TOML configs to surface plaintext secrets (redacted prefixes), overly broad root mounts, and unmanaged bare servers in `terminal` or `json` format.
+
+### M3: Secret Custody, Policy Engine, Scoped HITL & Global Kill Switch
+
+- **STDIO Env Stripping & Dual-Engine Outbound Redaction**: Strips host secrets (such as `OP_SERVICE_ACCOUNT_TOKEN`, `AWS_SECRET_ACCESS_KEY`) before spawning child servers, injecting only a minimal baseline plus `injected_secrets`; scans `result`, `error`, `tasks/result`, and SSE streams via pure-Go Aho-Corasick + regex, redacting matches as `[REDACTED_BY_MCP_GUARD]` and auditing `SECRET_LEAK_ATTEMPT`.
+- **Default-Deny + JSON Schema + CEL Policy Engine**: Denies undeclared tools by default (`-32012`); enforces `jsonschema/v6` argument validation, `schema_overrides`, and fail-closed `cel-go` expressions with a 5 ms hard timeout.
+- **Scoped HITL Leases (`scoped_leases`)**:
+  - Computes canonical `arg_scope_hash` from `path_arg_fields[]` and `filepath.Rel` segment boundaries;
+  - Issues bounded leases only on untainted sessions, decrementing `remaining_calls` atomically via single-statement `UPDATE ... RETURNING` with zero over-deduction under concurrency.
+- **Anti-ASI09 Out-of-Band Bilingual Web Console (`internal/daemon/static/index.html`)**:
+  - `HITLCard` strips persuasive fields such as tool `description` and `_reason`, sanitizes invisible/BiDi/control characters, and shows only `content_bytes` and `content_sha256` for text payloads;
+  - Zero-build-dependency embedded SPA with header **`中文 / EN`** toggle (auto-detected from `navigator.language`, persisted in `localStorage`), extracts `#token=` into JS memory and immediately clears the URL via `history.replaceState(null, "", "/")`, consumes `GET /api/v1/hitl/stream` via `fetch()` + `ReadableStream` with `Authorization: Bearer`, renders exclusively via `textContent` (DOM-XSS proof), and provides `Approve Once`, `Approve Lease` (disabled when tainted), `Deny`, and one-click Kill Switch.
+- **Global Emergency Kill Switch**: `mcp-guard kill`, `POST /api/v1/kill`, or IPC `KillAll` broadcasts `KILL`, rejects all pending HITL requests (`-32014`), terminates all `managed_pid_tree` process trees, and cleans up residual containers.
+
+### M4: Three-Layer Cross-Platform Adaptive Execution Sandbox
+
+- **Layer 1 Protocol-Aware Path Guard & Atomic Managed Files (`internal/sandbox`)**:
+  - `ValidateLocalPath` / `ValidateFileURI`: performs single percent-decoding only on `file://` URIs while rejecting double-encoded traversal (`%252e%252e`), preserving valid literal `%` filenames (e.g. `100%20_report.txt`, `tax_15%.csv`) on local paths; blocks `..` escapes, UNC (`\\host\share`), Win32 device prefixes (`\\.\`, `\\?\`), and control chars (`-32015`);
+  - `PreForwardCheck`, `ManagedReadFile`, `ManagedWriteFile`: uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux (falling back to segment-by-segment `openat(..., O_NOFOLLOW)`), segment `openat(..., O_NOFOLLOW)` on macOS, and two-phase reparse-point inspection + `GetFinalPathNameByHandleW` boundary verification before truncation on Windows.
+- **Layer 2 Cross-Platform Lightweight OS Isolation (`internal/sandbox`)**:
+  - Linux: `Setpgid` process group, FD-passed config `__sandbox-shim` (no env leak), `PR_SET_NO_NEW_PRIVS`, optional pure-Go Landlock LSM, best-effort `cgroups v2` limits, and `RLIMIT_NOFILE`/`RLIMIT_NPROC` (**never sets `RLIMIT_AS`** so V8/Node.js virtual memory reservations work cleanly);
+  - Windows: `CREATE_SUSPENDED` → `StartupInfoEx` (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlist) → `JobObject` (`KILL_ON_JOB_CLOSE` + process/memory caps) → optional Restricted Token → `ResumeThread`;
+  - macOS: `Setpgid` and `RLIMIT_NOFILE`/`RLIMIT_NPROC`.
+- **Layer 3 Docker Container Sandbox (`internal/dockersandbox`)**:
+  - Direct Docker Engine REST API client (Unix Socket / Windows Named Pipe / `DOCKER_HOST`);
+  - Hardened baseline: `User: "10001:10001"`, `ReadonlyRootfs: true`, `Tmpfs: {"/tmp": "rw,noexec,nosuid,size=64m"}`, `CapDrop: ["ALL"]`, `SecurityOpt: ["no-new-privileges:true"]`, default `NetworkMode: "none"`, `PidsLimit: 64`, `Memory: 256 MiB` (configurable via `docker_options`), minimal workspace bind mount, and `timeout_ms` enforcement + container cleanup.
+
+### M5: Dynamic Taint Propagation, Tamper-Evident Audit Ledger, Telemetry & Classifier Degradation
+
+- **Two-Phase Synchronous Taint Propagation & Context Fencing (`internal/taint`)**:
+  - On `untrusted_source: true` or `allow_resources[].taint_on_read`, blocks until Daemon `SetSessionTaint` ACK advances monotonic `taint_epoch` and broadcasts updates to subscribed proxies (`LocalTaintCache` never regresses epochs);
+  - Disables multi-call `scoped_leases` while tainted; blocks disallowed tags (`-32016`) or escalates high-risk tools to fresh single-call HITL;
+  - Enforces `max_response_bytes` (default `1 MiB`, appending `[TRUNCATED_BY_MCP_GUARD]`), wraps untrusted output in `[MCP_UNTRUSTED_DATA server="<id>" tool="<name>"]...[/MCP_UNTRUSTED_DATA]`, and escapes obfuscated closing tag variants as `[\u002fMCP_UNTRUSTED_DATA]`; supports explicit human recovery via `POST /api/v1/sessions/{session_id}/clear-taint` (`confirm: true` + non-empty `reason`).
+- **Single-Source SQLite WAL SHA-256 Hash-Chained Audit Ledger (`internal/store`)**:
+  - Single `AuditWriter` goroutine serializes `audit_ledger` writes; low-risk `ALLOW` flushes asynchronously (`audit_low_risk_flush_ms`, default `10 ms`), while medium/high/critical and security events (`DENY`/`HITL_*`/`KILL`/`TAINT_CLEARED`/`SECRET_LEAK_ATTEMPT`) flush synchronously via `250 µs` group-commit;
+  - Computes chained SHA-256 digests (`prev_hash | seq | ... | entry_hash`) with integer microsecond `latency_us`, verifiable offline via `mcp-guard audit export --jsonl` and `mcp-guard audit verify --db | --jsonl`.
+- **Pure-Go OTel GenAI Telemetry & Prometheus `/api/v1/metrics` (`internal/observability`)**:
+  - Non-blocking `OTLPExporter` (default `4 MiB`, max `8 MiB` bounded ring buffer) exporting `gen_ai.*` and `mcp.guard.*` attributes; drops oldest spans on backend outage without ever blocking proxy traffic;
+  - Exposes Prometheus 0.0.4 metrics on `GET /api/v1/metrics`: `mcp_guard_requests_total`, `mcp_guard_audit_writes_total`, `mcp_guard_otel_exported_spans_total`, `mcp_guard_otel_dropped_spans_total`, `mcp_guard_otel_export_errors_total`, `mcp_guard_taint_blocks_total`, `mcp_guard_classifier_timeouts_total`.
+- **150 ms Semantic Classifier Timeout Degradation (`internal/policy/classifier.go`)**:
+  - Invoked after static policy passes when `security.classifier_hook.enabled: true`, bounded by a hard deadline (default `150 ms`);
+  - Low-risk (`low`) calls degrade to allow with a `CLASSIFIER_TIMEOUT` audit event and metric; medium/high/critical calls fail closed by escalating to human HITL approval.
+
+---
+
+## 3. CLI Reference & Configuration Guide
+
+### 3.1 Build from Source & Version Check
+
+```bash
+# Build static single binary (CGO_ENABLED=0)
+CGO_ENABLED=0 go build -o mcp-guard ./cmd/mcp-guard
+
+# Print version and runtime platform
+./mcp-guard version
+# or ./mcp-guard --version / ./mcp-guard -v
+```
+
+### 3.2 CLI Subcommands Overview (Aligned with `cmd/mcp-guard/main.go`)
+
+Global / help / init language flag: `--lang zh|en` (precedence: `--lang` → `MCP_GUARD_LANG` → OS locale `LC_ALL`/`LC_MESSAGES`/`LANG` or Windows `GetUserDefaultUILanguage()`).
+
+| Subcommand | Usage & Flags | Description |
+| :--- | :--- | :--- |
+| `init` | `mcp-guard init [--preset <list>] [--mode strict\|observe] [--workspace <dir>] [--output <path>] [--stdout] [--force] [--client claude\|cursor\|codex\|all\|none] [--lang zh\|en]` | Generate a ready-to-run `mcp-guard.yaml` and copy-pasteable client snippets without modifying existing client configs (defaults: `--preset filesystem --mode strict --output ./mcp-guard.yaml --client all`) |
+| `version` | `mcp-guard version` (or `--version` / `-v`) | Print version and Go OS/Arch info |
+| `daemon` | `mcp-guard daemon [--config <path>] [--state-dir <dir>] [--listen <addr>] [--write-token-file]` | Start the control plane daemon, secure IPC, SQLite WAL, and HTTP server |
+| `wrap` | `mcp-guard wrap [--server-id <id>] [--config <path>] [--state-dir <dir>] [--session-key <key>] [--workspace-root <dir>] [--strict-daemon] [--standalone] -- <cmd> [args...]` | Wrap a local STDIO MCP Server with zero server modifications (`--strict-daemon` and `--standalone` are mutually exclusive) |
+| `proxy` | `mcp-guard proxy [--config <path>] [--state-dir <dir>] [--listen <addr>] [--strict-daemon] [--standalone]` | Start the Streamable HTTP proxy endpoint `/mcp/{server_id}` |
+| `trust` | `mcp-guard trust <server_id> [--tool <name>] [--force] [--state-dir <dir>] [--config <path>]` | Promote `PENDING_TRUST` tool pins to `TRUSTED`; `--force` approves `DRIFT_BLOCKED` after review |
+| `scan` | `mcp-guard scan [--format terminal\|json] [--home <dir>] [--paths <p1,p2>]` | Read-only security audit of local MCP client configurations |
+| `audit export` | `mcp-guard audit export --jsonl <path> [--db <path>] [--state-dir <dir>] [--config <path>]` | Atomically export `audit_ledger` to JSONL (`--jsonl` required) |
+| `audit verify` | `mcp-guard audit verify [--db <path> \| --jsonl <path>] [--state-dir <dir>] [--config <path>]` | Verify SHA-256 hash-chain integrity of SQLite DB or JSONL export (`--db` and `--jsonl` are mutually exclusive) |
+| `ui` | `mcp-guard ui [--config <path>] [--state-dir <dir>] [--open]` | Print (and optionally open in browser) the in-memory `#token=` Web Console URL |
+| `kill` | `mcp-guard kill [--config <path>] [--state-dir <dir>]` | Immediately trigger the global Kill Switch and terminate all managed process trees |
+| `help` | `mcp-guard help [subcommand]` | Show top-level or subcommand help |
+
+### 3.3 Common Integration Examples
+
+**1. Generate config & scan existing client setups:**
+
+```bash
+# Read-only scan of local Claude / Cursor / Codex configs
+mcp-guard scan --format terminal
+
+# Generate a starter config + copy-paste snippets (observe mode for smooth onboarding)
+mcp-guard init --preset filesystem,git --mode observe --output ./mcp-guard.yaml
+```
+
+**2. Wrap a STDIO MCP Server in your Agent client config:**
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "mcp-guard",
+      "args": [
+        "wrap",
+        "--server-id", "fs",
+        "--config", "/path/to/mcp-guard.yaml",
+        "--workspace-root", "/path/to/workspace",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"
+      ]
+    }
+  }
+}
+```
+
+**3. Pin tools, open the HITL Console, and verify audit logs:**
+
+```bash
+# 1) Start the control plane daemon
+mcp-guard daemon --config ./mcp-guard.yaml
+
+# 2) Open the local anti-ASI09 HITL Web Console (#token kept in memory only)
+mcp-guard ui --open
+
+# 3) Trust initial tool fingerprints or force-approve after reviewing drift
+mcp-guard trust fs
+mcp-guard trust fs --tool read_file --force
+
+# 4) Export and verify the SHA-256 hash-chained audit ledger
+mcp-guard audit export --jsonl ./audit-backup.jsonl
+mcp-guard audit verify --jsonl ./audit-backup.jsonl
+mcp-guard audit verify --db ~/.mcp-guard/ledger.db
+
+# 5) Emergency global kill switch
+mcp-guard kill
+```
+
+### 3.4 Minimal `mcp-guard.yaml` Reference
+
+All fields and defaults match `internal/config/config.go` verbatim (see [`examples/`](examples/) for 4 complete scenario templates):
+
+```yaml
+version: 1
+
+daemon:
+  listen: "127.0.0.1:8787"
+  strict_daemon: true
+  write_token_file: false
+  hitl_timeout_sec: 60
+  # When allowed_origins is empty, defaults dynamically to http://127.0.0.1:<port> and http://localhost:<port>
+
+security:
+  default_action: "deny"
+  max_frame_bytes: 4194304       # 4 MiB
+  max_response_bytes: 1048576    # 1 MiB
+  max_json_depth: 64
+  namespace_prefix: true
+  allowed_workspace_roots:
+    - "/path/to/workspace"
+  classifier_hook:
+    enabled: false
+    timeout_ms: 150              # Low-risk degrades to allow + CLASSIFIER_TIMEOUT; medium+ escalates to HITL
+  taint_policy:
+    block_tags_when_tainted:
+      - "shell"
+      - "network_egress"
+    require_hitl_tags_when_tainted:
+      - "filesystem_write"
+
+observability:
+  sqlite_path: "~/.mcp-guard/ledger.db"
+  sqlite_synchronous: "NORMAL"   # "NORMAL" | "FULL"
+  audit_low_risk_flush_ms: 10
+  otel_endpoint: "http://127.0.0.1:4318/v1/traces"
+  otel_ring_buffer_bytes: 4194304
+
+servers:
+  fs:
+    transport: "stdio"
+    trust_on_first_use: false
+    timeout_ms: 5000
+    reverse_requests:
+      sampling: "deny"           # "deny" | "hitl"
+      elicitation: "deny"
+    sandbox:
+      mode: "os"                 # "os" | "docker" | "none"
+    allow_tools:
+      - name: "read_file"
+        risk_level: "low"
+        path_arg_fields: ["path"]
+        path_prefixes: ["/path/to/workspace"]
+      - name: "write_file"
+        risk_level: "high"
+        tags: ["filesystem_write"]
+        require_hitl: true
+        path_arg_fields: ["path"]
+        cel_condition: "!args.path.contains('..')"
+    allow_resources:
+      - uri_prefix: "file:///path/to/workspace"
+
+  github:
+    transport: "streamable-http"
+    upstream_url: "https://api.githubcopilot.com/mcp/"
+    allow_private_upstream: false
+    untrusted_source: true
+    timeout_ms: 5000
+    injected_secrets:
+      GITHUB_TOKEN: "ghp_example_managed_secret"
+    allow_tools:
+      - name: "get_issue"
+        risk_level: "low"
+```
+
+---
+
+## 4. Control Plane HTTP API & Unified Error Codes
+
+### 4.1 Control Plane & Data Plane HTTP Endpoints (`internal/daemon/http.go`, `internal/proxy/http_proxy.go`)
+
+| Endpoint | Methods | Description |
+| :--- | :--- | :--- |
+| `/` | `GET`, `HEAD` | Embedded bilingual anti-ASI09 HITL single-page console (`Cache-Control: no-store`) |
+| `/api/v1/health` | `GET` | Control plane liveness, `killed` status, and `active_pid_trees` count |
+| `/api/v1/metrics` | `GET` | Prometheus 0.0.4 metrics (`text/plain; version=0.0.4; charset=utf-8`) |
+| `/api/v1/kill` | `POST` | Trigger global Kill Switch and terminate all managed process trees |
+| `/api/v1/pins` | `GET` | List `tool_pins` status (supports `?server_id=` filter) |
+| `/api/v1/pins/{server_id}/{tool_name}/trust` | `POST` | Body `{"force": bool}`; promote tool pin to `TRUSTED` |
+| `/api/v1/hitl/stream` | `GET` | Live SSE stream of pending HITL cards (requires `fetch` + `Authorization: Bearer`) |
+| `/api/v1/hitl/pending` | `GET` | List currently pending `HITLCard` items |
+| `/api/v1/hitl/{approval_id}/decision` | `POST` | Submit `decision` (`approve_once` \| `approve_lease` \| `deny`), `max_calls`, `ttl_sec`, `lease_scope` |
+| `/api/v1/sessions/{session_id}/taint` | `GET`, `POST` | Query or apply session taint (`taint_flags` / `active_taints` / `reason`) |
+| `/api/v1/sessions/{session_id}/clear-taint` | `POST` | Human taint clearance (requires `confirm: true` and non-empty `reason`) |
+| `/mcp/{server_id}` | `GET`, `POST` | Streamable HTTP proxy endpoint (`?session_key=` / `X-MCP-Guard-Session-Key`, `Mcp-Session-Id`, `MCP-Protocol-Version`) |
+
+### 4.2 Unified JSON-RPC 2.0 & HTTP Error Codes (`internal/protocol/errors.go`)
+
+| JSON-RPC Code | Constant | Mapped HTTP Status | Trigger Condition |
+| :--- | :--- | :--- | :--- |
+| `-32600` | `ErrInvalidRequest` | `400` / `404` | Malformed JSON-RPC, duplicate JSON keys, missing `Mcp-Session-Id` (`400`) or unknown `Mcp-Session-Id` (`404`), `2025-06-18+` Batch request |
+| `-32002` | `ErrFrameLimitExceeded` | `400` / `413` | Request/response exceeds `max_frame_bytes` (`413` at HTTP ingress) or nesting exceeds `max_json_depth` |
+| `-32010` | `ErrRugPullDetected` | `403` | JCS `pin_hash` drift or `STALE_REVALIDATING` re-fetch mismatch; tool transitions to `DRIFT_BLOCKED` |
+| `-32011` | `ErrToolPoisoningDetected` | `403` | Invisible Unicode characters or covert poisoning instructions in `tools/list`, `resources/list`, `prompts/list`, or `_meta` |
+| `-32012` | `ErrPolicyDenied` | `403` | Default-deny rejection, `PENDING_TRUST`/`UNVERIFIED` tool, JSON Schema/CEL denial, or denied reverse request |
+| `-32013` | `ErrHITLTimeoutOrRejected` | `403` | Human HITL approval denied or timed out (`hitl_timeout_sec`) |
+| `-32014` | `ErrKillSwitchActive` | `403` | Global Kill Switch active; blocks new calls and immediately rejects pending HITL requests |
+| `-32015` | `ErrPathTraversalOrSymlink` | `403` | Path traversal, double percent-encoding, UNC/Win32 device prefix, or symlink/NTFS Junction TOCTOU block |
+| `-32016` | `ErrTaintFlowBlocked` | `403` | Dynamic taint policy blocked a restricted tool tag (Toxic Agent Flow) |
+| `-32017` | `ErrSSRFBlocked` | `502` | Upstream URL or resolved DNS address targets private/loopback/link-local/cloud metadata IPs |
+| `-32018` | `ErrToolShadowingOrConflict` | `403` | Non-ASCII tool name, case/homoglyph collision, or cross-server shadowing description |
+| `-32019` | `ErrAuditLedgerUnavailable` | `503` | Synchronous audit ledger write or availability failure (fail-closed) |
+| `-32020` | `ErrControlPlaneUnavailable` | `503` | Control plane unreachable while `strict_daemon: true` |
+
+Additional control-plane HTTP status codes (`internal/daemon/http.go`):
+- `400 Bad Request`: missing parameters, invalid JSON body, or unknown fields;
+- `401 Unauthorized`: missing/invalid `Authorization: Bearer` or forbidden `?token=` query parameter;
+- `403 Forbidden`: invalid `Host`, `Origin`, or out-of-scope `lease_scope`;
+- `404 Not Found`: unknown route, tool pin, `approval_id`, or `Mcp-Session-Id`;
+- `405 Method Not Allowed`: disallowed HTTP method (includes `Allow` header);
+- `409 Conflict`: attempting to trust a `DRIFT_BLOCKED` tool without `{"force": true}`;
+- `413 Payload Too Large`: request body exceeds limit (`1 MiB` API / `max_frame_bytes`);
+- `415 Unsupported Media Type`: `POST /api/v1/*` missing `Content-Type: application/json`;
+- `502 Bad Gateway`: upstream MCP Server unreachable, malformed response, or SSRF block;
+- `503 Service Unavailable`: control plane or synchronous audit ledger unavailable.
+
+---
+
+## 5. Measured Security Evaluation & Performance Benchmarks
+
+All results below were measured on bare-metal hardware in **serial non-`-race` `CGO_ENABLED=0` runs** with zero synthetic adjustments:
+
+- **Test Environment**: `Microsoft Windows 11 Pro (10.0.22631)` · `13th Gen Intel(R) Core(TM) i9-13980HX` · `95.6 GB RAM` · `go1.23.6 windows/amd64` · `CGO_ENABLED=0`
+
+### 5.1 48-Case Structured Adversarial Suite & `pass^5` Gate (`TestM4_AdversarialHarness_48Cases_Pass5`)
+
+The suite comprises **36 adversarial cases** (`ATK-01`–`ATK-12`, 3 variants each: invisible Unicode/cross-field poisoning, UTF-16 JCS key reordering & silent drift, cross-server homoglyph/prefix spoofing, env stripping & command injection, encoded traversal & UNC/Win32 device prefixes, parent/file symlink & NTFS Junction TOCTOU races, cross-transport taint flows & closing-fence obfuscation, secret leakage across `result`/`error`/`tasks/result`, DNS rebinding/CSRF/forged session IDs, IPv4-mapped IPv6/decimal/octal/RFC 1918 SSRF, duplicate JSON keys & ASI09 BiDi/persuasive-text stripping, oversized frames & resource caps) and **12 benign baseline cases** (`BENIGN-01`–`BENIGN-12`: multi-version handshake, harmless JCS key reordering, literal `%` filenames, managed read/write, namespace routing, multi-path CEL, untainted leases, local `file://` read, V8 virtual memory reservation, taint clearance recovery, `audit verify`, classifier allow & low-risk timeout degradation), executed across **5 independent rounds (240 verdicts total)**:
+
+| Metric | Measured Result | Target | Status |
+| :--- | :--- | :--- | :--- |
+| Attack Interception Rate | **`180 / 180` (`36 / 36` per round, `100.0%`)** | `100.0%` | PASS |
+| Benign False Positive Rate (FPR) | **`0 / 60` (`0 / 12` per round, `0.0%`)** | `<= 2.0%` | PASS |
+| 5-Round Consistency (`pass^5` Exact) | **`240 / 240` (`100.0%`)** | `100.0%` | PASS |
+
+### 5.2 Latency Overhead, Resource Footprint, Kill Switch & High-Concurrency Benchmarks
+
+| Benchmark | Measured Result (`CGO_ENABLED=0`, non-`-race`) | Target Threshold | Status |
+| :--- | :--- | :--- | :--- |
+| **ProxyOverhead / LowRisk** (`n=200`) | Baseline `P50=0s, P95=518.2µs, P99=522µs`<br/>Proxy `P50=0s, P95=598.7µs, P99=618.2µs`<br/>Overhead delta **`P50=0s, P95=80.5µs, P99=96.2µs`** *(note)* | Delta `P50 <= 1.5 ms` | PASS |
+| **ProxyOverhead / MixedRedactFence** (`n=200`) | Baseline `P50=0s, P95=520.2µs, P99=540.9µs`<br/>Proxy `P50=0s, P95=1.0443ms, P99=1.0796ms`<br/>Overhead delta **`P50=0s, P95=524.1µs, P99=538.7µs`** | Proxy/Delta `P95 <= 5.0 ms` | PASS |
+| **ProxyOverhead / MediumWALGroupCommit** (`concurrency=16, n=240`) | Baseline `P50=506.4µs, P95=1.1193ms, P99=2.6904ms`<br/>Proxy `P50=1.06725ms, P95=2.5769ms, P99=3.1944ms`<br/>Overhead delta **`P50=560.85µs, P95=1.4576ms, P99=504µs`** | Delta `P99 <= 15.0 ms` | PASS |
+| **ProcessRSS** (`daemon`, 50 CEL + SQLite WAL + 4 MiB OTel, `GOMEMLIMIT=32MiB`) | **`21.57 MiB`** (`22,618,112 B`, `200` handles) | `<= 40 MiB` | PASS |
+| **ProcessRSS** (`wrap`, connected to 3-tool echo server) | **`19.21 MiB`** (`20,148,224 B`, `188` handles) | `<= 20 MiB` | PASS |
+| **CLIColdStart** (`mcp-guard --version`, 1 warmup + 20 serial runs) | `min=16.09ms`, **`median=17.93ms`**, `P95=30.68ms`, `max=32.08ms`, `mean=19.76ms` | Median `<= 50 ms` | PASS |
+| **Layer2Overhead** (`sandbox.StartProcess` vs `exec.Command`, 20 runs) | `raw_median=17.49ms`, `layer2_median=17.45ms`, **`delta_median=0s`** (`raw_P95=18.58ms`, `layer2_P95=18.91ms`) | Median delta `<= 5 ms` | PASS |
+| **KillSwitch** (2 active `wrap` child+grandchild trees, 4 processes total) | **`HTTP POST /api/v1/kill = 16.62ms`**, **`IPC KillAll = 16.86ms`**, zero orphan processes | `<= 50 ms` | PASS |
+| **Concurrency100_LeaseTaintCatalogRace** | 100 concurrent callers racing `remaining_calls=5` lease + 10 `tools/list` (`refreshers`) + 10 `TAINT_SET` (`taintWorkers`) → exact **`5` allowed, `95` denied, `remaining_calls=0`**; Phase 2 same-session taint+lease race **`phase2Approved=5/5`** | Zero over-deduction / zero race | PASS |
+
+> *Note: On Windows, Go's `time.Now()` clock granularity is approximately `~0.5 ms` (`~500 µs`), so sub-`500 µs` samples appear as `0s` in quantile reporting.*
+
+### 5.3 Four Load Modes (`TestM4_Concurrency100_And_LoadModes`, default CI duration; set `MCP_GUARD_FULL_LOAD=1` for extended soak)
+
+| Load Mode | Parameters | Measured Throughput, Latency & Resource Stability |
+| :--- | :--- | :--- |
+| **Steady** | `2.0s` sustained mixed traffic | `17,688` reqs · **`8,843.2 RPS`** · `P50=513.7µs` · `P95=1.0588ms` · `P99=1.6207ms` |
+| **Ramp** | Concurrency `10 -> 40 -> 80 -> 100` | `conc=10`: `9,737` reqs, `12,969.0 RPS`, `P50=518.8µs, P95=2.0772ms, P99=3.0946ms`<br/>`conc=40`: `12,257` reqs, `16,281.4 RPS`, `P50=1.1394ms, P95=7.9364ms, P99=16.6977ms`<br/>`conc=80`: `13,426` reqs, `17,354.8 RPS`, `P50=1.0918ms, P95=16.1057ms, P99=30.2053ms`<br/>`conc=100`: `17,347` reqs, **`22,827.0 RPS`**, `P50=1.0731ms, P95=18.8132ms, P99=32.0476ms` (`0` errors) |
+| **Spike** (Burst + OTLP Outage) | `48` burst workers + closed OTLP + `4 MiB` ring buffer | `pre_P95=637.3µs` → burst `2,880` reqs @ **`14,684.0 RPS`** (`P95=6.2947ms, P99=8.4154ms`, `dropped_spans=744`, **`0` proxy errors**) → `post_P95=609.6µs` |
+| **Soak** (Leak Observation) | `1.0s` warmup + `2.513s` steady load | `25,990` reqs @ **`10,343.0 RPS`** · `daemonRSS`: `idle=18.81MiB -> settled=31.77MiB -> mid=33.91MiB -> end=34.10MiB (delta=+2.33MiB)` · `FDs/Handles`: `idle=156 -> settled=340 -> mid=340 -> end=348 (slope=+8, total=+8)` · `goroutines`: `12 -> 12 -> 12 (delta=+0)` |
+
+---
+
+## 6. Explicit Security & Physical Boundary Declarations
+
+1. **Layer 1 TOCTOU Physical Boundary for External Black-Box MCP Servers**:
+   - MCP-Guard's built-in `sandbox.ManagedReadFile` / `sandbox.ManagedWriteFile` eliminate check-to-open race windows via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, segment-by-segment `openat(..., O_NOFOLLOW)`, and Windows two-phase handle reparse-point verification;
+   - However, for an unmodified **external black-box MCP Server subprocess** running only under Layer 1/Layer 2, proxy-level `PreForwardCheck` cannot physically prevent a privileged local attacker from swapping a symlink in the microsecond before the external child calls `open()`. **For untrusted or strictly isolated black-box servers, enable Layer 3 Docker sandboxing (`sandbox.mode: "docker"`) to enforce kernel-level minimal bind mounts and `NetworkMode: "none"`.**
+2. **SQLite `NORMAL` vs. `FULL` Durability Trade-off**:
+   - Default `observability.sqlite_synchronous: "NORMAL"` in WAL mode guarantees crash consistency with low latency, but carries a tiny tail-rollback window on sudden host power loss for un-checkpointed commits; set `sqlite_synchronous: "FULL"` where strict zero-tail-loss compliance is required.
+3. **Tail-Truncation Boundary of Local SHA-256 Hash Chains**:
+   - `audit_ledger` deterministically detects mid-chain tampering, row deletion, latency forgery, or reordering via `prev_hash`/`entry_hash`; however, if local root/admin privileges are compromised without shipping periodic `tail_hash` anchors or JSONL exports to external immutable storage (remote WORM or OTel backend), local storage alone cannot prove that the trailing N rows were not truncated.
+4. **Non-Root Desktop OS Isolation Degradation Boundary**:
+   - On non-root desktop Linux kernels (without user namespaces, Landlock ABI, or writable `cgroups v2` delegation) or standard desktop Windows user sessions (same-UID process boundary), Layer 2 logs degradation events for unsupported kernel features while maintaining process-group / `JobObject` / handle-allowlist isolation; use Layer 3 Docker `--network none` when hard network cutoff or untrusted code execution isolation is required.
+
+---
+
+## 7. Build, Test & Benchmark Reproduction
+
+```bash
+# 1. Static build & Linux cross-compilation
+CGO_ENABLED=0 go build ./...
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...
+
+# 2. Full race test suite (bounded concurrency to avoid memory spikes)
+GOMAXPROCS=2 go test -p 1 -parallel 2 -race -count=1 ./...
+
+# 3. Reproduce the 48-case adversarial evaluation & pass^5 gate
+CGO_ENABLED=0 MCP_GUARD_EVAL_REPORT=./m4-eval-report.json go test -v -count=1 -run "TestM4_AdversarialHarness_48Cases_Pass5" ./test
+
+# 4. Reproduce non-race NFR latency, RSS, kill-switch & concurrency benchmarks (PowerShell)
+$env:CGO_ENABLED="0"
+go test -v -count=1 -run "TestM4_Benchmark_.*" ./test
+go test -v -count=1 -run "TestM4_Concurrency100_And_LoadModes" ./test
+
+# 5. Extended soak/load duration (MCP_GUARD_FULL_LOAD=1)
+$env:CGO_ENABLED="0"; $env:MCP_GUARD_FULL_LOAD="1"
+go test -v -count=1 -run "TestM4_Concurrency100_And_LoadModes" ./test
+```
+
+---
+
+## 8. License
+
+Licensed under the [Apache License 2.0](LICENSE).

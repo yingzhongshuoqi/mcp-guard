@@ -1,6 +1,63 @@
 # MCP-Guard
 
+**简体中文** | [English](README_EN.md)
+
 **MCP-Guard** 是面向 AI Coding Agent（Claude Code、Cursor、Codex CLI、Hermes Agent 等）的本地零信任 MCP（Model Context Protocol）安全网关与策略控制面，采用纯 Go（`CGO_ENABLED=0`）实现静态单二进制分发，仅引入 5 个直接外部依赖，在几乎零侵入的情况下为本地 STDIO 与远程 Streamable HTTP MCP Server 提供协议安全、动态污点追踪、最小权限沙箱隔离与可验证审计闭环。
+
+---
+
+## 30 秒快速上手
+
+> 首次使用？请参阅分步入门指南 **[新手快速上手与「先观察再收敛」实践](docs/getting-started.md)**，或直接复用 **[`examples/`](examples/)** 中的 4 份开箱配置。
+
+### 1. 多渠道一键安装
+
+- **Linux / macOS 一键安装（自动校验 `SHA256SUMS.txt`）**：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/yingzhongshuoqi/mcp-guard/main/scripts/install.sh | bash
+  ```
+- **Windows PowerShell 一键安装（自动校验 `SHA256SUMS.txt`）**：
+  ```powershell
+  # 默认安装至 %LOCALAPPDATA%\Programs\mcp-guard\bin（不自动修改 PATH）
+  irm https://raw.githubusercontent.com/yingzhongshuoqi/mcp-guard/main/scripts/install.ps1 | iex
+
+  # 可选：同时将安装目录写入当前用户 PATH
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/yingzhongshuoqi/mcp-guard/main/scripts/install.ps1))) -AddToPath
+  ```
+- **包管理器（Homebrew / Scoop / WinGet）**：
+  ```bash
+  # Homebrew (macOS / Linux)
+  brew tap yingzhongshuoqi/tap && brew install mcp-guard
+
+  # Scoop (Windows)
+  scoop bucket add yingzhongshuoqi https://github.com/yingzhongshuoqi/scoop-bucket && scoop install yingzhongshuoqi/mcp-guard
+
+  # WinGet (Windows)
+  winget install yingzhongshuoqi.MCPGuard
+  ```
+- **Go 源码安装（Go 1.23+，`CGO_ENABLED=0`）**：
+  ```bash
+  CGO_ENABLED=0 go install github.com/yingzhongshuoqi/mcp-guard/cmd/mcp-guard@latest
+  ```
+
+### 2. 生成配置并接入客户端（零篡改已有配置）
+
+```bash
+# 新手推荐使用 observe「先观察再收敛」模式（省略 --mode 则生成默认 strict 严格零信任配置）
+mcp-guard init --preset filesystem --mode observe
+
+# 启动本地控制面并打开双语防 ASI09 Web 控制台
+mcp-guard daemon --config ./mcp-guard.yaml
+mcp-guard ui --open
+```
+
+- **中/英双语 CLI 与 Web 控制台**：CLI 支持全局或子命令 `--lang zh|en`（优先级：`--lang` → 环境变量 `MCP_GUARD_LANG` → 系统语言 `LC_ALL`/`LC_MESSAGES`/`LANG` 或 Windows `GetUserDefaultUILanguage()`）；嵌入式 Web 控制台顶部提供一键 **`中文 / EN`** 切换（自动检测 `navigator.language` 并持久化至 `localStorage`）。
+- **Windows 资源管理器双击友好体验**：无参数直接双击 `mcp-guard.exe` 时（通过 Win32 `GetConsoleProcessList == 1` 识别）不会一闪而过——会自动输出中/英双语指引（`mcp-guard init`/`scan`/`ui`）、自动连接或拉起本地临时 Daemon 并通过 `ShellExecuteW` 在默认浏览器打开 `#token=` 审批台（无黑框弹窗，不可用时回退打印 URL），最后暂停在 `按回车键退出... (Press Enter to exit...)`；终端与 CI 下的无参数调用保持原样退出码 `2`。
+- **开箱配置模板（[`examples/`](examples/)）**：
+  - [`examples/filesystem-quickstart.yaml`](examples/filesystem-quickstart.yaml) — 最小本地 `filesystem` 零信任配置
+  - [`examples/git-and-filesystem.yaml`](examples/git-and-filesystem.yaml) — 日常研发双 Server（`filesystem` + `git`），写文件与推送强制 HITL
+  - [`examples/github-streamable-http.yaml`](examples/github-streamable-http.yaml) — 远程 Streamable HTTP `github`（含 `untrusted_source: true` 污点防护、SSRF 阻断、凭据脱敏与评论 HITL）
+  - [`examples/observe-and-converge.yaml`](examples/observe-and-converge.yaml) — 新手「先观察，再收敛」入门配置（含四步收敛指引）
 
 ---
 
@@ -53,14 +110,14 @@ flowchart LR
 | 依赖包 | 作用域 | 用途 |
 | :--- | :--- | :--- |
 | `gopkg.in/yaml.v3` | `internal/config` | `mcp-guard.yaml` 解析与严格校验 |
-| `golang.org/x/sys` | `internal/ipc`, `internal/sandbox`, `internal/dockersandbox` | Linux `openat2`/Landlock/`flock` 与 Windows JobObject/Named Pipe/SDDL 原语 |
+| `golang.org/x/sys` | `internal/ipc`, `internal/sandbox`, `internal/dockersandbox`, `internal/i18n` | Linux `openat2`/Landlock/`flock` 与 Windows JobObject/Named Pipe/SDDL/系统语言原语 |
 | `modernc.org/sqlite` | `internal/store` | 纯 Go（无 CGO）SQLite WAL 存储引擎 |
 | `github.com/google/cel-go` | `internal/policy` | 参数级细粒度策略表达式评估（5 ms 超时 Fail-Closed） |
 | `github.com/santhosh-tekuri/jsonschema/v6` | `internal/policy` | 工具入参 JSON Schema 强校验与配置覆写 |
 
 包边界规则：
 - `internal/protocol` 仅依赖 Go 标准库。
-- `internal/scanner`、`internal/sandbox`、`internal/taint`、`internal/ipc`、`internal/config` 禁止导入 `sqlite`、`cel-go`、`jsonschema`、`daemon`、`dockersandbox` 或 `observability`。
+- `internal/scanner`、`internal/sandbox`、`internal/taint`、`internal/ipc`、`internal/config`、`internal/initgen`、`internal/i18n` 禁止导入 `sqlite`、`cel-go`、`jsonschema`、`daemon`、`dockersandbox`、`observability` 或 `embed`。
 - `internal/dockersandbox`、`internal/observability`、`internal/store`（仅 `cmd/mcp-guard` 离线 `trust`/`audit` 命令例外）仅允许由 `internal/daemon` 导入。
 
 ---
@@ -101,9 +158,9 @@ flowchart LR
 - **Scoped HITL 租约审批（`scoped_leases`）**：
   - 结合 `path_arg_fields[]` 提取与 `filepath.Rel` 段边界校验计算规范 `arg_scope_hash`；
   - 仅在未污染会话下允许签发受限租约，通过单语句 `UPDATE ... RETURNING` 原子扣减 `remaining_calls`，高并发下严格零超扣。
-- **防 ASI09 带外 Web 控制台（`internal/daemon/static/index.html`）**：
+- **防 ASI09 带外双语 Web 控制台（`internal/daemon/static/index.html`）**：
   - `HITLCard` 强制剥离工具 `description` 与 `_reason` 等安抚性字段，清理不可见/BiDi/控制字符与多余空白，文本参数仅展示 `content_bytes` 与 `content_sha256`；
-  - 零外部构建依赖 SPA：读取 `#token=` 至 JS 内存后立即执行 `history.replaceState(null, "", "/")`，通过 `fetch()` + `ReadableStream` 携带 `Authorization: Bearer` 消费 `GET /api/v1/hitl/stream`，严格使用 `textContent` 渲染防止 DOM XSS，提供 `Approve Once`、`Approve Lease`（污点态禁用）、`Deny` 与一键全局熔断。
+  - 零外部构建依赖 SPA：顶部内置 **`中文 / EN`** 语言切换（自动检测 `navigator.language` 并持久化至 `localStorage`），读取 `#token=` 至 JS 内存后立即执行 `history.replaceState(null, "", "/")`，通过 `fetch()` + `ReadableStream` 携带 `Authorization: Bearer` 消费 `GET /api/v1/hitl/stream`，严格使用 `textContent` 渲染防止 DOM XSS，提供 `Approve Once`、`Approve Lease`（污点态禁用）、`Deny` 与一键全局熔断。
 - **Kill Switch 全局紧急熔断**：通过 `mcp-guard kill`、`POST /api/v1/kill` 或 IPC `KillAll` 立即广播 `KILL` 事件、唤醒并拒绝挂起 HITL 请求（`-32014`）、强杀所有 `managed_pid_tree` 进程树并清理残留容器。
 
 ### M4：三层跨平台自适应执行沙箱
@@ -145,15 +202,18 @@ flowchart LR
 # 静态构建单二进制（默认 CGO_ENABLED=0）
 CGO_ENABLED=0 go build -o mcp-guard ./cmd/mcp-guard
 
-# 查看版本与运行时平台（默认输出 0.1.0-m0）
+# 查看版本与运行时平台（默认输出 0.1.0，发布构建由 ldflags 注入版本）
 ./mcp-guard version
 # 或 ./mcp-guard --version / ./mcp-guard -v
 ```
 
 ### 3.2 CLI 子命令全览（100% 对齐 `cmd/mcp-guard/main.go`）
 
+全局与帮助/初始化语言选项：`--lang zh|en`（优先级：`--lang` → `MCP_GUARD_LANG` → 系统语言 `LC_ALL`/`LC_MESSAGES`/`LANG` 或 Windows `GetUserDefaultUILanguage()`）。
+
 | 子命令 | 用法与完整参数 | 说明 |
 | :--- | :--- | :--- |
+| `init` | `mcp-guard init [--preset <list>] [--mode strict\|observe] [--workspace <dir>] [--output <path>] [--stdout] [--force] [--client claude\|cursor\|codex\|all\|none] [--lang zh\|en]` | 生成可直接运行的 `mcp-guard.yaml` 与可复制客户端片段（默认 `--preset filesystem --mode strict --output ./mcp-guard.yaml --client all`，不修改用户现有客户端配置） |
 | `version` | `mcp-guard version`（或 `--version` / `-v`） | 输出版本与 Go OS/Arch 信息 |
 | `daemon` | `mcp-guard daemon [--config <path>] [--state-dir <dir>] [--listen <addr>] [--write-token-file]` | 启动控制面守护进程、IPC、SQLite WAL 与 HTTP 服务 |
 | `wrap` | `mcp-guard wrap [--server-id <id>] [--config <path>] [--state-dir <dir>] [--session-key <key>] [--workspace-root <dir>] [--strict-daemon] [--standalone] -- <cmd> [args...]` | 零侵入包装本地 STDIO MCP Server（`--strict-daemon` 与 `--standalone` 互斥） |
@@ -168,9 +228,12 @@ CGO_ENABLED=0 go build -o mcp-guard ./cmd/mcp-guard
 
 ### 3.3 常用集成示例
 
-**1. 只读体检现有客户端配置并加固 STDIO MCP Server：**
+**1. 生成入门配置并只读体检现有客户端配置：**
 
 ```bash
+# 30 秒生成本地配置与 Claude Code / Cursor / Codex 可复制片段（不改动原配置）
+mcp-guard init --preset filesystem,git --mode observe --output ./mcp-guard.yaml
+
 # 扫描本机 Claude / Cursor / Codex 等配置
 mcp-guard scan --format terminal
 
