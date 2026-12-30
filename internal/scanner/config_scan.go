@@ -17,8 +17,18 @@ import (
 
 // ConfigScanOptions configures read-only scanning of local MCP client configurations.
 type ConfigScanOptions struct {
-	HomeDir string
-	Paths   []string
+	HomeDir      string
+	LocalAppData string   // Optional override for Windows %LOCALAPPDATA%
+	WorkspaceDir string   // Optional project workspace root (for project-local configs)
+	Paths        []string // Explicit config files
+}
+
+// LethalTrifectaSummary describes cross-server composition risk across unwrapped servers.
+type LethalTrifectaSummary struct {
+	Detected                bool     `json:"detected"`
+	PrivateDataServers      []string `json:"private_data_servers"`
+	UntrustedContentServers []string `json:"untrusted_content_servers"`
+	ExfilSinkServers        []string `json:"exfil_sink_servers"`
 }
 
 // ConfigFinding describes a single security issue discovered in a client config file.
@@ -45,40 +55,71 @@ type ConfigScanSummary struct {
 
 // ConfigScanReport is the full read-only audit result returned by ScanConfig.
 type ConfigScanReport struct {
-	ScannedFiles []string          `json:"scanned_files"`
-	Findings     []ConfigFinding   `json:"findings"`
-	RiskScore    int               `json:"risk_score"`
-	RiskLevel    string            `json:"risk_level"`
-	Summary      ConfigScanSummary `json:"summary"`
+	ScannedFiles   []string               `json:"scanned_files"`
+	Findings       []ConfigFinding        `json:"findings"`
+	RiskScore      int                    `json:"risk_score"`
+	RiskLevel      string                 `json:"risk_level"`
+	Summary        ConfigScanSummary      `json:"summary"`
+	LethalTrifecta *LethalTrifectaSummary `json:"lethal_trifecta,omitempty"`
 }
 
 const (
 	ConfigRulePlaintextSecret = "PLAINTEXT_SECRET"
 	ConfigRuleBroadRootMount  = "BROAD_ROOT_MOUNT"
 	ConfigRuleUnwrappedServer = "UNWRAPPED_SERVER"
+	ConfigRuleLethalTrifecta  = "LETHAL_TRIFECTA_RISK"
 )
 
-var candidateConfigRelPaths = []string{
-	filepath.Join(".config", "Claude", "claude_desktop_config.json"),
-	filepath.Join("Library", "Application Support", "Claude", "claude_desktop_config.json"),
-	filepath.Join("AppData", "Roaming", "Claude", "claude_desktop_config.json"),
-	filepath.Join(".claude", "claude_desktop_config.json"),
-	".claude.json",
-	filepath.Join(".claude", "settings.json"),
-	".mcp.json",
-	filepath.Join(".cursor", "mcp.json"),
-	filepath.Join(".codex", "config.toml"),
-	filepath.Join(".hermes", "config.toml"),
-	filepath.Join(".hermes", "mcp.json"),
+type clientConfigSpec struct {
+	Client    string
+	RelPath   string
+	Workspace bool
+}
+
+var clientConfigSpecs = []clientConfigSpec{
+	// Claude Desktop
+	{Client: "claude", RelPath: filepath.Join(".config", "Claude", "claude_desktop_config.json")},
+	{Client: "claude", RelPath: filepath.Join("Library", "Application Support", "Claude", "claude_desktop_config.json")},
+	{Client: "claude", RelPath: filepath.Join("AppData", "Roaming", "Claude", "claude_desktop_config.json")},
+	{Client: "claude", RelPath: filepath.Join(".claude", "claude_desktop_config.json")},
+	// Claude Code
+	{Client: "claude", RelPath: ".claude.json"},
+	{Client: "claude", RelPath: filepath.Join(".claude", "settings.json")},
+	{Client: "claude", RelPath: ".mcp.json", Workspace: true},
+	// Cursor
+	{Client: "cursor", RelPath: filepath.Join(".cursor", "mcp.json"), Workspace: true},
+	// VS Code / GitHub Copilot
+	{Client: "vscode", RelPath: filepath.Join(".copilot", "mcp-config.json")},
+	{Client: "vscode", RelPath: filepath.Join(".vscode", "mcp.json"), Workspace: true},
+	// Windsurf / Devin
+	{Client: "windsurf", RelPath: filepath.Join(".config", "devin", "mcp_config.json")},
+	{Client: "windsurf", RelPath: filepath.Join(".codeium", "windsurf", "mcp_config.json")},
+	// OpenAI Codex CLI
+	{Client: "codex", RelPath: filepath.Join(".codex", "config.toml"), Workspace: true},
+	// OpenCode
+	{Client: "opencode", RelPath: filepath.Join(".config", "opencode", "opencode.json")},
+	{Client: "opencode", RelPath: filepath.Join(".config", "opencode", "opencode.jsonc")},
+	{Client: "opencode", RelPath: "opencode.json", Workspace: true},
+	{Client: "opencode", RelPath: "opencode.jsonc", Workspace: true},
+	// Hermes
+	{Client: "hermes", RelPath: filepath.Join(".hermes", "config.toml")},
+	{Client: "hermes", RelPath: filepath.Join(".hermes", "mcp.json")},
 }
 
 type parsedMCPServer struct {
-	Name    string
-	Command string
-	Args    []string
-	Env     map[string]string
-	URL     string
-	Headers map[string]string
+	Name           string
+	Command        string
+	Args           []string
+	IsCommandArray bool
+	Env            map[string]string
+	URL            string
+	Headers        map[string]string
+}
+
+type scannedServerRecord struct {
+	FilePath string
+	Format   string
+	Server   parsedMCPServer
 }
 
 var (
@@ -102,8 +143,10 @@ var (
 )
 
 // ScanConfig performs a strictly read-only security audit over local MCP client configurations.
-// When opts.Paths is non-empty and opts.HomeDir is empty, it scans ONLY opts.Paths and never
-// falls back to os.UserHomeDir().
+// When opts.Paths is non-empty and opts.HomeDir/opts.WorkspaceDir are empty, it scans ONLY opts.Paths
+// and never falls back to os.UserHomeDir() or host %APPDATA%/%LOCALAPPDATA%.
+// When opts.WorkspaceDir is non-empty and opts.HomeDir is empty, it scans ONLY opts.Paths and
+// project-local configs under opts.WorkspaceDir.
 func ScanConfig(opts ConfigScanOptions) (*ConfigScanReport, error) {
 	report := &ConfigScanReport{
 		ScannedFiles: make([]string, 0),
@@ -112,48 +155,12 @@ func ScanConfig(opts ConfigScanOptions) (*ConfigScanReport, error) {
 		RiskLevel:    "LOW",
 	}
 
-	var targets []string
-	explicitSet := make(map[string]bool)
-	seenTargets := make(map[string]bool)
-
-	addTarget := func(p string, explicit bool) {
-		clean := filepath.Clean(strings.TrimSpace(p))
-		if clean == "" || clean == "." {
-			return
-		}
-		if !seenTargets[clean] {
-			seenTargets[clean] = true
-			targets = append(targets, clean)
-		}
-		if explicit {
-			explicitSet[clean] = true
-		}
+	targets, explicitSet, effectiveHome, err := discoverConfigTargets(opts, "all")
+	if err != nil {
+		return nil, err
 	}
 
-	effectiveHome := strings.TrimSpace(opts.HomeDir)
-	if len(opts.Paths) > 0 && effectiveHome == "" {
-		// --paths isolation: scan ONLY opts.Paths without touching os.UserHomeDir().
-		for _, p := range opts.Paths {
-			addTarget(p, true)
-		}
-	} else {
-		if effectiveHome == "" {
-			h, err := os.UserHomeDir()
-			if err != nil {
-				return nil, fmt.Errorf("config scan: resolve user home dir: %w", err)
-			}
-			effectiveHome = h
-		}
-		effectiveHome = filepath.Clean(effectiveHome)
-
-		for _, p := range opts.Paths {
-			addTarget(p, true)
-		}
-		for _, rel := range candidateConfigRelPaths {
-			addTarget(filepath.Join(effectiveHome, rel), false)
-		}
-	}
-
+	var allServers []scannedServerRecord
 	for _, path := range targets {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -164,13 +171,15 @@ func ScanConfig(opts ConfigScanOptions) (*ConfigScanReport, error) {
 		}
 
 		format := detectConfigFormat(path)
-		var servers []parsedMCPServer
+		var (
+			servers       []parsedMCPServer
+			extraFindings []ConfigFinding
+		)
 		switch format {
 		case "toml":
 			servers, err = parseTOMLMCPServers(data)
 		default:
-			format = "json"
-			servers, err = parseJSONMCPServers(data)
+			servers, extraFindings, err = parseJSONMCPServersWithFindings(path, format, data)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("config scan: parse %q: %w", path, err)
@@ -179,6 +188,21 @@ func ScanConfig(opts ConfigScanOptions) (*ConfigScanReport, error) {
 		report.ScannedFiles = append(report.ScannedFiles, path)
 		findings := evaluateParsedServers(path, format, effectiveHome, servers)
 		report.Findings = append(report.Findings, findings...)
+		report.Findings = append(report.Findings, extraFindings...)
+		for _, srv := range servers {
+			allServers = append(allServers, scannedServerRecord{
+				FilePath: path,
+				Format:   format,
+				Server:   srv,
+			})
+		}
+	}
+
+	if trifecta, tfFinding := evaluateLethalTrifecta(allServers, effectiveHome); trifecta != nil {
+		report.LethalTrifecta = trifecta
+		if tfFinding != nil {
+			report.Findings = append(report.Findings, *tfFinding)
+		}
 	}
 
 	report.Summary.FilesScanned = len(report.ScannedFiles)
@@ -210,6 +234,115 @@ func ScanConfig(opts ConfigScanOptions) (*ConfigScanReport, error) {
 	return report, nil
 }
 
+func discoverConfigTargets(opts ConfigScanOptions, clientFilter string) (targets []string, explicitSet map[string]bool, effectiveHome string, err error) {
+	explicitSet = make(map[string]bool)
+	seenTargets := make(map[string]bool)
+
+	addTarget := func(p string, explicit bool) {
+		clean := filepath.Clean(strings.TrimSpace(p))
+		if clean == "" || clean == "." {
+			return
+		}
+		if !seenTargets[clean] {
+			seenTargets[clean] = true
+			targets = append(targets, clean)
+		}
+		if explicit {
+			explicitSet[clean] = true
+		}
+	}
+
+	normClient := strings.ToLower(strings.TrimSpace(clientFilter))
+	if normClient == "" {
+		normClient = "all"
+	}
+	matchesClient := func(c string) bool {
+		return normClient == "all" || normClient == c
+	}
+
+	trimmedHome := strings.TrimSpace(opts.HomeDir)
+	trimmedWorkspace := strings.TrimSpace(opts.WorkspaceDir)
+	trimmedLocalAppData := strings.TrimSpace(opts.LocalAppData)
+
+	if len(opts.Paths) > 0 && trimmedHome == "" && trimmedWorkspace == "" {
+		for _, p := range opts.Paths {
+			addTarget(p, true)
+		}
+		return targets, explicitSet, "", nil
+	}
+
+	if trimmedWorkspace != "" && trimmedHome == "" {
+		for _, p := range opts.Paths {
+			addTarget(p, true)
+		}
+		cleanWS := filepath.Clean(trimmedWorkspace)
+		for _, spec := range clientConfigSpecs {
+			if spec.Workspace && matchesClient(spec.Client) {
+				addTarget(filepath.Join(cleanWS, spec.RelPath), false)
+			}
+		}
+		return targets, explicitSet, "", nil
+	}
+
+	// Home mode (trimmedHome != "" OR both WorkspaceDir == "" and len(Paths) == 0).
+	effectiveHome = trimmedHome
+	if effectiveHome == "" {
+		h, herr := os.UserHomeDir()
+		if herr != nil {
+			return nil, nil, "", fmt.Errorf("config scan: resolve user home dir: %w", herr)
+		}
+		effectiveHome = h
+	}
+	effectiveHome = filepath.Clean(effectiveHome)
+
+	var localAppData string
+	switch {
+	case trimmedLocalAppData != "":
+		localAppData = filepath.Clean(trimmedLocalAppData)
+	case trimmedHome != "":
+		localAppData = filepath.Join(effectiveHome, "AppData", "Local")
+	default:
+		if envLAD := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); envLAD != "" {
+			localAppData = filepath.Clean(envLAD)
+		} else {
+			localAppData = filepath.Join(effectiveHome, "AppData", "Local")
+		}
+	}
+
+	for _, p := range opts.Paths {
+		addTarget(p, true)
+	}
+	for _, spec := range clientConfigSpecs {
+		if matchesClient(spec.Client) {
+			addTarget(filepath.Join(effectiveHome, spec.RelPath), false)
+		}
+	}
+	if trimmedHome == "" && matchesClient("claude") {
+		if envAppData := strings.TrimSpace(os.Getenv("APPDATA")); envAppData != "" {
+			addTarget(filepath.Join(filepath.Clean(envAppData), "Claude", "claude_desktop_config.json"), false)
+		}
+	}
+	if matchesClient("claude") && localAppData != "" {
+		msixPattern := filepath.Join(localAppData, "Packages", "Claude_*", "LocalCache", "Roaming", "Claude", "claude_desktop_config.json")
+		if matches, gerr := filepath.Glob(msixPattern); gerr == nil && len(matches) > 0 {
+			sort.Strings(matches)
+			for _, m := range matches {
+				addTarget(m, false)
+			}
+		}
+	}
+	if trimmedWorkspace != "" {
+		cleanWS := filepath.Clean(trimmedWorkspace)
+		for _, spec := range clientConfigSpecs {
+			if spec.Workspace && matchesClient(spec.Client) {
+				addTarget(filepath.Join(cleanWS, spec.RelPath), false)
+			}
+		}
+	}
+
+	return targets, explicitSet, effectiveHome, nil
+}
+
 func computeRiskLevel(score int, sum ConfigScanSummary) string {
 	switch {
 	case score >= 75 || (sum.Critical > 0 && score >= 70):
@@ -224,11 +357,14 @@ func computeRiskLevel(score int, sum ConfigScanSummary) string {
 }
 
 func detectConfigFormat(path string) string {
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext == ".toml" {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".toml":
 		return "toml"
+	case ".jsonc":
+		return "jsonc"
+	default:
+		return "json"
 	}
-	return "json"
 }
 
 // FormatReportTerminal renders a human-readable terminal report (never revealing full secrets).
@@ -547,20 +683,311 @@ func isBroadRootMount(arg, homeDir string) bool {
 	return false
 }
 
-// --- JSON config parser ---
+// --- Lethal Trifecta Cross-Server Composition Risk Scoring ---
+
+var (
+	trifectaPrivateKeywords = []string{
+		"filesystem", "sqlite", "postgres", "postgresql", "mysql", "mariadb",
+		"mongodb", "redis", "database", "memory", "obsidian", "notes",
+		"local-files", "gdrive", "notion",
+	}
+	trifectaUntrustedKeywords = []string{
+		"github", "gitlab", "fetch", "puppeteer", "playwright", "browser",
+		"search", "brave", "tavily", "firecrawl", "gmail", "email", "imap",
+		"slack", "discord", "linear", "jira", "confluence",
+	}
+	trifectaExfilKeywords = []string{
+		"shell", "bash", "terminal", "exec", "powershell",
+		"github", "gitlab", "slack", "discord", "gmail", "email", "smtp",
+		"http", "fetch", "curl", "webhook", "puppeteer", "playwright",
+	}
+)
+
+func splitAlnumTokens(s string) map[string]bool {
+	toks := make(map[string]bool)
+	fields := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	for _, f := range fields {
+		if f != "" {
+			toks[f] = true
+		}
+	}
+	return toks
+}
+
+func containsAnyKeyword(corpus string, tokens map[string]bool, keywords []string, exactTokens []string) bool {
+	for _, kw := range keywords {
+		if strings.Contains(corpus, kw) {
+			return true
+		}
+	}
+	for _, tok := range exactTokens {
+		if tokens[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSensitiveEnvOrSecret(srv parsedMCPServer) bool {
+	for k, v := range srv.Env {
+		if isPlaintextSecretEntry(k, v) {
+			return true
+		}
+		upperKey := strings.ToUpper(strings.TrimSpace(k))
+		for _, frag := range sensitiveKeyFragments {
+			if strings.Contains(upperKey, frag) {
+				return true
+			}
+		}
+	}
+	for k, v := range srv.Headers {
+		if isPlaintextSecretEntry(k, v) {
+			return true
+		}
+		upperKey := strings.ToUpper(strings.TrimSpace(k))
+		for _, frag := range sensitiveKeyFragments {
+			if strings.Contains(upperKey, frag) {
+				return true
+			}
+		}
+	}
+	for _, arg := range srv.Args {
+		if findSecretInArg(arg) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateLethalTrifecta(records []scannedServerRecord, homeDir string) (*LethalTrifectaSummary, *ConfigFinding) {
+	privateSet := make(map[string]bool)
+	untrustedSet := make(map[string]bool)
+	exfilSet := make(map[string]bool)
+	var firstFile, firstFormat string
+
+	for _, rec := range records {
+		srv := rec.Server
+		isUnwrapped := false
+		if srv.Command != "" {
+			isUnwrapped = !isWrappedWithMCPGuard(srv.Command, srv.Args)
+		} else if srv.URL != "" {
+			isUnwrapped = !isWrappedHTTPURL(srv.URL)
+		}
+		if !isUnwrapped {
+			continue
+		}
+
+		parts := make([]string, 0, 3+len(srv.Args))
+		parts = append(parts, srv.Name, srv.Command, srv.URL)
+		parts = append(parts, srv.Args...)
+		corpus := strings.ToLower(strings.Join(parts, " "))
+		tokens := splitAlnumTokens(corpus)
+
+		isPrivate := containsAnyKeyword(corpus, tokens, trifectaPrivateKeywords, []string{"db"}) ||
+			hasSensitiveEnvOrSecret(srv)
+		if !isPrivate {
+			for _, arg := range srv.Args {
+				if isBroadRootMount(arg, homeDir) {
+					isPrivate = true
+					break
+				}
+			}
+		}
+
+		isUntrusted := srv.URL != "" ||
+			containsAnyKeyword(corpus, tokens, trifectaUntrustedKeywords, []string{"web"})
+
+		isExfil := srv.URL != "" ||
+			containsAnyKeyword(corpus, tokens, trifectaExfilKeywords, []string{"cmd"})
+
+		if isPrivate || isUntrusted || isExfil {
+			if firstFile == "" {
+				firstFile = rec.FilePath
+				firstFormat = rec.Format
+			}
+		}
+		if isPrivate {
+			privateSet[srv.Name] = true
+		}
+		if isUntrusted {
+			untrustedSet[srv.Name] = true
+		}
+		if isExfil {
+			exfilSet[srv.Name] = true
+		}
+	}
+
+	if len(privateSet) == 0 || len(untrustedSet) == 0 || len(exfilSet) == 0 {
+		return nil, nil
+	}
+
+	sortedKeys := func(m map[string]bool) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	privList := sortedKeys(privateSet)
+	untrustList := sortedKeys(untrustedSet)
+	exfilList := sortedKeys(exfilSet)
+
+	allParticipating := make(map[string]bool)
+	for _, s := range privList {
+		allParticipating[s] = true
+	}
+	for _, s := range untrustList {
+		allParticipating[s] = true
+	}
+	for _, s := range exfilList {
+		allParticipating[s] = true
+	}
+	participatingList := sortedKeys(allParticipating)
+
+	summary := &LethalTrifectaSummary{
+		Detected:                true,
+		PrivateDataServers:      privList,
+		UntrustedContentServers: untrustList,
+		ExfilSinkServers:        exfilList,
+	}
+
+	finding := &ConfigFinding{
+		FilePath:    firstFile,
+		Format:      firstFormat,
+		ServerName:  strings.Join(participatingList, ", "),
+		RuleID:      ConfigRuleLethalTrifecta,
+		Severity:    SeverityCritical,
+		Description: fmt.Sprintf("Lethal Trifecta composition risk across unwrapped servers: PrivateData=[%s], UntrustedContent=[%s], ExfilSink=[%s]", strings.Join(privList, ", "), strings.Join(untrustList, ", "), strings.Join(exfilList, ", ")),
+		Excerpt:     fmt.Sprintf("private=[%s] untrusted=[%s] exfil=[%s]", strings.Join(privList, ","), strings.Join(untrustList, ","), strings.Join(exfilList, ",")),
+		Remediation: "Wrap participating servers with `mcp-guard wrap-config` and enable `untrusted_source: true` + `security.taint_policy` isolation in mcp-guard.yaml",
+	}
+
+	return summary, finding
+}
+
+// --- JSON / JSONC config parser ---
+
+// stripJSONC strips UTF-8 BOM, // line comments, /* */ block comments, and trailing commas
+// before '}' or ']' while preserving string literals verbatim.
+func stripJSONC(data []byte) []byte {
+	src := bytes.TrimPrefix(data, []byte("\xEF\xBB\xBF"))
+
+	// Pass 1: strip // and /* */ comments outside string literals.
+	var noComments bytes.Buffer
+	noComments.Grow(len(src))
+	inString := false
+	escaped := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inString {
+			noComments.WriteByte(c)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			noComments.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				if i < len(src) && src[i] == '\n' {
+					noComments.WriteByte('\n')
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+					if src[i] == '\n' {
+						noComments.WriteByte('\n')
+					}
+					i++
+				}
+				i++ // skip closing '/'
+				continue
+			}
+		}
+		noComments.WriteByte(c)
+	}
+
+	// Pass 2: strip trailing commas before '}' or ']' outside string literals.
+	cleaned := noComments.Bytes()
+	var out bytes.Buffer
+	out.Grow(len(cleaned))
+	inString = false
+	escaped = false
+	for i := 0; i < len(cleaned); i++ {
+		c := cleaned[i]
+		if inString {
+			out.WriteByte(c)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(cleaned) && (cleaned[j] == ' ' || cleaned[j] == '\t' || cleaned[j] == '\r' || cleaned[j] == '\n') {
+				j++
+			}
+			if j < len(cleaned) && (cleaned[j] == '}' || cleaned[j] == ']') {
+				continue
+			}
+		}
+		out.WriteByte(c)
+	}
+	return out.Bytes()
+}
 
 func parseJSONMCPServers(data []byte) ([]parsedMCPServer, error) {
-	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xEF\xBB\xBF")))
+	servers, _, err := parseJSONMCPServersWithFindings("", "json", data)
+	return servers, err
+}
+
+func parseJSONMCPServersWithFindings(filePath, format string, data []byte) ([]parsedMCPServer, []ConfigFinding, error) {
+	trimmed := bytes.TrimSpace(stripJSONC(data))
 	if len(trimmed) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var root map[string]any
 	if err := json.Unmarshal(trimmed, &root); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if root == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var servers []parsedMCPServer
@@ -584,25 +1011,44 @@ func parseJSONMCPServers(data []byte) ([]parsedMCPServer, error) {
 				Env:     make(map[string]string),
 				Headers: make(map[string]string),
 			}
-			if cmd, ok := obj["command"].(string); ok {
-				srv.Command = cmd
+			switch cmdVal := obj["command"].(type) {
+			case string:
+				srv.Command = cmdVal
+			case []any:
+				srv.IsCommandArray = true
+				var parts []string
+				for _, elem := range cmdVal {
+					if s, ok := elem.(string); ok {
+						parts = append(parts, s)
+					} else if elem != nil {
+						parts = append(parts, fmt.Sprint(elem))
+					}
+				}
+				if len(parts) > 0 {
+					srv.Command = parts[0]
+					srv.Args = append(srv.Args, parts[1:]...)
+				}
 			}
 			if u, ok := obj["url"].(string); ok {
 				srv.URL = u
 			}
-			if rawArgs, ok := obj["args"].([]any); ok {
-				for _, a := range rawArgs {
-					if s, ok := a.(string); ok {
-						srv.Args = append(srv.Args, s)
-					} else if a != nil {
-						srv.Args = append(srv.Args, fmt.Sprint(a))
+			if !srv.IsCommandArray {
+				if rawArgs, ok := obj["args"].([]any); ok {
+					for _, a := range rawArgs {
+						if s, ok := a.(string); ok {
+							srv.Args = append(srv.Args, s)
+						} else if a != nil {
+							srv.Args = append(srv.Args, fmt.Sprint(a))
+						}
 					}
 				}
 			}
-			if rawEnv, ok := obj["env"].(map[string]any); ok {
-				for ek, ev := range rawEnv {
-					if ev != nil {
-						srv.Env[ek] = fmt.Sprint(ev)
+			for _, envKey := range []string{"env", "environment"} {
+				if rawEnv, ok := obj[envKey].(map[string]any); ok {
+					for ek, ev := range rawEnv {
+						if ev != nil {
+							srv.Env[ek] = fmt.Sprint(ev)
+						}
 					}
 				}
 			}
@@ -617,7 +1063,7 @@ func parseJSONMCPServers(data []byte) ([]parsedMCPServer, error) {
 		}
 	}
 
-	for _, key := range []string{"mcpServers", "mcp_servers", "mcp"} {
+	for _, key := range []string{"mcpServers", "servers", "mcp_servers", "mcp"} {
 		if m, ok := root[key].(map[string]any); ok {
 			collectFromMap(m, "")
 		}
@@ -641,7 +1087,39 @@ func parseJSONMCPServers(data []byte) ([]parsedMCPServer, error) {
 		}
 	}
 
-	return servers, nil
+	var extraFindings []ConfigFinding
+	if rawInputs, ok := root["inputs"].([]any); ok {
+		for idx, rawIn := range rawInputs {
+			inObj, ok := rawIn.(map[string]any)
+			if !ok || inObj == nil {
+				continue
+			}
+			id := fmt.Sprintf("#%d", idx)
+			if rawID, ok := inObj["id"].(string); ok && strings.TrimSpace(rawID) != "" {
+				id = strings.TrimSpace(rawID)
+			}
+			defVal, hasDef := inObj["default"].(string)
+			if !hasDef || strings.TrimSpace(defVal) == "" || isSecretPlaceholder(defVal) {
+				continue
+			}
+			isPassword, _ := inObj["password"].(bool)
+			if isPlaintextSecretEntry("default", defVal) || isPassword {
+				masked := maskSecret(defVal)
+				extraFindings = append(extraFindings, ConfigFinding{
+					FilePath:    filePath,
+					Format:      format,
+					ServerName:  fmt.Sprintf("inputs[%s]", id),
+					RuleID:      ConfigRulePlaintextSecret,
+					Severity:    SeverityCritical,
+					Description: fmt.Sprintf("Plaintext secret default detected in input %q (masked: %s)", id, masked),
+					Excerpt:     fmt.Sprintf("inputs[%s].default=%s", id, masked),
+					Remediation: fmt.Sprintf("Remove plaintext default from inputs[%s] in %s and prompt interactively or inject via mcp-guard", id, filePath),
+				})
+			}
+		}
+	}
+
+	return servers, extraFindings, nil
 }
 
 // --- Pure-Go stdlib-only TOML subset parser for Codex/Hermes configs ---

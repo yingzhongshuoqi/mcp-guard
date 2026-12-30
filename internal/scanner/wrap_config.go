@@ -1,0 +1,1120 @@
+package scanner
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// WrapConfigOptions configures reversible wrapping of local MCP client configurations.
+type WrapConfigOptions struct {
+	Path         string
+	Client       string // claude|cursor|vscode|windsurf|codex|opencode|all
+	HomeDir      string
+	LocalAppData string
+	WorkspaceDir string
+	ConfigPath   string // Path to mcp-guard.yaml (resolved to abs if non-empty)
+	BinaryPath   string // Override binary path (resolved via os.Executable if !isTestBinary(); defaults to "mcp-guard" when test binary)
+	DryRun       bool
+	BackupDir    string
+}
+
+// UnwrapConfigOptions configures deterministic unwrapping or backup restoration of MCP client configs.
+type UnwrapConfigOptions struct {
+	Path         string
+	Client       string // claude|cursor|vscode|windsurf|codex|opencode|all
+	HomeDir      string
+	LocalAppData string
+	WorkspaceDir string
+	FromBackup   bool
+	BackupDir    string
+	DryRun       bool
+}
+
+// ConfigTransformFileResult summarizes wrap-config or unwrap changes for a single config file.
+type ConfigTransformFileResult struct {
+	FilePath         string   `json:"file_path"`
+	Format           string   `json:"format"`
+	BackupPath       string   `json:"backup_path,omitempty"`
+	WrappedServers   []string `json:"wrapped_servers,omitempty"`
+	UnwrappedServers []string `json:"unwrapped_servers,omitempty"`
+	SkippedServers   []string `json:"skipped_servers,omitempty"`
+	SecretWarnings   []string `json:"secret_warnings,omitempty"`
+	PreviewDiff      string   `json:"preview_diff,omitempty"`
+	Changed          bool     `json:"changed"`
+}
+
+// ConfigTransformReport is the aggregate result returned by WrapConfig and UnwrapConfig.
+type ConfigTransformReport struct {
+	DryRun bool                        `json:"dry_run"`
+	Files  []ConfigTransformFileResult `json:"files"`
+}
+
+// NormalizeConfigClient validates and normalizes a client filter flag.
+func NormalizeConfigClient(raw string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
+	case "", "all":
+		return "all", nil
+	case "claude", "cursor", "vscode", "windsurf", "codex", "opencode":
+		return norm, nil
+	default:
+		return "", fmt.Errorf("unsupported client %q (expected claude, cursor, vscode, windsurf, codex, opencode, or all)", raw)
+	}
+}
+
+func isTestBinary() bool {
+	if flag.Lookup("test.v") != nil {
+		return true
+	}
+	if exe, err := os.Executable(); err == nil {
+		lower := strings.ToLower(strings.TrimSpace(exe))
+		if strings.HasSuffix(lower, ".test") || strings.HasSuffix(lower, ".test.exe") {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveWrapBinaryPath(explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return filepath.Clean(trimmed)
+	}
+	if !isTestBinary() {
+		if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+			return filepath.Clean(exe)
+		}
+	}
+	return "mcp-guard"
+}
+
+func resolveWrapConfigPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(clean); err == nil {
+		return filepath.Clean(abs)
+	}
+	return clean
+}
+
+func resolveTransformTargets(pathFlag, clientFlag, homeDir, localAppData, workspaceDir string) ([]string, error) {
+	trimmedPath := strings.TrimSpace(pathFlag)
+	trimmedClient := strings.TrimSpace(clientFlag)
+	if trimmedPath != "" && trimmedClient != "" {
+		return nil, errors.New("cannot specify both path and client")
+	}
+
+	if trimmedPath != "" {
+		clean := filepath.Clean(trimmedPath)
+		info, err := os.Stat(clean)
+		if err != nil {
+			return nil, fmt.Errorf("stat target config %q: %w", clean, err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("target path %q is a directory", clean)
+		}
+		return []string{clean}, nil
+	}
+
+	normClient, err := NormalizeConfigClient(trimmedClient)
+	if err != nil {
+		return nil, err
+	}
+
+	candidates, _, _, err := discoverConfigTargets(ConfigScanOptions{
+		HomeDir:      homeDir,
+		LocalAppData: localAppData,
+		WorkspaceDir: workspaceDir,
+	}, normClient)
+	if err != nil {
+		return nil, err
+	}
+
+	var existing []string
+	for _, p := range candidates {
+		info, serr := os.Stat(p)
+		if serr == nil && !info.IsDir() {
+			existing = append(existing, p)
+		}
+	}
+	return existing, nil
+}
+
+// WrapConfig atomically wraps bare stdio MCP servers in discovered or targeted client configs
+// with `mcp-guard wrap ... -- <orig_cmd> <orig_args...>`.
+func WrapConfig(opts WrapConfigOptions) (*ConfigTransformReport, error) {
+	targets, err := resolveTransformTargets(opts.Path, opts.Client, opts.HomeDir, opts.LocalAppData, opts.WorkspaceDir)
+	if err != nil {
+		return nil, fmt.Errorf("wrap-config: %w", err)
+	}
+
+	binaryPath := resolveWrapBinaryPath(opts.BinaryPath)
+	absConfigPath := resolveWrapConfigPath(opts.ConfigPath)
+	backupDir := strings.TrimSpace(opts.BackupDir)
+	if backupDir != "" {
+		backupDir = filepath.Clean(backupDir)
+	}
+
+	report := &ConfigTransformReport{
+		DryRun: opts.DryRun,
+		Files:  make([]ConfigTransformFileResult, 0, len(targets)),
+	}
+
+	for _, filePath := range targets {
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return nil, fmt.Errorf("wrap-config: read %q: %w", filePath, err)
+		}
+		info, err := os.Stat(filePath)
+		if err != nil {
+			return nil, fmt.Errorf("wrap-config: stat %q: %w", filePath, err)
+		}
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+
+		format := detectConfigFormat(filePath)
+		var (
+			updated []byte
+			res     ConfigTransformFileResult
+		)
+		switch format {
+		case "toml":
+			updated, res, err = transformTOMLConfig(filePath, format, data, true, binaryPath, absConfigPath)
+		default:
+			updated, res, err = transformJSONConfig(filePath, format, data, true, binaryPath, absConfigPath)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("wrap-config: %w", err)
+		}
+
+		if res.Changed {
+			res.PreviewDiff = buildUnifiedPreviewDiff(filePath, string(data), string(updated))
+			if !opts.DryRun {
+				bakPath, berr := writeConfigBackup(filePath, backupDir, data, perm)
+				if berr != nil {
+					return nil, fmt.Errorf("wrap-config: backup %q: %w", filePath, berr)
+				}
+				res.BackupPath = bakPath
+
+				if werr := atomicWriteFile(filePath, updated, perm); werr != nil {
+					return nil, fmt.Errorf("wrap-config: write %q: %w", filePath, werr)
+				}
+			}
+		}
+
+		report.Files = append(report.Files, res)
+	}
+
+	return report, nil
+}
+
+// UnwrapConfig deterministically unwraps mcp-guard wrapper invocations or restores from backup.
+func UnwrapConfig(opts UnwrapConfigOptions) (*ConfigTransformReport, error) {
+	targets, err := resolveTransformTargets(opts.Path, opts.Client, opts.HomeDir, opts.LocalAppData, opts.WorkspaceDir)
+	if err != nil {
+		return nil, fmt.Errorf("unwrap: %w", err)
+	}
+
+	backupDir := strings.TrimSpace(opts.BackupDir)
+	if backupDir != "" {
+		backupDir = filepath.Clean(backupDir)
+	}
+
+	report := &ConfigTransformReport{
+		DryRun: opts.DryRun,
+		Files:  make([]ConfigTransformFileResult, 0, len(targets)),
+	}
+
+	for _, filePath := range targets {
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return nil, fmt.Errorf("unwrap: read %q: %w", filePath, err)
+		}
+		info, err := os.Stat(filePath)
+		if err != nil {
+			return nil, fmt.Errorf("unwrap: stat %q: %w", filePath, err)
+		}
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o600
+		}
+
+		format := detectConfigFormat(filePath)
+
+		if opts.FromBackup {
+			bakPath, berr := findLatestBackup(filePath, backupDir)
+			if berr != nil {
+				return nil, fmt.Errorf("unwrap: %w", berr)
+			}
+			bakData, rerr := os.ReadFile(bakPath)
+			if rerr != nil {
+				return nil, fmt.Errorf("unwrap: read backup %q: %w", bakPath, rerr)
+			}
+			changed := !bytes.Equal(data, bakData)
+			res := ConfigTransformFileResult{
+				FilePath:   filePath,
+				Format:     format,
+				BackupPath: bakPath,
+				Changed:    changed,
+			}
+			if changed {
+				res.PreviewDiff = buildUnifiedPreviewDiff(filePath, string(data), string(bakData))
+				if !opts.DryRun {
+					if werr := atomicWriteFile(filePath, bakData, perm); werr != nil {
+						return nil, fmt.Errorf("unwrap: restore %q from %q: %w", filePath, bakPath, werr)
+					}
+				}
+			}
+			report.Files = append(report.Files, res)
+			continue
+		}
+
+		var (
+			updated []byte
+			res     ConfigTransformFileResult
+		)
+		switch format {
+		case "toml":
+			updated, res, err = transformTOMLConfig(filePath, format, data, false, "", "")
+		default:
+			updated, res, err = transformJSONConfig(filePath, format, data, false, "", "")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("unwrap: %w", err)
+		}
+
+		if res.Changed {
+			res.PreviewDiff = buildUnifiedPreviewDiff(filePath, string(data), string(updated))
+			if !opts.DryRun {
+				if werr := atomicWriteFile(filePath, updated, perm); werr != nil {
+					return nil, fmt.Errorf("unwrap: write %q: %w", filePath, werr)
+				}
+			}
+		}
+
+		report.Files = append(report.Files, res)
+	}
+
+	return report, nil
+}
+
+func buildWrapperArgs(absConfigPath, serverID, origCmd string, origArgs []string) []string {
+	args := []string{"wrap"}
+	if absConfigPath != "" {
+		args = append(args, "--config", absConfigPath)
+	}
+	args = append(args, "--server-id", serverID, "--", origCmd)
+	args = append(args, origArgs...)
+	return args
+}
+
+func extractUnwrappedCommand(serverName string, args []string) ([]string, error) {
+	wrapIdx := -1
+	for i, a := range args {
+		if a == "wrap" {
+			wrapIdx = i
+			break
+		}
+	}
+	if wrapIdx < 0 {
+		return nil, fmt.Errorf("server %q: cannot unwrap missing 'wrap' subcommand", serverName)
+	}
+	dashIdx := -1
+	for i := wrapIdx + 1; i < len(args); i++ {
+		if args[i] == "--" {
+			dashIdx = i
+			break
+		}
+	}
+	if dashIdx < 0 || dashIdx+1 >= len(args) {
+		return nil, fmt.Errorf("server %q: cannot unwrap missing command after '--'", serverName)
+	}
+	orig := make([]string, len(args)-(dashIdx+1))
+	copy(orig, args[dashIdx+1:])
+	if strings.TrimSpace(orig[0]) == "" {
+		return nil, fmt.Errorf("server %q: cannot unwrap empty command after '--'", serverName)
+	}
+	return orig, nil
+}
+
+func collectSecretWarnings(srv parsedMCPServer) []string {
+	var warnings []string
+
+	envKeys := make([]string, 0, len(srv.Env))
+	for k := range srv.Env {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+	for _, k := range envKeys {
+		v := srv.Env[k]
+		if isPlaintextSecretEntry(k, v) {
+			warnings = append(warnings, fmt.Sprintf(
+				"server %q contains plaintext secret in env %s=%s; migrate to env:%s in mcp-guard.yaml injected_secrets",
+				srv.Name, k, maskSecret(v), k,
+			))
+		}
+	}
+
+	hdrKeys := make([]string, 0, len(srv.Headers))
+	for k := range srv.Headers {
+		hdrKeys = append(hdrKeys, k)
+	}
+	sort.Strings(hdrKeys)
+	for _, k := range hdrKeys {
+		v := srv.Headers[k]
+		if isPlaintextSecretEntry(k, v) {
+			warnings = append(warnings, fmt.Sprintf(
+				"server %q contains plaintext secret in header %s=%s; migrate to env:%s",
+				srv.Name, k, maskSecret(v), strings.ToUpper(strings.ReplaceAll(k, "-", "_")),
+			))
+		}
+	}
+
+	for idx, arg := range srv.Args {
+		if match := findSecretInArg(arg); match != "" {
+			warnings = append(warnings, fmt.Sprintf(
+				"server %q contains plaintext secret in args[%d]=%s; migrate out of CLI args to env:VAR",
+				srv.Name, idx, maskSecret(match),
+			))
+		}
+	}
+
+	return warnings
+}
+
+// --- JSON / JSONC transformation ---
+
+func transformJSONConfig(filePath, format string, data []byte, wrap bool, binaryPath, absConfigPath string) ([]byte, ConfigTransformFileResult, error) {
+	res := ConfigTransformFileResult{
+		FilePath: filePath,
+		Format:   format,
+	}
+
+	trimmed := bytes.TrimSpace(stripJSONC(data))
+	if len(trimmed) == 0 {
+		return data, res, nil
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal(trimmed, &root); err != nil {
+		return nil, res, fmt.Errorf("parse %q: %w", filePath, err)
+	}
+	if root == nil {
+		return data, res, nil
+	}
+
+	processServerMap := func(m map[string]any) error {
+		names := make([]string, 0, len(m))
+		for k := range m {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+
+		for _, name := range names {
+			obj, ok := m[name].(map[string]any)
+			if !ok || obj == nil {
+				continue
+			}
+
+			srv := parsedMCPServer{
+				Name:    name,
+				Env:     make(map[string]string),
+				Headers: make(map[string]string),
+			}
+			for _, envKey := range []string{"env", "environment"} {
+				if rawEnv, ok := obj[envKey].(map[string]any); ok {
+					for ek, ev := range rawEnv {
+						if ev != nil {
+							srv.Env[ek] = fmt.Sprint(ev)
+						}
+					}
+				}
+			}
+			if rawHdrs, ok := obj["headers"].(map[string]any); ok {
+				for hk, hv := range rawHdrs {
+					if hv != nil {
+						srv.Headers[hk] = fmt.Sprint(hv)
+					}
+				}
+			}
+
+			switch cmdVal := obj["command"].(type) {
+			case string:
+				srv.Command = cmdVal
+				srv.Args = extractAnyStrings(obj["args"])
+			case []any:
+				srv.IsCommandArray = true
+				parts := extractAnyStrings(cmdVal)
+				if len(parts) > 0 {
+					srv.Command = parts[0]
+					srv.Args = parts[1:]
+				}
+			}
+			if u, ok := obj["url"].(string); ok {
+				srv.URL = u
+			}
+
+			res.SecretWarnings = append(res.SecretWarnings, collectSecretWarnings(srv)...)
+
+			if srv.Command == "" {
+				if srv.URL != "" {
+					res.SkippedServers = append(res.SkippedServers, name)
+				}
+				continue
+			}
+
+			alreadyWrapped := isWrappedWithMCPGuard(srv.Command, srv.Args)
+			if wrap {
+				if alreadyWrapped {
+					res.SkippedServers = append(res.SkippedServers, name)
+					continue
+				}
+				wrapperArgs := buildWrapperArgs(absConfigPath, name, srv.Command, srv.Args)
+				if srv.IsCommandArray {
+					newCmd := make([]string, 0, 1+len(wrapperArgs))
+					newCmd = append(newCmd, binaryPath)
+					newCmd = append(newCmd, wrapperArgs...)
+					obj["command"] = newCmd
+				} else {
+					obj["command"] = binaryPath
+					obj["args"] = wrapperArgs
+				}
+				res.WrappedServers = append(res.WrappedServers, name)
+				res.Changed = true
+			} else {
+				if !alreadyWrapped {
+					res.SkippedServers = append(res.SkippedServers, name)
+					continue
+				}
+				origSlice, err := extractUnwrappedCommand(name, srv.Args)
+				if err != nil {
+					return err
+				}
+				if srv.IsCommandArray {
+					obj["command"] = origSlice
+				} else {
+					obj["command"] = origSlice[0]
+					if len(origSlice) > 1 {
+						obj["args"] = origSlice[1:]
+					} else {
+						delete(obj, "args")
+					}
+				}
+				res.UnwrappedServers = append(res.UnwrappedServers, name)
+				res.Changed = true
+			}
+		}
+		return nil
+	}
+
+	for _, key := range []string{"mcpServers", "servers", "mcp_servers", "mcp"} {
+		if m, ok := root[key].(map[string]any); ok {
+			if err := processServerMap(m); err != nil {
+				return nil, res, fmt.Errorf("%s: %w", filePath, err)
+			}
+		}
+	}
+
+	if projects, ok := root["projects"].(map[string]any); ok {
+		projNames := make([]string, 0, len(projects))
+		for k := range projects {
+			projNames = append(projNames, k)
+		}
+		sort.Strings(projNames)
+		for _, proj := range projNames {
+			projObj, ok := projects[proj].(map[string]any)
+			if !ok {
+				continue
+			}
+			if m, ok := projObj["mcpServers"].(map[string]any); ok {
+				if err := processServerMap(m); err != nil {
+					return nil, res, fmt.Errorf("%s (%s): %w", filePath, proj, err)
+				}
+			}
+		}
+	}
+
+	if !res.Changed {
+		return data, res, nil
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(root); err != nil {
+		return nil, res, fmt.Errorf("encode %q: %w", filePath, err)
+	}
+	return buf.Bytes(), res, nil
+}
+
+func extractAnyStrings(raw any) []string {
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, elem := range arr {
+		if s, ok := elem.(string); ok {
+			out = append(out, s)
+		} else if elem != nil {
+			out = append(out, fmt.Sprint(elem))
+		}
+	}
+	return out
+}
+
+// --- TOML in-place transformation ---
+
+type tomlFieldSpan struct {
+	valStart      int
+	valEnd        int
+	lineStart     int
+	stmtBeforeEOL int
+	lineEndWithNL int
+	indent        string
+	keyPrefix     string
+}
+
+type tomlServerSpans struct {
+	name     string
+	cmdSpan  *tomlFieldSpan
+	argsSpan *tomlFieldSpan
+}
+
+type tomlTextEdit struct {
+	start       int
+	end         int
+	replacement string
+}
+
+func transformTOMLConfig(filePath, format string, data []byte, wrap bool, binaryPath, absConfigPath string) ([]byte, ConfigTransformFileResult, error) {
+	res := ConfigTransformFileResult{
+		FilePath: filePath,
+		Format:   format,
+	}
+
+	servers, err := parseTOMLMCPServers(data)
+	if err != nil {
+		return nil, res, fmt.Errorf("parse %q: %w", filePath, err)
+	}
+	srvByName := make(map[string]parsedMCPServer, len(servers))
+	for _, s := range servers {
+		srvByName[s.Name] = s
+	}
+
+	hasBOM := bytes.HasPrefix(data, []byte("\xEF\xBB\xBF"))
+	text := string(bytes.TrimPrefix(data, []byte("\xEF\xBB\xBF")))
+
+	spansMap, order, err := scanTOMLServerSpans(text)
+	if err != nil {
+		return nil, res, fmt.Errorf("scan toml %q: %w", filePath, err)
+	}
+
+	eol := "\n"
+	if strings.Contains(text, "\r\n") {
+		eol = "\r\n"
+	}
+
+	var edits []tomlTextEdit
+	for _, name := range order {
+		srv := srvByName[name]
+		sp := spansMap[name]
+		res.SecretWarnings = append(res.SecretWarnings, collectSecretWarnings(srv)...)
+
+		if sp.cmdSpan == nil || strings.TrimSpace(srv.Command) == "" {
+			if srv.URL != "" {
+				res.SkippedServers = append(res.SkippedServers, name)
+			}
+			continue
+		}
+
+		alreadyWrapped := isWrappedWithMCPGuard(srv.Command, srv.Args)
+		if wrap {
+			if alreadyWrapped {
+				res.SkippedServers = append(res.SkippedServers, name)
+				continue
+			}
+			wrapperArgs := buildWrapperArgs(absConfigPath, name, srv.Command, srv.Args)
+			edits = append(edits, tomlTextEdit{
+				start:       sp.cmdSpan.valStart,
+				end:         sp.cmdSpan.valEnd,
+				replacement: strconv.Quote(binaryPath),
+			})
+			formattedArgs := formatTOMLStringArray(wrapperArgs)
+			if sp.argsSpan != nil {
+				edits = append(edits, tomlTextEdit{
+					start:       sp.argsSpan.valStart,
+					end:         sp.argsSpan.valEnd,
+					replacement: formattedArgs,
+				})
+			} else {
+				edits = append(edits, tomlTextEdit{
+					start:       sp.cmdSpan.stmtBeforeEOL,
+					end:         sp.cmdSpan.stmtBeforeEOL,
+					replacement: eol + sp.cmdSpan.indent + sp.cmdSpan.keyPrefix + "args = " + formattedArgs,
+				})
+			}
+			res.WrappedServers = append(res.WrappedServers, name)
+			res.Changed = true
+		} else {
+			if !alreadyWrapped {
+				res.SkippedServers = append(res.SkippedServers, name)
+				continue
+			}
+			origSlice, uerr := extractUnwrappedCommand(name, srv.Args)
+			if uerr != nil {
+				return nil, res, fmt.Errorf("%s: %w", filePath, uerr)
+			}
+			edits = append(edits, tomlTextEdit{
+				start:       sp.cmdSpan.valStart,
+				end:         sp.cmdSpan.valEnd,
+				replacement: strconv.Quote(origSlice[0]),
+			})
+			if len(origSlice) > 1 {
+				formattedArgs := formatTOMLStringArray(origSlice[1:])
+				if sp.argsSpan != nil {
+					edits = append(edits, tomlTextEdit{
+						start:       sp.argsSpan.valStart,
+						end:         sp.argsSpan.valEnd,
+						replacement: formattedArgs,
+					})
+				} else {
+					edits = append(edits, tomlTextEdit{
+						start:       sp.cmdSpan.stmtBeforeEOL,
+						end:         sp.cmdSpan.stmtBeforeEOL,
+						replacement: eol + sp.cmdSpan.indent + sp.cmdSpan.keyPrefix + "args = " + formattedArgs,
+					})
+				}
+			} else if sp.argsSpan != nil {
+				edits = append(edits, tomlTextEdit{
+					start:       sp.argsSpan.lineStart,
+					end:         sp.argsSpan.lineEndWithNL,
+					replacement: "",
+				})
+			}
+			res.UnwrappedServers = append(res.UnwrappedServers, name)
+			res.Changed = true
+		}
+	}
+
+	if !res.Changed {
+		return data, res, nil
+	}
+
+	sort.Slice(edits, func(i, j int) bool {
+		if edits[i].start != edits[j].start {
+			return edits[i].start > edits[j].start
+		}
+		return edits[i].end > edits[j].end
+	})
+
+	updatedText := text
+	for _, ed := range edits {
+		updatedText = updatedText[:ed.start] + ed.replacement + updatedText[ed.end:]
+	}
+
+	var outBytes []byte
+	if hasBOM {
+		outBytes = append([]byte("\xEF\xBB\xBF"), []byte(updatedText)...)
+	} else {
+		outBytes = []byte(updatedText)
+	}
+
+	if _, err := parseTOMLMCPServers(outBytes); err != nil {
+		return nil, res, fmt.Errorf("post-transform toml validation failed for %q: %w", filePath, err)
+	}
+
+	return outBytes, res, nil
+}
+
+func scanTOMLServerSpans(text string) (map[string]*tomlServerSpans, []string, error) {
+	p := &tomlParser{src: text}
+	spansMap := make(map[string]*tomlServerSpans)
+	var order []string
+	ensure := func(name string) *tomlServerSpans {
+		if sp, ok := spansMap[name]; ok {
+			return sp
+		}
+		sp := &tomlServerSpans{name: name}
+		spansMap[name] = sp
+		order = append(order, name)
+		return sp
+	}
+
+	var currentSection []string
+	for {
+		p.skipWhitespaceAndComments()
+		if p.eof() {
+			break
+		}
+
+		if p.peek() == '[' {
+			isArrayTable := false
+			p.pos++
+			if !p.eof() && p.peek() == '[' {
+				isArrayTable = true
+				p.pos++
+			}
+			path, err := p.parseKeyPath(']')
+			if err != nil {
+				return nil, nil, err
+			}
+			if p.eof() || p.peek() != ']' {
+				return nil, nil, errors.New("expected closing ']'")
+			}
+			p.pos++
+			if isArrayTable {
+				if p.eof() || p.peek() != ']' {
+					return nil, nil, errors.New("expected closing ']]'")
+				}
+				p.pos++
+			}
+			p.skipInlineSpaces()
+			if !p.eof() && p.peek() == '#' {
+				p.skipLineComment()
+			}
+			currentSection = path
+			if srvName, subSection, ok := matchTOMLMCPTable(currentSection); ok && len(subSection) == 0 {
+				ensure(srvName)
+			}
+			continue
+		}
+
+		kvPos := p.pos
+		lineStart := kvPos
+		for lineStart > 0 && text[lineStart-1] != '\n' {
+			lineStart--
+		}
+		indent := text[lineStart:kvPos]
+
+		keyPath, err := p.parseKeyPath('=')
+		if err != nil {
+			return nil, nil, err
+		}
+		p.skipInlineSpaces()
+		if p.eof() || p.peek() != '=' {
+			return nil, nil, errors.New("expected '='")
+		}
+		p.pos++
+		p.skipInlineSpaces()
+
+		valStart := p.pos
+		if _, err := p.parseValue(); err != nil {
+			return nil, nil, err
+		}
+		valEnd := p.pos
+
+		p.skipInlineSpaces()
+		if !p.eof() && p.peek() == '#' {
+			p.skipLineComment()
+		}
+		stmtBeforeEOL := p.pos
+		lineEndWithNL := stmtBeforeEOL
+		if strings.HasPrefix(text[lineEndWithNL:], "\r\n") {
+			lineEndWithNL += 2
+		} else if lineEndWithNL < len(text) && text[lineEndWithNL] == '\n' {
+			lineEndWithNL++
+		}
+
+		fullPath := make([]string, 0, len(currentSection)+len(keyPath))
+		fullPath = append(fullPath, currentSection...)
+		fullPath = append(fullPath, keyPath...)
+
+		if srvName, subPath, ok := matchTOMLMCPTable(fullPath); ok && len(subPath) == 1 {
+			sp := ensure(srvName)
+			keyPrefix := ""
+			if len(keyPath) > 1 {
+				var prefixParts []string
+				for _, seg := range keyPath[:len(keyPath)-1] {
+					prefixParts = append(prefixParts, formatTOMLKeySegment(seg))
+				}
+				keyPrefix = strings.Join(prefixParts, ".") + "."
+			}
+			fspan := &tomlFieldSpan{
+				valStart:      valStart,
+				valEnd:        valEnd,
+				lineStart:     lineStart,
+				stmtBeforeEOL: stmtBeforeEOL,
+				lineEndWithNL: lineEndWithNL,
+				indent:        indent,
+				keyPrefix:     keyPrefix,
+			}
+			switch subPath[0] {
+			case "command":
+				sp.cmdSpan = fspan
+			case "args":
+				sp.argsSpan = fspan
+			}
+		}
+	}
+
+	return spansMap, order, nil
+}
+
+func formatTOMLKeySegment(seg string) string {
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return strconv.Quote(seg)
+		}
+	}
+	if seg == "" {
+		return `""`
+	}
+	return seg
+}
+
+func formatTOMLStringArray(elems []string) string {
+	quoted := make([]string, len(elems))
+	for i, e := range elems {
+		quoted[i] = strconv.Quote(e)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+// --- Backup & Atomic File Operations ---
+
+func canonicalBackupPathHash(filePath string) string {
+	clean := filepath.Clean(filePath)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	sum := sha256.Sum256([]byte(clean))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
+func writeConfigBackup(filePath, backupDir string, data []byte, perm os.FileMode) (string, error) {
+	ts := time.Now().UTC().Format("20060102T150405.000000000Z")
+	var bakPath string
+	if backupDir == "" {
+		bakPath = fmt.Sprintf("%s.%s.mcp-guard.bak", filePath, ts)
+	} else {
+		pathHash := canonicalBackupPathHash(filePath)
+		bakPath = filepath.Join(backupDir, fmt.Sprintf("%s.%s.%s.mcp-guard.bak", filepath.Base(filePath), pathHash, ts))
+	}
+
+	bakPerm := perm & 0o600
+	if bakPerm == 0 {
+		bakPerm = 0o600
+	}
+	if err := atomicWriteFile(bakPath, data, bakPerm); err != nil {
+		return "", err
+	}
+	return bakPath, nil
+}
+
+func findLatestBackup(filePath, backupDir string) (string, error) {
+	type candidate struct {
+		path    string
+		ts      string
+		modTime int64
+	}
+
+	var candidates []candidate
+	if backupDir == "" {
+		prefix := filePath + "."
+		const suffix = ".mcp-guard.bak"
+		matches, err := filepath.Glob(filePath + ".*.mcp-guard.bak")
+		if err != nil {
+			return "", fmt.Errorf("glob backup for %q: %w", filePath, err)
+		}
+		for _, m := range matches {
+			info, serr := os.Stat(m)
+			if serr != nil || info.IsDir() {
+				continue
+			}
+			ts := strings.TrimSuffix(strings.TrimPrefix(m, prefix), suffix)
+			candidates = append(candidates, candidate{
+				path:    m,
+				ts:      ts,
+				modTime: info.ModTime().UnixNano(),
+			})
+		}
+		legacyPath := filePath + ".mcp-guard.bak"
+		if info, serr := os.Stat(legacyPath); serr == nil && !info.IsDir() {
+			candidates = append(candidates, candidate{
+				path:    legacyPath,
+				ts:      "",
+				modTime: info.ModTime().UnixNano(),
+			})
+		}
+	} else {
+		pathHash := canonicalBackupPathHash(filePath)
+		base := filepath.Base(filePath)
+		prefix := filepath.Join(backupDir, base+"."+pathHash+".")
+		const suffix = ".mcp-guard.bak"
+		pattern := filepath.Join(backupDir, fmt.Sprintf("%s.%s.*.mcp-guard.bak", base, pathHash))
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return "", fmt.Errorf("glob backup for %q in %q: %w", filePath, backupDir, err)
+		}
+		for _, m := range matches {
+			info, serr := os.Stat(m)
+			if serr != nil || info.IsDir() {
+				continue
+			}
+			ts := strings.TrimSuffix(strings.TrimPrefix(m, prefix), suffix)
+			candidates = append(candidates, candidate{
+				path:    m,
+				ts:      ts,
+				modTime: info.ModTime().UnixNano(),
+			})
+		}
+	}
+
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("no backup found for %q", filePath)
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].ts != candidates[j].ts {
+			return candidates[i].ts < candidates[j].ts
+		}
+		if candidates[i].modTime != candidates[j].modTime {
+			return candidates[i].modTime < candidates[j].modTime
+		}
+		return candidates[i].path < candidates[j].path
+	})
+
+	return candidates[len(candidates)-1].path, nil
+}
+
+func atomicWriteFile(targetPath string, data []byte, perm os.FileMode) error {
+	parentDir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("create dir %q: %w", parentDir, err)
+	}
+
+	tmpFile, err := os.CreateTemp(parentDir, ".mcp-guard-cfg-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(perm); err != nil {
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("rename temp file to %q: %w", targetPath, err)
+	}
+	committed = true
+	return nil
+}
+
+// --- Unified-style preview diff ---
+
+func buildUnifiedPreviewDiff(filePath, oldText, newText string) string {
+	if oldText == newText {
+		return ""
+	}
+	slashPath := filepath.ToSlash(filePath)
+	oldLines := splitLinesKeepClean(oldText)
+	newLines := splitLinesKeepClean(newText)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", slashPath, slashPath)
+
+	// Guard against quadratic DP on unusually large files.
+	if len(oldLines)*len(newLines) > 250000 {
+		fmt.Fprintf(&b, "@@ -1,%d +1,%d @@\n", len(oldLines), len(newLines))
+		for _, l := range oldLines {
+			fmt.Fprintf(&b, "-%s\n", l)
+		}
+		for _, l := range newLines {
+			fmt.Fprintf(&b, "+%s\n", l)
+		}
+		return b.String()
+	}
+
+	m, n := len(oldLines), len(newLines)
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if oldLines[i] == newLines[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+
+	type diffOp struct {
+		op   byte // ' ', '-', '+'
+		line string
+	}
+	var ops []diffOp
+	i, j := 0, 0
+	for i < m && j < n {
+		if oldLines[i] == newLines[j] {
+			ops = append(ops, diffOp{' ', oldLines[i]})
+			i++
+			j++
+		} else if dp[i+1][j] >= dp[i][j+1] {
+			ops = append(ops, diffOp{'-', oldLines[i]})
+			i++
+		} else {
+			ops = append(ops, diffOp{'+', newLines[j]})
+			j++
+		}
+	}
+	for i < m {
+		ops = append(ops, diffOp{'-', oldLines[i]})
+		i++
+	}
+	for j < n {
+		ops = append(ops, diffOp{'+', newLines[j]})
+		j++
+	}
+
+	fmt.Fprintf(&b, "@@ -1,%d +1,%d @@\n", m, n)
+	for _, op := range ops {
+		fmt.Fprintf(&b, "%c%s\n", op.op, op.line)
+	}
+	return b.String()
+}
+
+func splitLinesKeepClean(s string) []string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.TrimSuffix(s, "\n")
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "\n")
+}
