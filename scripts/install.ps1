@@ -2,7 +2,8 @@
 param(
     [string]$Version = "",
     [string]$InstallDir = "",
-    [switch]$AddToPath
+    [switch]$AddToPath,
+    [switch]$LegacyShim
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,18 +15,22 @@ try {
     # Ignore on platforms where ServicePointManager is managed automatically
 }
 
-$Repo = "yingzhongshuoqi/mcp-guard"
-$BinName = "mcp-guard"
+$Repo = "yingzhongshuoqi/wardcage"
+$BinName = "wardcage"
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:MCP_GUARD_INSTALL_DIR)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:WARDCAGE_INSTALL_DIR)) {
+        $InstallDir = $env:WARDCAGE_INSTALL_DIR
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:MCP_GUARD_INSTALL_DIR)) {
         $InstallDir = $env:MCP_GUARD_INSTALL_DIR
     } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\mcp-guard\bin"
+        $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\wardcage\bin"
     } else {
         $InstallDir = Join-Path $HOME ".local\bin"
     }
 }
+
+$CreateLegacyShim = $LegacyShim.IsPresent -or ($env:WARDCAGE_LEGACY_SHIM -eq "1") -or ($env:WARDCAGE_LEGACY_SHIM -eq "true")
 
 function Get-TargetArch {
     try {
@@ -56,8 +61,12 @@ function Resolve-ReleaseTag {
         return "v$RequestedVersion"
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($env:MCP_GUARD_VERSION)) {
-        $v = $env:MCP_GUARD_VERSION.Trim()
+    $envVersion = $env:WARDCAGE_VERSION
+    if ([string]::IsNullOrWhiteSpace($envVersion)) {
+        $envVersion = $env:MCP_GUARD_VERSION
+    }
+    if (-not [string]::IsNullOrWhiteSpace($envVersion)) {
+        $v = $envVersion.Trim()
         if ($v.StartsWith("v")) {
             return $v
         }
@@ -68,7 +77,7 @@ function Resolve-ReleaseTag {
     try {
         $req = [System.Net.HttpWebRequest]::Create($latestUrl)
         $req.AllowAutoRedirect = $true
-        $req.UserAgent = "mcp-guard-installer"
+        $req.UserAgent = "wardcage-installer"
         $resp = $req.GetResponse()
         try {
             $finalUri = $resp.ResponseUri.AbsoluteUri
@@ -82,7 +91,7 @@ function Resolve-ReleaseTag {
         # Fallback to GitHub Releases API
     }
 
-    $apiResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "mcp-guard-installer" }
+    $apiResp = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "wardcage-installer" }
     if ($apiResp -and $apiResp.tag_name) {
         return "$($apiResp.tag_name)"
     }
@@ -115,7 +124,7 @@ $tag = Resolve-ReleaseTag -RequestedVersion $Version
 $versionNoV = $tag.TrimStart("v")
 $baseUrl = "https://github.com/$Repo/releases/download/$tag"
 
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mcp-guard-install-" + [System.Guid]::NewGuid().ToString("N"))
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wardcage-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
 try {
@@ -178,6 +187,14 @@ try {
 
     Write-Host "==> Installed $BinName to $targetExe"
 
+    if ($CreateLegacyShim) {
+        $shimExe = Join-Path $InstallDir "mcp-guard.exe"
+        $stagedShim = Join-Path $InstallDir (".mcp-guard." + [System.Guid]::NewGuid().ToString("N") + ".tmp")
+        Copy-Item -Path $targetExe -Destination $stagedShim -Force
+        Move-Item -Path $stagedShim -Destination $shimExe -Force
+        Write-Host "==> Created deprecated legacy compatibility shim at $shimExe"
+    }
+
     $currentPathEntries = @()
     if ($env:Path) {
         $currentPathEntries = $env:Path.Split(";") | ForEach-Object { $_.Trim().TrimEnd("\") } | Where-Object { $_ -ne "" }
@@ -211,9 +228,17 @@ try {
     }
 
     Write-Host ""
+    Write-Host "Compatibility note:"
+    Write-Host "  WardCage (wardcage) is the new name for MCP-Guard."
+    Write-Host "  Existing mcp-guard.yaml, ~/.mcp-guard, and MCP_GUARD_* env vars remain supported for 2 minor versions."
+    if (-not $CreateLegacyShim) {
+        Write-Host "  Need a temporary 'mcp-guard.exe' alias? Re-run with -LegacyShim (or WARDCAGE_LEGACY_SHIM=1)."
+    }
+
+    Write-Host ""
     Write-Host "Next steps:"
     Write-Host "  & `"$targetExe`" --version"
-    Write-Host "  mcp-guard init --preset filesystem --mode observe"
+    Write-Host "  wardcage init --preset filesystem --mode observe"
 } finally {
     if (Test-Path $tmpDir) {
         Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue

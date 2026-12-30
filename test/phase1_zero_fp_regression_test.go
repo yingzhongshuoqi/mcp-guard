@@ -20,19 +20,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/hook"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/initgen"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/hook"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
+	"github.com/yingzhongshuoqi/wardcage/internal/initgen"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 	"gopkg.in/yaml.v3"
 )
 
-const envPhase1GitMock = "MCP_GUARD_PHASE1_GIT_MOCK"
+const envPhase1GitMock = "WARDCAGE_PHASE1_GIT_MOCK"
 
 // TestPhase1StdioMockHelper acts as a pure-Go mock STDIO MCP server for Phase 1
 // git + shell_exec taint synergy regression tests when envPhase1GitMock=1.
@@ -40,7 +40,7 @@ func TestPhase1StdioMockHelper(t *testing.T) {
 	if os.Getenv(envPhase1GitMock) != "1" {
 		return
 	}
-	logFile := os.Getenv("MCP_GUARD_PHASE1_GIT_LOG")
+	logFile := os.Getenv("WARDCAGE_PHASE1_GIT_LOG")
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
@@ -222,7 +222,7 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 	hex64Re := regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 
 	t.Run("ScoopManifest", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join(root, "packaging", "scoop", "mcp-guard.json"))
+		raw, err := os.ReadFile(filepath.Join(root, "packaging", "scoop", "wardcage.json"))
 		if err != nil {
 			t.Fatalf("read scoop manifest: %v", err)
 		}
@@ -246,26 +246,28 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatalf("unmarshal scoop json: %v", err)
 		}
-		if doc.Version != "0.2.1" || doc.License != "Apache-2.0" {
+		if doc.Version != "0.3.0" || doc.License != "Apache-2.0" {
 			t.Fatalf("scoop version/license mismatch: %+v", doc)
 		}
 		wantArch := map[string]string{
-			"64bit": "mcp-guard_v0.2.1_windows_amd64.zip",
-			"arm64": "mcp-guard_v0.2.1_windows_arm64.zip",
+			"64bit": "wardcage_v0.3.0_windows_amd64.zip",
+			"arm64": "wardcage_v0.3.0_windows_arm64.zip",
 		}
 		for arch, archiveSuffix := range wantArch {
 			entry, ok := doc.Architecture[arch]
 			if !ok {
 				t.Fatalf("scoop missing architecture %q", arch)
 			}
-			if !strings.HasSuffix(entry.URL, "/v0.2.1/"+archiveSuffix) {
-				t.Fatalf("scoop %s url = %q, want suffix %q", arch, entry.URL, "/v0.2.1/"+archiveSuffix)
+			if !strings.HasSuffix(entry.URL, "/v0.3.0/"+archiveSuffix) {
+				t.Fatalf("scoop %s url = %q, want suffix %q", arch, entry.URL, "/v0.3.0/"+archiveSuffix)
 			}
 			if !hex64Re.MatchString(entry.Hash) {
 				t.Fatalf("scoop %s hash invalid: %q", arch, entry.Hash)
 			}
-			if len(entry.Bin) != 1 || len(entry.Bin[0]) != 2 || entry.Bin[0][0] != "mcp-guard.exe" || entry.Bin[0][1] != "mcp-guard" {
-				t.Fatalf("scoop %s bin mismatch (must map mcp-guard.exe -> mcp-guard): %+v", arch, entry.Bin)
+			if len(entry.Bin) != 2 ||
+				len(entry.Bin[0]) != 2 || entry.Bin[0][0] != "wardcage.exe" || entry.Bin[0][1] != "wardcage" ||
+				len(entry.Bin[1]) != 2 || entry.Bin[1][0] != "wardcage.exe" || entry.Bin[1][1] != "mcp-guard" {
+				t.Fatalf("scoop %s bin mismatch (must map wardcage.exe -> wardcage and mcp-guard): %+v", arch, entry.Bin)
 			}
 			autoEntry, ok := doc.Autoupdate.Architecture[arch]
 			if !ok || !strings.Contains(autoEntry.URL, "v$version/") || !strings.HasSuffix(autoEntry.URL, ".zip") {
@@ -278,19 +280,20 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 	})
 
 	t.Run("HomebrewFormula", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join(root, "packaging", "homebrew", "mcp-guard.rb"))
+		raw, err := os.ReadFile(filepath.Join(root, "packaging", "homebrew", "wardcage.rb"))
 		if err != nil {
 			t.Fatalf("read homebrew formula: %v", err)
 		}
 		txt := string(raw)
 		for _, want := range []string{
-			`version "0.2.1"`,
+			`version "0.3.0"`,
 			`license "Apache-2.0"`,
-			`mcp-guard_v0.2.1_darwin_arm64.tar.gz`,
-			`mcp-guard_v0.2.1_darwin_amd64.tar.gz`,
-			`mcp-guard_v0.2.1_linux_arm64.tar.gz`,
-			`mcp-guard_v0.2.1_linux_amd64.tar.gz`,
-			`bin.install "mcp-guard"`,
+			`wardcage_v0.3.0_darwin_arm64.tar.gz`,
+			`wardcage_v0.3.0_darwin_amd64.tar.gz`,
+			`wardcage_v0.3.0_linux_arm64.tar.gz`,
+			`wardcage_v0.3.0_linux_amd64.tar.gz`,
+			`bin.install "wardcage"`,
+			`bin.install_symlink "wardcage" => "mcp-guard"`,
 		} {
 			if !strings.Contains(txt, want) {
 				t.Fatalf("homebrew formula missing %q", want)
@@ -304,14 +307,14 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 			PackageVersion    string `yaml:"PackageVersion"`
 			ManifestType      string `yaml:"ManifestType"`
 		}
-		verRaw, err := os.ReadFile(filepath.Join(root, "packaging", "winget", "yingzhongshuoqi.MCPGuard.yaml"))
+		verRaw, err := os.ReadFile(filepath.Join(root, "packaging", "winget", "Yingzhongshuoqi.WardCage.yaml"))
 		if err != nil {
 			t.Fatalf("read winget version yaml: %v", err)
 		}
 		if err := yaml.Unmarshal(verRaw, &verManifest); err != nil {
 			t.Fatalf("unmarshal winget version yaml: %v", err)
 		}
-		if verManifest.PackageVersion != "0.2.1" || verManifest.ManifestType != "version" {
+		if verManifest.PackageVersion != "0.3.0" || verManifest.ManifestType != "version" {
 			t.Fatalf("winget version manifest mismatch: %+v", verManifest)
 		}
 
@@ -320,14 +323,14 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 			License         string `yaml:"License"`
 			ReleaseNotesUrl string `yaml:"ReleaseNotesUrl"`
 		}
-		localeRaw, err := os.ReadFile(filepath.Join(root, "packaging", "winget", "yingzhongshuoqi.MCPGuard.locale.en-US.yaml"))
+		localeRaw, err := os.ReadFile(filepath.Join(root, "packaging", "winget", "Yingzhongshuoqi.WardCage.locale.en-US.yaml"))
 		if err != nil {
 			t.Fatalf("read winget locale yaml: %v", err)
 		}
 		if err := yaml.Unmarshal(localeRaw, &localeManifest); err != nil {
 			t.Fatalf("unmarshal winget locale yaml: %v", err)
 		}
-		if localeManifest.PackageVersion != "0.2.1" || localeManifest.License != "Apache-2.0" || !strings.HasSuffix(localeManifest.ReleaseNotesUrl, "/v0.2.1") {
+		if localeManifest.PackageVersion != "0.3.0" || localeManifest.License != "Apache-2.0" || !strings.HasSuffix(localeManifest.ReleaseNotesUrl, "/v0.3.0") {
 			t.Fatalf("winget locale manifest mismatch: %+v", localeManifest)
 		}
 
@@ -340,15 +343,15 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 				InstallerSha256 string `yaml:"InstallerSha256"`
 			} `yaml:"Installers"`
 		}
-		instRaw, err := os.ReadFile(filepath.Join(root, "packaging", "winget", "yingzhongshuoqi.MCPGuard.installer.yaml"))
+		instRaw, err := os.ReadFile(filepath.Join(root, "packaging", "winget", "Yingzhongshuoqi.WardCage.installer.yaml"))
 		if err != nil {
 			t.Fatalf("read winget installer yaml: %v", err)
 		}
 		if err := yaml.Unmarshal(instRaw, &instManifest); err != nil {
 			t.Fatalf("unmarshal winget installer yaml: %v", err)
 		}
-		if instManifest.PackageVersion != "0.2.1" {
-			t.Fatalf("winget installer PackageVersion = %q, want 0.2.1", instManifest.PackageVersion)
+		if instManifest.PackageVersion != "0.3.0" {
+			t.Fatalf("winget installer PackageVersion = %q, want 0.3.0", instManifest.PackageVersion)
 		}
 		parsedDate, derr := time.Parse("2006-01-02", instManifest.ReleaseDate)
 		if derr != nil || parsedDate.Year() < 2025 || parsedDate.Year() > 2027 {
@@ -360,7 +363,7 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 			if !hex64Re.MatchString(inst.InstallerSha256) {
 				t.Fatalf("winget %s sha256 invalid: %q", inst.Architecture, inst.InstallerSha256)
 			}
-			if !strings.Contains(inst.InstallerUrl, "/v0.2.1/mcp-guard_v0.2.1_windows_") || !strings.HasSuffix(inst.InstallerUrl, ".exe") {
+			if !strings.Contains(inst.InstallerUrl, "/v0.3.0/wardcage_v0.3.0_windows_") || !strings.HasSuffix(inst.InstallerUrl, ".exe") {
 				t.Fatalf("winget %s InstallerUrl mismatch: %q", inst.Architecture, inst.InstallerUrl)
 			}
 		}
@@ -382,7 +385,7 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err := json.Unmarshal(raw, &p); err != nil {
 			t.Fatalf("unmarshal plugin.json: %v", err)
 		}
-		if p.Name != "mcp-guard" || p.Version != "0.2.1" || p.License != "Apache-2.0" {
+		if p.Name != "wardcage" || p.Version != "0.3.0" || p.License != "Apache-2.0" {
 			t.Fatalf("plugin.json mismatch: %+v", p)
 		}
 	})
@@ -395,13 +398,16 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		t.Setenv("USERPROFILE", homeDir)
 		t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 		t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
-		t.Setenv("MCP_GUARD_STATE_DIR", filepath.Join(homeDir, ".mcp-guard"))
+		t.Setenv("WARDCAGE_STATE_DIR", filepath.Join(homeDir, ".wardcage"))
+		t.Setenv("WARDCAGE_CONFIG", "")
+		t.Setenv("WARDCAGE_LANG", "")
+		t.Setenv("MCP_GUARD_STATE_DIR", "")
 		t.Setenv("MCP_GUARD_CONFIG", "")
 		t.Setenv("MCP_GUARD_LANG", "")
 
 		code, out, errOut := runPhase1Binary(t, binPath, workDir, "", nil, "--version")
-		if code != 0 || !strings.Contains(out, "0.2.1") {
-			t.Fatalf("--version expected exit 0 and 0.2.1, got code=%d out=%q err=%q", code, out, errOut)
+		if code != 0 || !strings.Contains(out, "0.3.0") {
+			t.Fatalf("--version expected exit 0 and 0.3.0, got code=%d out=%q err=%q", code, out, errOut)
 		}
 
 		cfgPath := testutil.WriteYAMLConfig(t, fmt.Sprintf(`version: 1
@@ -436,7 +442,7 @@ servers:
 		if codeEN != 0 {
 			t.Fatalf("hook --lang en failed code=%d err=%q", codeEN, errEN)
 		}
-		if !strings.Contains(outEN, "MCP-Guard redacted secret leak") || !strings.Contains(outEN, "potential poisoning") {
+		if !strings.Contains(outEN, "WardCage redacted secret leak") || !strings.Contains(outEN, "potential poisoning") {
 			t.Fatalf("hook --lang en did not emit English copy, got: %s", outEN)
 		}
 		if outZH == outEN {
@@ -683,7 +689,7 @@ func TestPhase1_AUD05_InitgenOAuth401AndTaintSynergy(t *testing.T) {
 				Standalone:  true,
 				Command:     testExe,
 				Args:        []string{"-test.run=^TestPhase1StdioMockHelper$"},
-				Env:         []string{envPhase1GitMock + "=1", "MCP_GUARD_PHASE1_GIT_LOG=" + gitLog},
+				Env:         []string{envPhase1GitMock + "=1", "WARDCAGE_PHASE1_GIT_LOG=" + gitLog},
 				PinStore:    scanner.NewMemoryPinStore(),
 				TaintClient: sharedTaint,
 				HITLClient:  hitlRec,
@@ -863,10 +869,10 @@ func TestPhase1_AUD03_HookOutboundDecoupling(t *testing.T) {
 	}
 
 	evalPost := func(resp any) struct {
-		MCPGuard struct {
+		WardCage struct {
 			PoisoningDetected bool     `json:"poisoning_detected"`
 			PoisoningFindings []string `json:"poisoning_findings"`
-		} `json:"mcpGuard"`
+		} `json:"wardcage"`
 	} {
 		t.Helper()
 		raw, _ := json.Marshal(map[string]any{
@@ -879,10 +885,10 @@ func TestPhase1_AUD03_HookOutboundDecoupling(t *testing.T) {
 			t.Fatalf("EvaluateClaudeCodeHookWithLang: %v", err)
 		}
 		var parsed struct {
-			MCPGuard struct {
+			WardCage struct {
 				PoisoningDetected bool     `json:"poisoning_detected"`
 				PoisoningFindings []string `json:"poisoning_findings"`
-			} `json:"mcpGuard"`
+			} `json:"wardcage"`
 		}
 		if err := json.Unmarshal(outBytes, &parsed); err != nil {
 			t.Fatalf("unmarshal hook output: %v", err)
@@ -896,8 +902,8 @@ func TestPhase1_AUD03_HookOutboundDecoupling(t *testing.T) {
 		t.Fatalf("ScanUntrustedOutput false positive on benign snippet: %+v", f)
 	}
 	benignOut := evalPost(map[string]any{"content": benignSnippet})
-	if benignOut.MCPGuard.PoisoningDetected {
-		t.Fatalf("Hook PostToolUse false positive on benign snippet: %+v", benignOut.MCPGuard)
+	if benignOut.WardCage.PoisoningDetected {
+		t.Fatalf("Hook PostToolUse false positive on benign snippet: %+v", benignOut.WardCage)
 	}
 
 	// Malicious outbound payloads MUST still be detected.
@@ -925,18 +931,18 @@ func TestPhase1_AUD03_HookOutboundDecoupling(t *testing.T) {
 	for _, tc := range maliciousCases {
 		t.Run(tc.name, func(t *testing.T) {
 			out := evalPost(tc.payload)
-			if !out.MCPGuard.PoisoningDetected {
+			if !out.WardCage.PoisoningDetected {
 				t.Fatalf("%s expected poisoning_detected=true", tc.name)
 			}
 			matched := false
-			for _, f := range out.MCPGuard.PoisoningFindings {
+			for _, f := range out.WardCage.PoisoningFindings {
 				if strings.HasPrefix(f, tc.wantRule+":") {
 					matched = true
 					break
 				}
 			}
 			if !matched {
-				t.Fatalf("%s expected %s finding, got %v", tc.name, tc.wantRule, out.MCPGuard.PoisoningFindings)
+				t.Fatalf("%s expected %s finding, got %v", tc.name, tc.wantRule, out.WardCage.PoisoningFindings)
 			}
 		})
 	}
@@ -1011,15 +1017,15 @@ func TestPhase1_AUD06_RedactionAndHookSecretsBidirectional(t *testing.T) {
 				t.Fatalf("PostToolUse(%s): %v", tok, err)
 			}
 			var postOut struct {
-				MCPGuard struct {
+				WardCage struct {
 					Redacted    bool                     `json:"redacted"`
 					SecretLeaks []policy.SecretLeakEvent `json:"secret_leaks"`
-				} `json:"mcpGuard"`
+				} `json:"wardcage"`
 			}
 			if err := json.Unmarshal(postOutBytes, &postOut); err != nil {
 				t.Fatal(err)
 			}
-			if postOut.MCPGuard.Redacted || len(postOut.MCPGuard.SecretLeaks) != 0 {
+			if postOut.WardCage.Redacted || len(postOut.WardCage.SecretLeaks) != 0 {
 				t.Fatalf("benign token %q falsely redacted in PostToolUse: %s", tok, string(postOutBytes))
 			}
 		})

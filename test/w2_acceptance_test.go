@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 	"gopkg.in/yaml.v3"
 )
 
@@ -120,7 +120,7 @@ func TestW2_ActionYAMLContract(t *testing.T) {
 		t.Fatalf("action.yml source build must NOT build from github.workspace")
 	}
 	if !strings.Contains(runScript, "--format sarif") || !strings.Contains(runScript, "--fail-on") {
-		t.Fatalf("action.yml scan step must invoke `mcp-guard scan --format sarif --fail-on ...`")
+		t.Fatalf("action.yml scan step must invoke `wardcage scan --format sarif --fail-on ...`")
 	}
 }
 
@@ -150,7 +150,7 @@ func TestW2_ClaudePluginManifestValidity(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatalf("json.Unmarshal(.claude-plugin/plugin.json): %v", err)
 	}
-	if manifest.Name != "mcp-guard" || manifest.Version != "0.2.1" || manifest.License != "Apache-2.0" || manifest.Description == "" {
+	if manifest.Name != "wardcage" || manifest.Version != "0.3.0" || manifest.License != "Apache-2.0" || manifest.Description == "" {
 		t.Fatalf("unexpected plugin metadata: %+v", manifest)
 	}
 
@@ -163,14 +163,14 @@ func TestW2_ClaudePluginManifestValidity(t *testing.T) {
 		for _, m := range matchers {
 			for _, h := range m.Hooks {
 				if h.Type == "command" &&
-					strings.Contains(h.Command, "mcp-guard hook claude-code") &&
+					strings.Contains(h.Command, "wardcage hook claude-code") &&
 					strings.Contains(h.Command, event) {
 					wired = true
 				}
 			}
 		}
 		if !wired {
-			t.Fatalf(".claude-plugin/plugin.json hooks.%s does not wire to `mcp-guard hook claude-code`", event)
+			t.Fatalf(".claude-plugin/plugin.json hooks.%s does not wire to `wardcage hook claude-code`", event)
 		}
 	}
 }
@@ -184,37 +184,39 @@ func TestW2_CompiledBinaryBlackBoxE2E(t *testing.T) {
 	// Build binary BEFORE overriding HOME so `go build` reuses the host Go module cache
 	// instead of downloading read-only modules into t.TempDir() on Linux.
 	binDir := t.TempDir()
-	binName := "mcp-guard"
+	binName := "wardcage"
 	if runtime.GOOS == "windows" {
 		binName += ".exe"
 	}
 	binPath := filepath.Join(binDir, binName)
 
-	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/mcp-guard")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/wardcage")
 	testutil.ConfigureNoWindowCmd(buildCmd)
 	buildCmd.Dir = root
 	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build ./cmd/mcp-guard failed: %v\n%s", err, string(out))
+		t.Fatalf("go build ./cmd/wardcage failed: %v\n%s", err, string(out))
 	}
 
 	homeDir := t.TempDir()
 	appDataDir := filepath.Join(homeDir, "AppData", "Roaming")
 	localAppDataDir := filepath.Join(homeDir, "AppData", "Local")
-	stateDir := filepath.Join(homeDir, ".mcp-guard")
+	stateDir := filepath.Join(homeDir, ".wardcage")
 	workDir := t.TempDir()
 
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", appDataDir)
 	t.Setenv("LOCALAPPDATA", localAppDataDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_CONFIG", "")
+	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("MCP_GUARD_CONFIG", "")
 
-	// 1. --version prints 0.2.1
+	// 1. --version prints 0.3.0
 	code, out, errOut := runCompiledBinary(t, binPath, workDir, "", "--version")
-	if code != 0 || !strings.Contains(out, "0.2.1") {
-		t.Fatalf("--version expected exit 0 and 0.2.1, got code=%d out=%q err=%q", code, out, errOut)
+	if code != 0 || !strings.Contains(out, "0.3.0") {
+		t.Fatalf("--version expected exit 0 and 0.3.0, got code=%d out=%q err=%q", code, out, errOut)
 	}
 
 	// 2. scan --format sarif --fail-on high across 7 clients + Lethal Trifecta -> valid SARIF 2.1.0 & exit 1
@@ -222,7 +224,7 @@ func TestW2_CompiledBinaryBlackBoxE2E(t *testing.T) {
 	if err := os.MkdirAll(ws7, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	policyCfgPath := filepath.Join(workDir, "mcp-guard.yaml")
+	policyCfgPath := filepath.Join(workDir, "wardcage.yaml")
 	if err := os.WriteFile(policyCfgPath, []byte(`version: 1
 security:
   default_action: deny
@@ -415,7 +417,7 @@ args = ["shell-mcp.js", "--cwd", "./work"]
 	if sarifDoc.Version != "2.1.0" || !strings.Contains(sarifDoc.Schema, "sarif-2.1.0.json") {
 		t.Fatalf("invalid SARIF header: version=%q schema=%q", sarifDoc.Version, sarifDoc.Schema)
 	}
-	if len(sarifDoc.Runs) != 1 || sarifDoc.Runs[0].Tool.Driver.Version != "0.2.1" {
+	if len(sarifDoc.Runs) != 1 || sarifDoc.Runs[0].Tool.Driver.Version != "0.3.0" {
 		t.Fatalf("unexpected SARIF runs/driver: %+v", sarifDoc.Runs)
 	}
 	hasTrifecta := false
@@ -449,7 +451,7 @@ args = ["shell-mcp.js", "--cwd", "./work"]
 		t.Fatalf("unwrap failed (%d): out=%s err=%s", code, unwrapOut, unwrapErr)
 	}
 
-	// Verify restored JSON/TOML entries match original command/args and no mcp-guard wrap markers remain.
+	// Verify restored JSON/TOML entries match original command/args and no wardcage wrap markers remain.
 	for path := range clientFiles {
 		rawAfter, err := os.ReadFile(path)
 		if err != nil {

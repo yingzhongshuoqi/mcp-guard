@@ -19,13 +19,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 )
 
 func startAdvWrapCLI(
@@ -199,8 +199,8 @@ OPENAI_API_KEY = %q
 		scanner.ConfigRulePlaintextSecret,
 		scanner.ConfigRuleBroadRootMount,
 		scanner.ConfigRuleUnwrappedServer,
-		"mcp-guard wrap --server-id claude_fs -- npx",
-		"mcp-guard wrap --server-id codex_bare -- python3",
+		"wardcage wrap --server-id claude_fs -- npx",
+		"wardcage wrap --server-id codex_bare -- python3",
 	} {
 		if !strings.Contains(termStr, want) {
 			t.Fatalf("terminal scan missing %q:\n%s", want, termStr)
@@ -322,14 +322,14 @@ servers:
 		_, envBlocked := ws.ReadEnvelope(t, 5*time.Second)
 		testutil.AssertJSONRPCErrorCode(t, envBlocked, protocol.ErrPolicyDenied)
 
-		// Promote via real CLI: mcp-guard trust pending_srv --tool calc_sum --state-dir <stateDir>
+		// Promote via real CLI: wardcage trust pending_srv --tool calc_sum --state-dir <stateDir>
 		trustCmd := exec.Command(binPath, "trust", "pending_srv", "--tool", "calc_sum", "--state-dir", stateDir)
 		testutil.ConfigureNoWindowCmd(trustCmd)
 		var tOut, tErr bytes.Buffer
 		trustCmd.Stdout = &tOut
 		trustCmd.Stderr = &tErr
 		if err := trustCmd.Run(); err != nil {
-			t.Fatalf("mcp-guard trust failed: %v (stderr=%s)", err, tErr.String())
+			t.Fatalf("wardcage trust failed: %v (stderr=%s)", err, tErr.String())
 		}
 		if !strings.Contains(tOut.String(), `"status":"trusted"`) || !strings.Contains(tOut.String(), `"updated":1`) {
 			t.Fatalf("unexpected trust CLI output: %s", tOut.String())
@@ -339,7 +339,7 @@ servers:
 		ws.SendLine(t, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"calc_sum","arguments":{"a":2,"b":3}}}`)
 		lineOK, envOK := ws.ReadEnvelope(t, 5*time.Second)
 		if len(envOK.Error) != 0 || !strings.Contains(lineOK, `"sum":5`) {
-			t.Fatalf("expected tools/call to succeed after mcp-guard trust, got %s", lineOK)
+			t.Fatalf("expected tools/call to succeed after wardcage trust, got %s", lineOK)
 		}
 
 		ws.CloseAndWait(t, 5*time.Second)

@@ -25,18 +25,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 	_ "modernc.org/sqlite"
 )
 
 const (
 	m4BenchEnvHelper     = "MCP_HELPER_MODE"
-	m4BenchEnvHelperOpts = "MCP_GUARD_TESTUTIL_STDIO_OPTS"
+	m4BenchEnvHelperOpts = "WARDCAGE_TESTUTIL_STDIO_OPTS"
 )
 
 type m4BenchHelperOpts struct {
@@ -63,7 +63,8 @@ func m4BenchIsStrictMode() (strict bool, raceEnabled bool) {
 			}
 		}
 	}
-	switch strings.TrimSpace(os.Getenv("MCP_GUARD_BENCH_STRICT")) {
+	strictEnv, _ := protocol.GetenvCompat("WARDCAGE_BENCH_STRICT", "MCP_GUARD_BENCH_STRICT")
+	switch strings.TrimSpace(strictEnv) {
 	case "1":
 		return true, raceEnabled
 	case "0":
@@ -74,7 +75,8 @@ func m4BenchIsStrictMode() (strict bool, raceEnabled bool) {
 }
 
 func m4BenchIsFullLoad() bool {
-	return strings.TrimSpace(os.Getenv("MCP_GUARD_FULL_LOAD")) == "1"
+	v, _ := protocol.GetenvCompat("WARDCAGE_FULL_LOAD", "MCP_GUARD_FULL_LOAD")
+	return strings.TrimSpace(v) == "1"
 }
 
 func m4BenchCalcStats(samples []time.Duration) m4BenchLatencyStats {
@@ -987,8 +989,8 @@ servers:
 }
 
 // TestM4_Benchmark_ProcessRSS measures real steady-state OS RSS for compiled CGO_ENABLED=0
-// `mcp-guard daemon` (with GOMEMLIMIT=32MiB, 50 CEL rules, SQLite WAL, 4 MiB OTel buffer)
-// and `mcp-guard wrap` connected to an echo STDIO server.
+// `wardcage daemon` (with GOMEMLIMIT=32MiB, 50 CEL rules, SQLite WAL, 4 MiB OTel buffer)
+// and `wardcage wrap` connected to an echo STDIO server.
 func TestM4_Benchmark_ProcessRSS(t *testing.T) {
 	strict, raceEnabled := m4BenchIsStrictMode()
 	binPath := testutil.BuildCLI(t)
@@ -1120,7 +1122,7 @@ servers:
 	}
 }
 
-// TestM4_Benchmark_CLIColdStart measures warm-cache CLI startup time (`mcp-guard --version`)
+// TestM4_Benchmark_CLIColdStart measures warm-cache CLI startup time (`wardcage --version`)
 // across 20 serial runs after 1 warmup run.
 func TestM4_Benchmark_CLIColdStart(t *testing.T) {
 	strict, raceEnabled := m4BenchIsStrictMode()
@@ -1135,7 +1137,7 @@ func TestM4_Benchmark_CLIColdStart(t *testing.T) {
 		err := cmd.Run()
 		elapsed := time.Since(start)
 		if err != nil {
-			t.Fatalf("mcp-guard --version failed: %v", err)
+			t.Fatalf("wardcage --version failed: %v", err)
 		}
 		return elapsed
 	}
@@ -2179,9 +2181,9 @@ servers:
 		_, metricsBody := m4BenchHTTPJSON(t, httpClient, http.MethodGet, baseURL+"/api/v1/metrics", map[string]string{
 			"Authorization": "Bearer " + token,
 		}, "")
-		dropped, ok := m4BenchParsePromCounter(t, metricsBody, "mcp_guard_otel_dropped_spans_total")
+		dropped, ok := m4BenchParsePromCounter(t, metricsBody, "wardcage_otel_dropped_spans_total")
 		if !ok || dropped == 0 {
-			t.Fatalf("expected mcp_guard_otel_dropped_spans_total > 0 after 4 MiB ring overflow, got ok=%v dropped=%d", ok, dropped)
+			t.Fatalf("expected wardcage_otel_dropped_spans_total > 0 after 4 MiB ring overflow, got ok=%v dropped=%d", ok, dropped)
 		}
 
 		// Bring OTLP collector online at closedAddr and verify post-spike recovery + span export.

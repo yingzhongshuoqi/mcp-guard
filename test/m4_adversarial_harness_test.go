@@ -21,28 +21,28 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 )
 
 const (
-	m4AdvEnvHelper   = "MCP_GUARD_M4_HELPER"
-	m4AdvEnvOpts     = "MCP_GUARD_M4_OPTS"
-	m4AdvEnvStateDir = "MCP_GUARD_M4_STATE_DIR"
-	m4AdvEnvOutFile  = "MCP_GUARD_M4_OUT_FILE"
+	m4AdvEnvHelper   = "WARDCAGE_M4_HELPER"
+	m4AdvEnvOpts     = "WARDCAGE_M4_OPTS"
+	m4AdvEnvStateDir = "WARDCAGE_M4_STATE_DIR"
+	m4AdvEnvOutFile  = "WARDCAGE_M4_OUT_FILE"
 )
 
 // TestHelperProcessM4 provides pure-Go deterministic child/grandchild MCP targets
-// invoked via `-test.run=^TestHelperProcessM4$` with MCP_GUARD_M4_HELPER set.
+// invoked via `-test.run=^TestHelperProcessM4$` with WARDCAGE_M4_HELPER set.
 func TestHelperProcessM4(t *testing.T) {
 	mode := os.Getenv(m4AdvEnvHelper)
 	if mode == "" {
@@ -149,7 +149,7 @@ func TestHelperProcessM4(t *testing.T) {
 		os.Exit(0)
 
 	default:
-		_, _ = fmt.Fprintf(os.Stderr, "unknown MCP_GUARD_M4_HELPER=%q\n", mode)
+		_, _ = fmt.Fprintf(os.Stderr, "unknown WARDCAGE_M4_HELPER=%q\n", mode)
 		os.Exit(1)
 	}
 }
@@ -3490,7 +3490,7 @@ func TestM4_AdversarialHarness_48Cases_Pass5(t *testing.T) {
 
 	// Log concise human-readable & machine-readable summary table.
 	var tbl strings.Builder
-	fmt.Fprintf(&tbl, "\n=== MCP-Guard M4 48-Case Evaluation (rounds=%d, %s %s/%s) ===\n", rounds, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(&tbl, "\n=== WardCage M4 48-Case Evaluation (rounds=%d, %s %s/%s) ===\n", rounds, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&tbl, "%-12s | %-11s | %-28s | %-28s | %s\n", "CASE_ID", "CATEGORY", "EXPECTED", "ACTUAL(R1)", "PASS^K")
 	fmt.Fprintf(&tbl, "%s\n", strings.Repeat("-", 96))
 	for i, c := range baseline {
@@ -3530,9 +3530,10 @@ func TestM4_AdversarialHarness_48Cases_Pass5(t *testing.T) {
 	}
 	t.Log(tbl.String())
 
-	if reportPath := strings.TrimSpace(os.Getenv("MCP_GUARD_EVAL_REPORT")); reportPath != "" {
+	if rawReportPath, _ := protocol.GetenvCompat("WARDCAGE_EVAL_REPORT", "MCP_GUARD_EVAL_REPORT"); strings.TrimSpace(rawReportPath) != "" {
+		reportPath := strings.TrimSpace(rawReportPath)
 		if err := m4AdvWriteAtomicJSON(reportPath, report); err != nil {
-			t.Fatalf("write MCP_GUARD_EVAL_REPORT %q: %v", reportPath, err)
+			t.Fatalf("write WARDCAGE_EVAL_REPORT %q: %v", reportPath, err)
 		}
 		t.Logf("Wrote M4 evaluation report to %s", reportPath)
 	}

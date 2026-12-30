@@ -1,8 +1,8 @@
 {
-  "name": "mcp-guard",
-  "version": "0.2.1",
+  "name": "wardcage",
+  "version": "0.3.0",
   "description": "Zero-trust MCP security gateway hooks for Claude Code (PreToolUse policy, path, and secret checks; PostToolUse redaction, invisible-character stripping, and poisoning fencing).",
-  "repository": "https://github.com/yingzhongshuoqi/mcp-guard",
+  "repository": "https://github.com/yingzhongshuoqi/wardcage",
   "license": "Apache-2.0",
   "keywords": [
     "mcp",
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "mcp-guard hook claude-code --event PreToolUse"
+            "command": "wardcage hook claude-code --event PreToolUse"
           }
         ]
       }
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "mcp-guard hook claude-code --event PostToolUse"
+            "command": "wardcage hook claude-code --event PostToolUse"
           }
         ]
       }

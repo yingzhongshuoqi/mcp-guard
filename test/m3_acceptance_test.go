@@ -19,16 +19,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 	_ "modernc.org/sqlite"
 )
 
@@ -520,7 +520,7 @@ func TestM3_TC10_AuditHashChainGroupCommitAndVerify(t *testing.T) {
 		t.Fatalf("daemon.Close: %v", err)
 	}
 
-	// 1. mcp-guard audit verify --db <db> -> exit 0, exact count = 30, 64-hex tail hash.
+	// 1. wardcage audit verify --db <db> -> exit 0, exact count = 30, 64-hex tail hash.
 	code, vOut, vErr := runCLICommand(t, binPath, stateDir, "audit", "verify", "--db", dbPath)
 	if code != 0 {
 		t.Fatalf("audit verify --db failed (%d): %s", code, vErr)
@@ -539,7 +539,7 @@ func TestM3_TC10_AuditHashChainGroupCommitAndVerify(t *testing.T) {
 		t.Fatalf("unexpected verify summary: %+v", verifySummary)
 	}
 
-	// 2. mcp-guard audit export --jsonl <path> -> integer latency_us, zero floats.
+	// 2. wardcage audit export --jsonl <path> -> integer latency_us, zero floats.
 	jsonlPath := filepath.Join(t.TempDir(), "tc10_audit.jsonl")
 	code, expOut, expErr := runCLICommand(t, binPath, stateDir, "audit", "export", "--db", dbPath, "--jsonl", jsonlPath)
 	if code != 0 {
@@ -571,7 +571,7 @@ func TestM3_TC10_AuditHashChainGroupCommitAndVerify(t *testing.T) {
 		}
 	}
 
-	// 3. mcp-guard audit verify --jsonl <path> -> PASS; --db + --jsonl together -> exit 2.
+	// 3. wardcage audit verify --jsonl <path> -> PASS; --db + --jsonl together -> exit 2.
 	code, jOut, jErr := runCLICommand(t, binPath, stateDir, "audit", "verify", "--jsonl", jsonlPath)
 	if code != 0 || !strings.Contains(jOut, verifySummary.TailHash) {
 		t.Fatalf("audit verify --jsonl failed (%d): out=%q err=%q", code, jOut, jErr)
@@ -740,13 +740,13 @@ func TestM3_TC11_OtelCollectorDownNonBlockingAndRecovery(t *testing.T) {
 		t.Fatalf("unexpected metrics Content-Type: %q", ct)
 	}
 	metricsText := string(mBytes)
-	dropped, ok := parsePromMetricValue(t, metricsText, "mcp_guard_otel_dropped_spans_total")
+	dropped, ok := parsePromMetricValue(t, metricsText, "wardcage_otel_dropped_spans_total")
 	if !ok || dropped == 0 {
-		t.Fatalf("expected mcp_guard_otel_dropped_spans_total > 0, got ok=%v val=%d\n%s", ok, dropped, metricsText)
+		t.Fatalf("expected wardcage_otel_dropped_spans_total > 0, got ok=%v val=%d\n%s", ok, dropped, metricsText)
 	}
-	reqsAllow, ok := parsePromMetricValue(t, metricsText, `mcp_guard_requests_total{decision="ALLOW",risk_level="low"}`)
+	reqsAllow, ok := parsePromMetricValue(t, metricsText, `wardcage_requests_total{decision="ALLOW",risk_level="low"}`)
 	if !ok || reqsAllow != totalRequests {
-		t.Fatalf("expected mcp_guard_requests_total{decision=\"ALLOW\",risk_level=\"low\"} == %d, got ok=%v val=%d", totalRequests, ok, reqsAllow)
+		t.Fatalf("expected wardcage_requests_total{decision=\"ALLOW\",risk_level=\"low\"} == %d, got ok=%v val=%d", totalRequests, ok, reqsAllow)
 	}
 
 	// Bring Mock OTLP Collector online at closedAddr and verify automatic span export recovery.
@@ -771,9 +771,9 @@ func TestM3_TC11_OtelCollectorDownNonBlockingAndRecovery(t *testing.T) {
 		op, hasOp := sp.AttrString("gen_ai.operation.name")
 		tool, hasTool := sp.AttrString("gen_ai.tool.name")
 		_, hasCallID := sp.AttrString("gen_ai.tool.call.id")
-		dec, hasDec := sp.AttrString("mcp.guard.decision")
-		_, hasTaint := sp.AttrInt("mcp.guard.taint_flags")
-		_, hasOverhead := sp.AttrFloat("mcp.guard.overhead_ms")
+		dec, hasDec := sp.AttrString("wardcage.decision")
+		_, hasTaint := sp.AttrInt("wardcage.taint_flags")
+		_, hasOverhead := sp.AttrFloat("wardcage.overhead_ms")
 		if hasOp && op == "execute_tool" && hasTool && tool == "read_note" &&
 			hasCallID && hasDec && dec == "ALLOW" && hasTaint && hasOverhead {
 			foundRequiredAttrs = true
@@ -781,7 +781,7 @@ func TestM3_TC11_OtelCollectorDownNonBlockingAndRecovery(t *testing.T) {
 		}
 	}
 	if !foundRequiredAttrs {
-		t.Fatalf("exported OTLP spans missing required GenAI/MCP-Guard attributes; captured=%+v", spans)
+		t.Fatalf("exported OTLP spans missing required GenAI/WardCage attributes; captured=%+v", spans)
 	}
 
 	// Drain Daemon and verify ALL 1,005 audit rows persisted & hash-chain verified.
@@ -1616,24 +1616,24 @@ func TestM3_TC16_Classifier150msTimeoutAndErrorCodes(t *testing.T) {
 		}
 		mBytes, _ := io.ReadAll(mResp.Body)
 		_ = mResp.Body.Close()
-		ctVal, ok := parsePromMetricValue(t, string(mBytes), "mcp_guard_classifier_timeouts_total")
+		ctVal, ok := parsePromMetricValue(t, string(mBytes), "wardcage_classifier_timeouts_total")
 		if !ok || ctVal < 2 {
-			t.Fatalf("expected mcp_guard_classifier_timeouts_total >= 2, got ok=%v val=%d\n%s", ok, ctVal, string(mBytes))
+			t.Fatalf("expected wardcage_classifier_timeouts_total >= 2, got ok=%v val=%d\n%s", ok, ctVal, string(mBytes))
 		}
 
 		spans := collector.WaitForSpans(t, 2, 5*time.Second)
 		var foundTimeoutSpan bool
 		for _, sp := range spans {
 			tool, _ := sp.AttrString("gen_ai.tool.name")
-			dec, _ := sp.AttrString("mcp.guard.decision")
-			ctBool, hasCT := sp.AttrBool("mcp.guard.classifier_timeout")
+			dec, _ := sp.AttrString("wardcage.decision")
+			ctBool, hasCT := sp.AttrBool("wardcage.classifier_timeout")
 			if tool == "read_note" && dec == "CLASSIFIER_TIMEOUT" && hasCT && ctBool {
 				foundTimeoutSpan = true
 				break
 			}
 		}
 		if !foundTimeoutSpan {
-			t.Fatalf("expected OTel span with mcp.guard.classifier_timeout=true for read_note, got %+v", spans)
+			t.Fatalf("expected OTel span with wardcage.classifier_timeout=true for read_note, got %+v", spans)
 		}
 
 		if err := d.Close(); err != nil {

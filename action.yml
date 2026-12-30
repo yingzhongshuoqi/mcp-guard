@@ -1,4 +1,4 @@
-name: 'MCP-Guard Scan'
+name: 'WardCage Scan'
 description: 'Audit MCP client and workspace configurations (7 clients + Lethal Trifecta) and emit OASIS SARIF 2.1.0 for GitHub Code Scanning.'
 branding:
   icon: 'shield'
@@ -6,13 +6,13 @@ branding:
 
 inputs:
   version:
-    description: "mcp-guard version to run: release tag (e.g. 'v0.2.0'), 'latest', or 'source' (builds from the action repository)"
+    description: "wardcage version to run: release tag (e.g. 'v0.3.0'), 'latest', or 'source' (builds from the action repository)"
     required: false
     default: 'latest'
   sarif-file:
     description: 'Output path for the generated OASIS SARIF 2.1.0 report'
     required: false
-    default: 'mcp-guard.sarif'
+    default: 'wardcage.sarif'
   fail-on:
     description: 'Minimum finding severity to fail the step: none, low, medium, high, or critical'
     required: false
@@ -37,7 +37,7 @@ outputs:
 runs:
   using: 'composite'
   steps:
-    - name: Install or build mcp-guard
+    - name: Install or build wardcage
       id: install
       shell: bash
       env:
@@ -46,9 +46,9 @@ runs:
       run: |
         set -euo pipefail
 
-        REPO="yingzhongshuoqi/mcp-guard"
-        BIN_NAME="mcp-guard"
-        BIN_DIR="${RUNNER_TEMP}/mcp-guard-bin"
+        REPO="yingzhongshuoqi/wardcage"
+        BIN_NAME="wardcage"
+        BIN_DIR="${RUNNER_TEMP}/wardcage-bin"
         mkdir -p "${BIN_DIR}"
 
         EXT=""
@@ -87,10 +87,10 @@ runs:
         TARGET_BIN="${BIN_DIR}/${BIN_NAME}${EXT}"
 
         if [ "${INPUT_VERSION}" = "source" ]; then
-          echo "Building mcp-guard from action source (${GITHUB_ACTION_PATH})..."
+          echo "Building wardcage from action source (${GITHUB_ACTION_PATH})..."
           (
             cd "${GITHUB_ACTION_PATH}"
-            CGO_ENABLED=0 go build -trimpath -o "${TARGET_BIN}" ./cmd/mcp-guard
+            CGO_ENABLED=0 go build -trimpath -o "${TARGET_BIN}" ./cmd/wardcage
           )
         else
           TAG="${INPUT_VERSION}"
@@ -207,7 +207,7 @@ runs:
         echo "${BIN_DIR}" >> "${GITHUB_PATH}"
         echo "bin-path=${TARGET_BIN}" >> "${GITHUB_OUTPUT}"
 
-    - name: Run mcp-guard SARIF scan
+    - name: Run wardcage SARIF scan
       id: scan
       shell: bash
       env:

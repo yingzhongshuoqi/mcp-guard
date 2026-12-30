@@ -1,15 +1,15 @@
 version: 2
 
-project_name: mcp-guard
+project_name: wardcage
 
 before:
   hooks:
     - go vet ./...
 
 builds:
-  - id: mcp-guard
-    main: ./cmd/mcp-guard
-    binary: mcp-guard
+  - id: wardcage
+    main: ./cmd/wardcage
+    binary: wardcage
     env:
       - CGO_ENABLED=0
     goos:
@@ -27,7 +27,7 @@ builds:
 archives:
   - id: archive
     ids:
-      - mcp-guard
+      - wardcage
     formats:
       - tar.gz
     format_overrides:
@@ -37,12 +37,14 @@ archives:
     name_template: "{{ .ProjectName }}_v{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - README.md
+      - README_EN.md
       - LICENSE
+      - SECURITY.md
       - src: examples/*
         dst: examples
   - id: binary
     ids:
-      - mcp-guard
+      - wardcage
     formats:
       - binary
     name_template: "{{ .ProjectName }}_v{{ .Version }}_{{ .Os }}_{{ .Arch }}"
@@ -65,12 +67,12 @@ changelog:
 release:
   github:
     owner: yingzhongshuoqi
-    name: mcp-guard
+    name: wardcage
   draft: false
   prerelease: auto
 
 brews:
-  - name: mcp-guard
+  - name: wardcage
     ids:
       - archive
     repository:
@@ -79,17 +81,18 @@ brews:
       branch: main
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Formula
-    homepage: "https://github.com/yingzhongshuoqi/mcp-guard"
+    homepage: "https://github.com/yingzhongshuoqi/wardcage"
     description: "Zero-trust local MCP security gateway and policy control plane for AI coding agents"
     license: "Apache-2.0"
     skip_upload: "{{ if not .Env.HOMEBREW_TAP_TOKEN }}true{{ end }}"
     install: |
-      bin.install "mcp-guard"
+      bin.install "wardcage"
+      bin.install_symlink "wardcage" => "mcp-guard"
     test: |
-      assert_match "mcp-guard", shell_output("#{bin}/mcp-guard --version")
+      assert_match "wardcage", shell_output("#{bin}/wardcage --version")
 
 scoops:
-  - name: mcp-guard
+  - name: wardcage
     ids:
       - archive
     repository:
@@ -98,7 +101,7 @@ scoops:
       branch: main
       token: "{{ .Env.SCOOP_BUCKET_TOKEN }}"
     directory: bucket
-    homepage: "https://github.com/yingzhongshuoqi/mcp-guard"
+    homepage: "https://github.com/yingzhongshuoqi/wardcage"
     description: "Zero-trust local MCP security gateway and policy control plane for AI coding agents"
     license: "Apache-2.0"
     skip_upload: "{{ if not .Env.SCOOP_BUCKET_TOKEN }}true{{ end }}"

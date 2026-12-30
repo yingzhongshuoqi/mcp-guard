@@ -21,15 +21,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/taint"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/taint"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 	_ "modernc.org/sqlite"
 )
 
@@ -1034,10 +1034,10 @@ func TestM3Challenger_AuditTamperAndFloatDriftBoundaries(t *testing.T) {
 
 // Static AST audit across the entire repository:
 //  1) Every exec.Command / exec.CommandContext outside internal/sandbox, internal/ipc,
-//     internal/dockersandbox, cmd/mcp-guard (which have OS-specific helpers) or inside *_test.go
+//     internal/dockersandbox, cmd/wardcage (which have OS-specific helpers) or inside *_test.go
 //     applies ConfigureNoWindowCmd / configureNoWindow* / configureDetachedCmd / applyNoWindow
-//     (and specifically verify cmd/mcp-guard/main.go openURLInBrowser calls configureNoWindowCmd).
-//  2) Zero os.UserHomeDir() / ~/.mcp-guard leaks in *_test.go without isolation.
+//     (and specifically verify cmd/wardcage/main.go openURLInBrowser calls configureNoWindowCmd).
+//  2) Zero os.UserHomeDir() / ~/.wardcage / ~/.mcp-guard leaks in *_test.go without isolation.
 func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 	root, err := testutil.FindRepoRoot()
 	if err != nil {
@@ -1130,7 +1130,7 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 			if len(ce.Args) > 0 {
 				if lit, ok := ce.Args[0].(*ast.BasicLit); ok {
 					unq := strings.Trim(lit.Value, `"`)
-					if unq == "HOME" || unq == "USERPROFILE" || unq == "MCP_GUARD_STATE_DIR" {
+					if unq == "HOME" || unq == "USERPROFILE" || unq == "WARDCAGE_STATE_DIR" || unq == "MCP_GUARD_STATE_DIR" {
 						hasSetenv = true
 						return false
 					}
@@ -1141,6 +1141,7 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 		return hasSetenv
 	}
 
+	dotWardCageDir := "." + "wardcage"
 	dotMCPGuardDir := "." + "mcp-guard"
 	fset := token.NewFileSet()
 	foundOpenURLInBrowser := false
@@ -1172,7 +1173,7 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 		inOSSpecificPkg := strings.HasPrefix(relSlash, "internal/sandbox/") ||
 			strings.HasPrefix(relSlash, "internal/ipc/") ||
 			strings.HasPrefix(relSlash, "internal/dockersandbox/") ||
-			strings.HasPrefix(relSlash, "cmd/mcp-guard/")
+			strings.HasPrefix(relSlash, "cmd/wardcage/")
 
 		fileAST, perr := parser.ParseFile(fset, p, nil, 0)
 		if perr != nil {
@@ -1186,14 +1187,14 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 				continue
 			}
 
-			if relSlash == "cmd/mcp-guard/main.go" && fd.Name.Name == "openURLInBrowser" {
+			if relSlash == "cmd/wardcage/main.go" && fd.Name.Name == "openURLInBrowser" {
 				foundOpenURLInBrowser = true
 				openURLHasNoWindow = fnHasNoWindowConfig(fd.Body)
 			}
 
 			var execCmdLines []int
 			var userHomeLines []int
-			var dotMcpGuardLines []int
+			var dotStateDirLines []int
 
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
 				switch node := n.(type) {
@@ -1205,8 +1206,8 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 						userHomeLines = append(userHomeLines, fset.Position(node.Pos()).Line)
 					}
 				case *ast.BasicLit:
-					if isTestFile && strings.Contains(node.Value, dotMCPGuardDir) {
-						dotMcpGuardLines = append(dotMcpGuardLines, fset.Position(node.Pos()).Line)
+					if isTestFile && (strings.Contains(node.Value, dotWardCageDir) || strings.Contains(node.Value, dotMCPGuardDir)) {
+						dotStateDirLines = append(dotStateDirLines, fset.Position(node.Pos()).Line)
 					}
 				}
 				return true
@@ -1228,10 +1229,10 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 				}
 			}
 
-			if isTestFile && len(dotMcpGuardLines) > 0 {
+			if isTestFile && len(dotStateDirLines) > 0 {
 				// Allowed when comparing against a fake/temp HOME or testing default string literals in config_test.go.
 				if relSlash != "internal/config/config_test.go" && !fnHasHomeIsolation(fd.Body) {
-					t.Errorf("%s:%v (%s): unisolated %s reference in test", relSlash, dotMcpGuardLines, fd.Name.Name, dotMCPGuardDir)
+					t.Errorf("%s:%v (%s): unisolated %s/%s reference in test", relSlash, dotStateDirLines, fd.Name.Name, dotWardCageDir, dotMCPGuardDir)
 				}
 			}
 		}
@@ -1243,7 +1244,7 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 	}
 
 	if !foundOpenURLInBrowser || !openURLHasNoWindow {
-		t.Fatalf("cmd/mcp-guard/main.go openURLInBrowser must exist and invoke configureNoWindowCmd (found=%v hasNoWindow=%v)", foundOpenURLInBrowser, openURLHasNoWindow)
+		t.Fatalf("cmd/wardcage/main.go openURLInBrowser must exist and invoke configureNoWindowCmd (found=%v hasNoWindow=%v)", foundOpenURLInBrowser, openURLHasNoWindow)
 	}
 
 	// Verify internal/ipc/launcher.go EnsureDaemon applies configureDetachedCmd too.

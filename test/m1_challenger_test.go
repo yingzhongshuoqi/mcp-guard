@@ -21,14 +21,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/scanner"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 )
 
 // ============================================================================
@@ -380,7 +380,7 @@ func TestChallenger_StaticPoisoningAndNamespaceProbes(t *testing.T) {
 		initSession := func(srvName, sessKey string) string {
 			hdr := map[string]string{}
 			if sessKey != "" {
-				hdr["X-MCP-Guard-Session-Key"] = sessKey
+				hdr["X-WardCage-Session-Key"] = sessKey
 			}
 			resp, body := httpJSON(t, "POST", ts.URL+"/mcp/"+srvName, hdr, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
 			if resp.StatusCode != 200 {
@@ -977,7 +977,7 @@ func TestChallenger_PolicyEngineAndRedactionProbes(t *testing.T) {
 }
 
 // ============================================================================
-// Area 5: mcp-guard scan & trust Probes
+// Area 5: wardcage scan & trust Probes
 // ============================================================================
 
 func TestChallenger_ScanTOMLEdgeCasesAndTrustOffline(t *testing.T) {

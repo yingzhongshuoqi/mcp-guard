@@ -19,18 +19,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 )
 
 const (
-	envAccHelper       = "MCP_GUARD_M0_ACC_HELPER"
-	envAccStateDir     = "MCP_GUARD_M0_ACC_STATE_DIR"
-	envAccBinPath      = "MCP_GUARD_M0_ACC_BIN_PATH"
-	envAccResultPrefix = "MCP_GUARD_M0_ACC_RESULT_PREFIX"
+	envAccHelper       = "WARDCAGE_M0_ACC_HELPER"
+	envAccStateDir     = "WARDCAGE_M0_ACC_STATE_DIR"
+	envAccBinPath      = "WARDCAGE_M0_ACC_BIN_PATH"
+	envAccResultPrefix = "WARDCAGE_M0_ACC_RESULT_PREFIX"
 )
 
 func TestMain(m *testing.M) {
@@ -42,7 +42,7 @@ func TestMain(m *testing.M) {
 
 // runUIProbeChild runs as a wrapped MCP STDIO server. Once it receives `initialize`
 // (guaranteeing `wrap` has already registered this child PID in daemon's managed_pid_tree),
-// it tests both direct IPC GetUILaunchURL from the child PID and spawning `mcp-guard ui`
+// it tests both direct IPC GetUILaunchURL from the child PID and spawning `wardcage ui`
 // as a grandchild process.
 func runUIProbeChild() int {
 	stateDir := os.Getenv(envAccStateDir)
@@ -72,7 +72,7 @@ func runUIProbeChild() int {
 				}
 				cancel()
 
-				// 2. Descendant (grandchild) CLI `mcp-guard ui` probe.
+				// 2. Descendant (grandchild) CLI `wardcage ui` probe.
 				cmd := exec.Command(binPath, "ui", "--state-dir", stateDir)
 				testutil.ConfigureNoWindowCmd(cmd)
 				var outBuf, errBuf bytes.Buffer
@@ -410,7 +410,7 @@ servers:
 		seenSIDs[sid] = struct{}{}
 	}
 
-	// 5. Unified session_id across ?session_key=, X-MCP-Guard-Session-Key, and STDIO --session-key.
+	// 5. Unified session_id across ?session_key=, X-WardCage-Session-Key, and STDIO --session-key.
 	stdioDerived, err := proxy.DeriveCurrentSessionID("unified-agent-key-01", t.TempDir())
 	if err != nil {
 		t.Fatalf("DeriveCurrentSessionID: %v", err)
@@ -444,11 +444,11 @@ servers:
 		t.Fatalf("query ?session_key= session_id mismatch: got %q, want %q", gotQSessionID, stdioDerived)
 	}
 
-	rH, _ := postJSON(t, hSrv.URL+"/mcp/srv", map[string]string{"X-MCP-Guard-Session-Key": "unified-agent-key-01"}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	rH, _ := postJSON(t, hSrv.URL+"/mcp/srv", map[string]string{"X-WardCage-Session-Key": "unified-agent-key-01"}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
 	hMcpSID := rH.Header.Get("Mcp-Session-Id")
 	gotHSessionID, _, okH := handler.GetSessionInfo(hMcpSID)
 	if !okH || gotHSessionID != stdioDerived {
-		t.Fatalf("X-MCP-Guard-Session-Key session_id mismatch: got %q, want %q", gotHSessionID, stdioDerived)
+		t.Fatalf("X-WardCage-Session-Key session_id mismatch: got %q, want %q", gotHSessionID, stdioDerived)
 	}
 
 	// 6. Origin -> 403, missing Bearer / ?token= -> 401, non-JSON POST /api/v1/* -> 415.
@@ -799,18 +799,18 @@ daemon:
 	}
 
 	// 7. get_ui_launch_url PID-tree gate:
-	//    - Unrelated caller (`mcp-guard ui`) succeeds.
-	//    - Managed child PID & descendant (`mcp-guard ui` spawned by child) are rejected with permission_denied.
+	//    - Unrelated caller (`wardcage ui`) succeeds.
+	//    - Managed child PID & descendant (`wardcage ui` spawned by child) are rejected with permission_denied.
 	uiCmd := exec.Command(binPath, "ui", "--state-dir", stateDir)
 	testutil.ConfigureNoWindowCmd(uiCmd)
 	var uiOut, uiErr bytes.Buffer
 	uiCmd.Stdout = &uiOut
 	uiCmd.Stderr = &uiErr
 	if err := uiCmd.Run(); err != nil {
-		t.Fatalf("unrelated `mcp-guard ui` failed: %v (%s)", err, uiErr.String())
+		t.Fatalf("unrelated `wardcage ui` failed: %v (%s)", err, uiErr.String())
 	}
 	if !strings.HasPrefix(strings.TrimSpace(uiOut.String()), baseURL+"/#token=") {
-		t.Fatalf("unexpected `mcp-guard ui` output: %q", uiOut.String())
+		t.Fatalf("unexpected `wardcage ui` output: %q", uiOut.String())
 	}
 
 	testExe, err := os.Executable()
@@ -850,7 +850,7 @@ daemon:
 		t.Fatalf("read grandchild probe result: %v", err)
 	}
 	if !strings.Contains(string(grandProbe), "permission_denied") || strings.Contains(string(grandProbe), "#token=") {
-		t.Fatalf("expected descendant `mcp-guard ui` to be denied without token, got %q", string(grandProbe))
+		t.Fatalf("expected descendant `wardcage ui` to be denied without token, got %q", string(grandProbe))
 	}
 }
 
@@ -1163,7 +1163,7 @@ func TestM0_ConcurrentWrapSingletonDaemonAndKillBroadcast(t *testing.T) {
 	}
 	raceCfgPath := testutil.WriteYAMLConfig(t, cfgBuilder.String())
 
-	// Launch N concurrent `mcp-guard wrap` processes racing on control.lock to auto-launch daemon.
+	// Launch N concurrent `wardcage wrap` processes racing on control.lock to auto-launch daemon.
 	sessions := make([]*testutil.WrapSession, nWraps)
 	var startWG sync.WaitGroup
 	startGate := make(chan struct{})
@@ -1233,7 +1233,7 @@ func TestM0_ConcurrentWrapSingletonDaemonAndKillBroadcast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read daemon.log: %v", err)
 	}
-	daemonStarts := strings.Count(string(logBytes), "mcp-guard daemon listening")
+	daemonStarts := strings.Count(string(logBytes), "wardcage daemon listening")
 	if daemonStarts != 1 {
 		t.Fatalf("expected exactly 1 singleton daemon start in daemon.log, got %d:\n%s", daemonStarts, string(logBytes))
 	}
@@ -1267,14 +1267,14 @@ func TestM0_ConcurrentWrapSingletonDaemonAndKillBroadcast(t *testing.T) {
 		}(c)
 	}
 
-	// Retrieve UI launch token from unrelated caller (`mcp-guard ui`) and trigger POST /api/v1/kill.
+	// Retrieve UI launch token from unrelated caller (`wardcage ui`) and trigger POST /api/v1/kill.
 	uiCmd := exec.Command(binPath, "ui", "--state-dir", stateDir)
 	testutil.ConfigureNoWindowCmd(uiCmd)
 	var uiOut, uiErr bytes.Buffer
 	uiCmd.Stdout = &uiOut
 	uiCmd.Stderr = &uiErr
 	if err := uiCmd.Run(); err != nil {
-		t.Fatalf("mcp-guard ui failed: %v (%s)", err, uiErr.String())
+		t.Fatalf("wardcage ui failed: %v (%s)", err, uiErr.String())
 	}
 	baseURL, token := testutil.ExtractTokenFromLaunchURL(t, strings.TrimSpace(uiOut.String()))
 
@@ -1411,13 +1411,13 @@ func TestM0_CLIKillSubcommandTiming(t *testing.T) {
 	killCmd.Stdout = &kOut
 	killCmd.Stderr = &kErr
 	if err := killCmd.Run(); err != nil {
-		t.Fatalf("mcp-guard kill failed: %v (%s)", err, kErr.String())
+		t.Fatalf("wardcage kill failed: %v (%s)", err, kErr.String())
 	}
 
 	<-dead1
 	<-dead2
 	killElapsed := time.Since(killStart)
-	t.Logf("`mcp-guard kill` terminated child+grandchild tree in %s", killElapsed)
+	t.Logf("`wardcage kill` terminated child+grandchild tree in %s", killElapsed)
 
 	var kRes struct {
 		Status          string `json:"status"`

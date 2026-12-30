@@ -1,4 +1,4 @@
-# MCP-Guard 远程 Streamable HTTP 示例：GitHub MCP Server
+# WardCage 远程 Streamable HTTP 示例：GitHub MCP Server
 # 适用场景：代理远程 GitHub MCP Server，防范间接提示词注入（Indirect Prompt Injection）、
 #           Toxic Agent Flow 跨工具数据外泄、DNS 重绑定 SSRF 与密钥回显泄漏。
 #
@@ -13,8 +13,8 @@
 #      若需由网关托管 PAT，可取消下方 optional PAT 注释并导出宿主环境变量 GITHUB_TOKEN。
 #
 # 使用方式：
-#   1. 启动控制面或独立代理：`mcp-guard daemon --config ./examples/github-streamable-http.yaml`
-#      （或 `mcp-guard proxy --config ./examples/github-streamable-http.yaml --listen 127.0.0.1:8788`）。
+#   1. 启动控制面或独立代理：`wardcage daemon --config ./examples/github-streamable-http.yaml`
+#      （或 `wardcage proxy --config ./examples/github-streamable-http.yaml --listen 127.0.0.1:8788`）。
 #   2. 将客户端 Streamable HTTP URL 指向 `http://127.0.0.1:8787/mcp/github`。
 #   3. （可选 PAT 模式）若不使用 OAuth 401，请取消下方注释并在终端导出 `GITHUB_TOKEN`。
 
@@ -46,7 +46,7 @@ security:
       - "external_write"
 
 observability:
-  sqlite_path: "~/.mcp-guard/ledger.db"
+  sqlite_path: "~/.wardcage/ledger.db"
   sqlite_synchronous: "NORMAL"
   audit_low_risk_flush_ms: 10
 

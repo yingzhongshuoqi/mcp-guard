@@ -1,16 +1,16 @@
-# MCP-Guard 新手平滑上手示例：「先观察，再收敛」（Observe-and-Converge）
-# 适用场景：刚接触 MCP-Guard，还不确定日常工作流具体会调用哪些工具，希望先低摩擦跑起来，
+# WardCage 新手平滑上手示例：「先观察，再收敛」（Observe-and-Converge）
+# 适用场景：刚接触 WardCage，还不确定日常工作流具体会调用哪些工具，希望先低摩擦跑起来，
 #           同时保留完整的路径边界、环境变量剥离、密钥脱敏、污点隔离、写操作 HITL 与防篡改审计。
 #
 # ==============================================================================
 # 四步平滑收敛路线（推荐在运行 1–3 天后完成收敛）：
-#   Step 1 [体检现状]：运行 `mcp-guard scan` 查看本机已有 MCP 客户端配置的风险点。
+#   Step 1 [体检现状]：运行 `wardcage scan` 查看本机已有 MCP 客户端配置的风险点。
 #   Step 2 [观察运行]：使用本模板（trust_on_first_use: true）启动，首次见到的工具会自动钉扎，
 #                      后续若上游篡改工具定义仍会被 JCS 钉扎立即阻断（-32010 DRIFT_BLOCKED）。
-#   Step 3 [复盘审计]：打开 `mcp-guard ui --open` 查看已钉扎工具列表，并运行
-#                      `mcp-guard audit verify --db ~/.mcp-guard/ledger.db` 核验调用记录。
+#   Step 3 [复盘审计]：打开 `wardcage ui --open` 查看已钉扎工具列表，并运行
+#                      `wardcage audit verify --db ~/.wardcage/ledger.db` 核验调用记录。
 #   Step 4 [收紧到零信任]：
-#          a) 将下方所有 `trust_on_first_use: true` 改为 `false`（新增工具必须显式 `mcp-guard trust <server_id>`）；
+#          a) 将下方所有 `trust_on_first_use: true` 改为 `false`（新增工具必须显式 `wardcage trust <server_id>`）；
 #          b) 从 `allow_tools` 中删除实际未用到的工具，最小化授权面；
 #          c) 为关键写工具补充 `cel_condition`，并对不可信黑盒 Server 启用 `sandbox.mode: "docker"`。
 # ==============================================================================
@@ -47,7 +47,7 @@ security:
 
 observability:
   # 全量调用写入 SHA-256 哈希链审计账本，便于观察期结束后复盘并收敛白名单
-  sqlite_path: "~/.mcp-guard/ledger.db"
+  sqlite_path: "~/.wardcage/ledger.db"
   sqlite_synchronous: "NORMAL"
   audit_low_risk_flush_ms: 10
 
@@ -55,7 +55,7 @@ servers:
   filesystem:
     transport: "stdio"
     # [观察期配置] 首次自动钉扎工具指纹以减少冷启动阻断；
-    # 完成观察后请改为 false，改用 `mcp-guard trust filesystem` 显式审批新工具！
+    # 完成观察后请改为 false，改用 `wardcage trust filesystem` 显式审批新工具！
     trust_on_first_use: true
     timeout_ms: 5000
     reverse_requests:
@@ -108,7 +108,7 @@ servers:
 
   git:
     transport: "stdio"
-    # [观察期配置] 观察完成后请改为 false，并执行 `mcp-guard trust git`
+    # [观察期配置] 观察完成后请改为 false，并执行 `wardcage trust git`
     trust_on_first_use: true
     timeout_ms: 8000
     reverse_requests:

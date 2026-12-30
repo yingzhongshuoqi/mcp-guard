@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="yingzhongshuoqi/mcp-guard"
-BIN_NAME="mcp-guard"
-INSTALL_DIR="${MCP_GUARD_INSTALL_DIR:-${HOME}/.local/bin}"
-VERSION="${MCP_GUARD_VERSION:-}"
+REPO="yingzhongshuoqi/wardcage"
+BIN_NAME="wardcage"
+INSTALL_DIR="${WARDCAGE_INSTALL_DIR:-${MCP_GUARD_INSTALL_DIR:-${HOME}/.local/bin}}"
+VERSION="${WARDCAGE_VERSION:-${MCP_GUARD_VERSION:-}}"
+LEGACY_SHIM="${WARDCAGE_LEGACY_SHIM:-0}"
 
 die() {
   printf 'error: %s\n' "$*" >&2
@@ -13,6 +14,35 @@ die() {
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: install.sh [--legacy-shim] [--help]
+
+Environment variables:
+  WARDCAGE_INSTALL_DIR   Install directory (default: ~/.local/bin; falls back to MCP_GUARD_INSTALL_DIR)
+  WARDCAGE_VERSION       Release tag to install (default: latest; falls back to MCP_GUARD_VERSION)
+  WARDCAGE_LEGACY_SHIM   Set to 1 to also create a deprecated mcp-guard -> wardcage symlink
+EOF
+}
+
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --legacy-shim)
+        LEGACY_SHIM=1
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "unknown argument: $1 (use --help for usage)"
+        ;;
+    esac
+    shift
+  done
 }
 
 detect_os() {
@@ -90,6 +120,8 @@ lookup_checksum() {
 }
 
 main() {
+  parse_args "$@"
+
   need_cmd curl
   need_cmd mktemp
   need_cmd chmod
@@ -168,6 +200,11 @@ main() {
 
   printf '==> Installed %s to %s/%s\n' "$BIN_NAME" "$INSTALL_DIR" "$BIN_NAME"
 
+  if [ "$LEGACY_SHIM" = "1" ] || [ "$LEGACY_SHIM" = "true" ]; then
+    ln -sf "${BIN_NAME}" "${INSTALL_DIR}/mcp-guard"
+    printf '==> Created legacy compatibility symlink: %s/mcp-guard -> %s\n' "$INSTALL_DIR" "$BIN_NAME"
+  fi
+
   case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
@@ -175,6 +212,13 @@ main() {
       printf '  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
       ;;
   esac
+
+  printf '\nCompatibility note:\n'
+  printf '  WardCage (wardcage) is the new name for MCP-Guard.\n'
+  printf '  Existing mcp-guard.yaml, ~/.mcp-guard, and MCP_GUARD_* env vars remain supported for 2 minor versions.\n'
+  if [ "$LEGACY_SHIM" != "1" ] && [ "$LEGACY_SHIM" != "true" ]; then
+    printf '  Need a temporary "mcp-guard" command alias? Re-run with --legacy-shim (or WARDCAGE_LEGACY_SHIM=1).\n'
+  fi
 
   printf '\nNext steps:\n'
   printf '  %s --version\n' "${INSTALL_DIR}/${BIN_NAME}"

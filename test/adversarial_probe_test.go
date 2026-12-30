@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 )
 
 func TestAdversarial_JSONGuardAndFraming(t *testing.T) {
@@ -614,7 +614,7 @@ func TestAdversarial_StateMachineAndInflightKillRace(t *testing.T) {
 	close(gate)
 	wg.Wait()
 
-	// Trigger `mcp-guard kill`
+	// Trigger `wardcage kill`
 	killCmd := exec.Command(binPath, "kill", "--state-dir", stateDir)
 	testutil.ConfigureNoWindowCmd(killCmd)
 	if out, kerr := killCmd.CombinedOutput(); kerr != nil {

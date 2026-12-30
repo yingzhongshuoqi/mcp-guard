@@ -1,12 +1,12 @@
-# MCP-Guard 最小零信任示例：本地 Filesystem MCP Server
-# 适用场景：首次体验 MCP-Guard，将本地文件系统 MCP Server 限制在单一工作区目录内，
+# WardCage 最小零信任示例：本地 Filesystem MCP Server
+# 适用场景：首次体验 WardCage，将本地文件系统 MCP Server 限制在单一工作区目录内，
 #           读操作默认放行，写操作强制经由本地 Web 控制台人工审批（HITL）。
 #
 # 使用步骤：
 #   1. 将下方所有 "/path/to/workspace" 替换为你的实际项目目录（Windows 可用 "D:/workspace/my-app"）。
-#   2. 启动控制面守护进程：mcp-guard daemon --config ./examples/filesystem-quickstart.yaml
-#   3. 在 Claude Code / Cursor / Codex 中通过 `mcp-guard wrap --server-id filesystem --config ... -- npx -y @modelcontextprotocol/server-filesystem <目录>` 接入。
-#   4. 首次调用前执行 `mcp-guard trust filesystem` 锁定工具指纹（防 Rug Pull 漂移）。
+#   2. 启动控制面守护进程：wardcage daemon --config ./examples/filesystem-quickstart.yaml
+#   3. 在 Claude Code / Cursor / Codex 中通过 `wardcage wrap --server-id filesystem --config ... -- npx -y @modelcontextprotocol/server-filesystem <目录>` 接入。
+#   4. 首次调用前执行 `wardcage trust filesystem` 锁定工具指纹（防 Rug Pull 漂移）。
 
 version: 1
 
@@ -15,7 +15,7 @@ daemon:
   listen: "127.0.0.1:8787"
   # 严格要求控制面在线（Fail-Closed），控制面不可用时拒绝工具调用
   strict_daemon: true
-  # 默认不将访问令牌写入明文文件，通过 `mcp-guard ui` 获取内存态 #token URL
+  # 默认不将访问令牌写入明文文件，通过 `wardcage ui` 获取内存态 #token URL
   write_token_file: false
   # HITL 人工审批超时时间（秒），超时自动拒绝并返回 -32013
   hitl_timeout_sec: 60
@@ -40,14 +40,14 @@ security:
 
 observability:
   # 本地防篡改 SHA-256 哈希链审计账本（SQLite WAL）
-  sqlite_path: "~/.mcp-guard/ledger.db"
+  sqlite_path: "~/.wardcage/ledger.db"
   sqlite_synchronous: "NORMAL"   # 高合规零丢尾场景可改为 "FULL"
   audit_low_risk_flush_ms: 10
 
 servers:
   filesystem:
     transport: "stdio"
-    # 关闭首次自动信任：新增工具默认 PENDING_TRUST，需人工执行 `mcp-guard trust filesystem` 放行
+    # 关闭首次自动信任：新增工具默认 PENDING_TRUST，需人工执行 `wardcage trust filesystem` 放行
     trust_on_first_use: false
     timeout_ms: 5000
     # 默认拒绝上游 Server 反向发起的采样与交互请求

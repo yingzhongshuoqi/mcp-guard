@@ -22,16 +22,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/dockersandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/proxy"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/sandbox"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/store"
-	"github.com/yingzhongshuoqi/mcp-guard/internal/testutil"
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/dockersandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
+	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
+	"github.com/yingzhongshuoqi/wardcage/internal/store"
+	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 )
 
 func canonicalTempDir(t testing.TB) string {
@@ -1300,7 +1300,8 @@ func TestM2_Acceptance_TC15_Docker(t *testing.T) {
 			t.Skipf("docker daemon runs %q containers; hardened Layer 3 live test requires a Linux container engine", osType)
 		}
 
-		image := strings.TrimSpace(os.Getenv("MCP_GUARD_TEST_DOCKER_IMAGE"))
+		rawImage, _ := protocol.GetenvCompat("WARDCAGE_TEST_DOCKER_IMAGE", "MCP_GUARD_TEST_DOCKER_IMAGE")
+		image := strings.TrimSpace(rawImage)
 		if image == "" {
 			image = dockersandbox.DefaultImage
 		}
