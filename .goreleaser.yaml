@@ -1,0 +1,104 @@
+version: 2
+
+project_name: mcp-guard
+
+before:
+  hooks:
+    - go vet ./...
+
+builds:
+  - id: mcp-guard
+    main: ./cmd/mcp-guard
+    binary: mcp-guard
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: archive
+    ids:
+      - mcp-guard
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_v{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+      - src: examples/*
+        dst: examples
+  - id: binary
+    ids:
+      - mcp-guard
+    formats:
+      - binary
+    name_template: "{{ .ProjectName }}_v{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "SHA256SUMS.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  github:
+    owner: yingzhongshuoqi
+    name: mcp-guard
+  draft: false
+  prerelease: auto
+
+brews:
+  - name: mcp-guard
+    ids:
+      - archive
+    repository:
+      owner: yingzhongshuoqi
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Formula
+    homepage: "https://github.com/yingzhongshuoqi/mcp-guard"
+    description: "Zero-trust local MCP security gateway and policy control plane for AI coding agents"
+    license: "Apache-2.0"
+    skip_upload: "{{ if not .Env.HOMEBREW_TAP_TOKEN }}true{{ end }}"
+    install: |
+      bin.install "mcp-guard"
+    test: |
+      assert_match "mcp-guard", shell_output("#{bin}/mcp-guard --version")
+
+scoops:
+  - name: mcp-guard
+    ids:
+      - archive
+    repository:
+      owner: yingzhongshuoqi
+      name: scoop-bucket
+      branch: main
+      token: "{{ .Env.SCOOP_BUCKET_TOKEN }}"
+    directory: bucket
+    homepage: "https://github.com/yingzhongshuoqi/mcp-guard"
+    description: "Zero-trust local MCP security gateway and policy control plane for AI coding agents"
+    license: "Apache-2.0"
+    skip_upload: "{{ if not .Env.SCOOP_BUCKET_TOKEN }}true{{ end }}"

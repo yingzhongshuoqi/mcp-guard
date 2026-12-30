@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: yingzhongshuoqi.MCPGuard
+PackageVersion: 0.1.0
+InstallerType: portable
+Commands:
+  - mcp-guard
+ReleaseDate: 2026-12-30
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/yingzhongshuoqi/mcp-guard/releases/download/v0.1.0/mcp-guard_v0.1.0_windows_amd64.exe
+    InstallerSha256: A421BDE0A3EC4C38D9B9281DE5F7EA4B577C04F0247EF0F103A4DF29CF94044D
+ManifestType: installer
+ManifestVersion: 1.6.0
