@@ -24,6 +24,8 @@ import (
 
 	"github.com/yingzhongshuoqi/mcp-guard/internal/config"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/daemon"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/i18n"
+	"github.com/yingzhongshuoqi/mcp-guard/internal/initgen"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/ipc"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/policy"
 	"github.com/yingzhongshuoqi/mcp-guard/internal/protocol"
@@ -35,7 +37,15 @@ import (
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
-var version = "0.1.0-m0"
+var version = "0.1.0"
+
+// Injectable hooks for Windows Explorer double-click UX (overridden only in unit tests).
+var (
+	detectExplorerDoubleClickFn = defaultDetectExplorerDoubleClick
+	openBrowserFn               = defaultOpenBrowserExplorer
+	waitEnterFn                 = defaultWaitEnter
+	ensureDoubleClickConsoleFn  = defaultEnsureDoubleClickConsole
+)
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -62,7 +72,11 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	}
 
 	if len(args) == 0 {
-		printTopLevelUsage(stderr)
+		lang, _ := i18n.Resolve("")
+		if detectExplorerDoubleClickFn() {
+			return runExplorerDoubleClick(ctx, lang, stdin, stdout, stderr)
+		}
+		printTopLevelUsage(stderr, lang)
 		return 2
 	}
 
@@ -74,15 +88,44 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return 0
 	}
 
-	cmd := args[0]
-	rest := args[1:]
+	globalLangFlag, filteredArgs, langErr := extractLeadingLangFlag(args)
+	if langErr != nil {
+		fmt.Fprintf(stderr, "mcp-guard: %v\n", langErr)
+		return 2
+	}
+	lang, err := i18n.Resolve(globalLangFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard: %v\n", err)
+		return 2
+	}
+
+	if len(filteredArgs) == 0 {
+		printTopLevelUsage(stderr, lang)
+		return 2
+	}
+
+	cmd := filteredArgs[0]
+	rest := filteredArgs[1:]
 
 	switch cmd {
 	case "help", "--help", "-h":
-		if cmd == "help" && len(rest) > 0 {
-			return runSubcommandHelp(rest[0], stdout, stderr)
+		helpLangFlag, helpRest, herr := extractHelpLangFlag(rest)
+		if herr != nil {
+			fmt.Fprintf(stderr, "mcp-guard help: %v\n", herr)
+			return 2
 		}
-		printTopLevelUsage(stdout)
+		if helpLangFlag != "" {
+			lang, err = i18n.Resolve(helpLangFlag)
+			if err != nil {
+				fmt.Fprintf(stderr, "mcp-guard help: %v\n", err)
+				return 2
+			}
+			globalLangFlag = helpLangFlag
+		}
+		if cmd == "help" && len(helpRest) > 0 {
+			return runSubcommandHelp(helpRest[0], lang, globalLangFlag, stdout, stderr)
+		}
+		printTopLevelUsage(stdout, lang)
 		return 0
 
 	case "version", "--version", "-v":
@@ -98,6 +141,9 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		}
 		fmt.Fprintf(stdout, "mcp-guard %s (%s %s/%s)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 		return 0
+
+	case "init":
+		return runInit(rest, globalLangFlag, stdout, stderr)
 
 	case "daemon":
 		return runDaemon(ctx, rest, stdout, stderr)
@@ -125,16 +171,63 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 
 	default:
 		fmt.Fprintf(stderr, "mcp-guard: unknown subcommand %q\n\n", cmd)
-		printTopLevelUsage(stderr)
+		printTopLevelUsage(stderr, lang)
 		return 2
 	}
 }
 
-func runSubcommandHelp(sub string, stdout, stderr io.Writer) int {
+func extractLeadingLangFlag(args []string) (langFlag string, rest []string, err error) {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch {
+		case a == "--lang" || a == "-lang":
+			if i+1 >= len(args) {
+				return "", nil, errors.New("flag needs an argument: --lang (supported: zh, en)")
+			}
+			langFlag = args[i+1]
+			i += 2
+		case strings.HasPrefix(a, "--lang="):
+			langFlag = strings.TrimPrefix(a, "--lang=")
+			i++
+		case strings.HasPrefix(a, "-lang="):
+			langFlag = strings.TrimPrefix(a, "-lang=")
+			i++
+		default:
+			return langFlag, args[i:], nil
+		}
+	}
+	return langFlag, nil, nil
+}
+
+func extractHelpLangFlag(args []string) (langFlag string, rest []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--lang" || a == "-lang":
+			if i+1 >= len(args) {
+				return "", nil, errors.New("flag needs an argument: --lang (supported: zh, en)")
+			}
+			langFlag = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--lang="):
+			langFlag = strings.TrimPrefix(a, "--lang=")
+		case strings.HasPrefix(a, "-lang="):
+			langFlag = strings.TrimPrefix(a, "-lang=")
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return langFlag, rest, nil
+}
+
+func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout, stderr io.Writer) int {
 	switch sub {
 	case "version":
 		fmt.Fprintln(stdout, "Usage: mcp-guard version")
 		return 0
+	case "init":
+		return runInit([]string{"--help"}, globalLangFlag, stdout, stderr)
 	case "daemon":
 		return runDaemon(context.Background(), []string{"--help"}, stdout, stderr)
 	case "wrap":
@@ -153,18 +246,46 @@ func runSubcommandHelp(sub string, stdout, stderr io.Writer) int {
 		return runAudit(context.Background(), []string{"--help"}, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "mcp-guard help: unknown subcommand %q\n\n", sub)
-		printTopLevelUsage(stderr)
+		printTopLevelUsage(stderr, lang)
 		return 2
 	}
 }
 
-func printTopLevelUsage(w io.Writer) {
+func printTopLevelUsage(w io.Writer, lang i18n.Lang) {
+	if lang == i18n.ZH {
+		fmt.Fprint(w, `mcp-guard - 面向 AI Coding Agent 的零信任 MCP 安全网关与代理
+
+用法 (Usage):
+  mcp-guard [--lang zh|en] <command> [flags]
+
+命令 (Commands):
+  init       生成零信任入门配置 mcp-guard.yaml 及客户端接入片段（不修改本机配置）
+  version    输出版本号与运行平台信息
+  daemon     启动控制面守护进程与防 CSRF HTTP 控制台
+  wrap       零侵入包装本地 STDIO MCP Server
+  proxy      启动 Streamable HTTP POST/GET SSE 代理 (/mcp/{server_id})
+  trust      晋升 PENDING_TRUST（或 --force 确认 DRIFT_BLOCKED）工具指纹为 TRUSTED
+  scan       只读安全体检本机 Claude / Cursor / Codex MCP 客户端配置
+  audit      导出或验真防篡改 SQLite WAL SHA-256 哈希链审计账本
+  ui         输出（或打开）带内存态 #token= 的本地控制面 URL
+  kill       立即触发全局 Kill Switch 熔断并终止全部受管进程树
+  help       查看指定子命令帮助
+
+全局参数 (Global Flags):
+  --lang zh|en   指定输出语言（默认读取 MCP_GUARD_LANG 或系统语言）
+
+运行 "mcp-guard <command> --help" 查看子命令详细参数。
+`)
+		return
+	}
+
 	fmt.Fprint(w, `mcp-guard - Zero-trust MCP security gateway and proxy
 
 Usage:
-  mcp-guard <command> [flags]
+  mcp-guard [--lang zh|en] <command> [flags]
 
 Commands:
+  init       Generate a starter mcp-guard.yaml and client integration snippets
   version    Print version and runtime information
   daemon     Run the control-plane daemon and anti-CSRF HTTP server
   wrap       Wrap a local STDIO MCP server over zero-trust stdio proxy
@@ -176,8 +297,148 @@ Commands:
   kill       Trigger the global kill switch across all managed servers
   help       Show help for a subcommand
 
+Global Flags:
+  --lang zh|en   Display language (defaults to MCP_GUARD_LANG or OS locale)
+
 Run "mcp-guard <command> --help" for subcommand flags.
 `)
+}
+
+func runExplorerDoubleClick(ctx context.Context, lang i18n.Lang, stdin io.Reader, stdout, stderr io.Writer) int {
+	if lang == i18n.ZH {
+		fmt.Fprintf(stdout, `====================================================================
+  MCP-Guard v%s - 零信任 MCP 安全网关
+====================================================================
+提示：MCP-Guard 是命令行工具，推荐在终端（PowerShell / Terminal）中使用。
+
+30 秒快速上手命令：
+  1. 生成配置与客户端片段：mcp-guard init --preset filesystem,git
+  2. 只读体检现有配置：    mcp-guard scan --format terminal
+  3. 打开本地 HITL 控制台：mcp-guard ui --open
+
+`, version)
+	} else {
+		fmt.Fprintf(stdout, `====================================================================
+  MCP-Guard v%s - Zero-Trust MCP Security Gateway
+====================================================================
+Note: MCP-Guard is a CLI tool designed to run from a terminal (PowerShell / Terminal).
+
+30-second quickstart commands:
+  1. Generate starter config & snippets: mcp-guard init --preset filesystem,git
+  2. Run read-only config audit:         mcp-guard scan --format terminal
+  3. Open local HITL Web Console:        mcp-guard ui --open
+
+`, version)
+	}
+
+	launchURL, cleanup, err := ensureDoubleClickConsoleFn(ctx)
+	if cleanup != nil {
+		defer cleanup()
+	}
+
+	if err == nil && strings.TrimSpace(launchURL) != "" {
+		if berr := openBrowserFn(launchURL); berr != nil {
+			if lang == i18n.ZH {
+				fmt.Fprintf(stdout, "无法自动拉起默认浏览器（%v），请手动复制以下地址访问控制台：\n  %s\n\n", berr, launchURL)
+			} else {
+				fmt.Fprintf(stdout, "Could not launch the default browser (%v). Open the console URL manually:\n  %s\n\n", berr, launchURL)
+			}
+		} else {
+			if lang == i18n.ZH {
+				fmt.Fprintf(stdout, "已在默认浏览器打开本地 Web 控制台（关闭本窗口将停止临时控制面）：\n  %s\n\n", launchURL)
+			} else {
+				fmt.Fprintf(stdout, "Opened the local Web Console in your default browser (closing this window stops the temporary daemon):\n  %s\n\n", launchURL)
+			}
+		}
+	} else if err != nil {
+		if lang == i18n.ZH {
+			fmt.Fprintf(stdout, "未能自动启动本地控制台（%v）。请在终端运行：\n  mcp-guard daemon\n  mcp-guard ui --open\n\n", err)
+		} else {
+			fmt.Fprintf(stdout, "Could not auto-start the local Web Console (%v). Run in a terminal:\n  mcp-guard daemon\n  mcp-guard ui --open\n\n", err)
+		}
+	}
+
+	if lang == i18n.ZH {
+		fmt.Fprint(stdout, "按回车键退出... (Press Enter to exit...)")
+	} else {
+		fmt.Fprint(stdout, "Press Enter to exit...")
+	}
+	_ = waitEnterFn(stdin)
+	return 0
+}
+
+func defaultWaitEnter(stdin io.Reader) error {
+	if stdin == nil {
+		return nil
+	}
+	_, err := bufio.NewReader(stdin).ReadString('\n')
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
+func defaultEnsureDoubleClickConsole(ctx context.Context) (string, func(), error) {
+	cfg := config.DefaultConfig()
+	if fi, err := os.Stat("mcp-guard.yaml"); err == nil && !fi.IsDir() {
+		if loaded, lerr := config.Load("mcp-guard.yaml"); lerr == nil {
+			cfg = loaded
+		}
+	}
+
+	stateDir, err := resolveEffectiveStateDir("", cfg)
+	if err != nil {
+		return "", nil, err
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	client, derr := ipc.Dial(dialCtx, stateDir)
+	if derr == nil {
+		url, uerr := client.GetUILaunchURL(dialCtx)
+		_ = client.Close()
+		cancel()
+		if uerr == nil && strings.TrimSpace(url) != "" {
+			return url, func() {}, nil
+		}
+	} else {
+		cancel()
+	}
+
+	var dPtr atomic.Pointer[daemon.Daemon]
+	mcpHandler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
+		Config:          cfg,
+		StateDir:        stateDir,
+		Standalone:      false,
+		StrictDaemon:    cfg.Daemon.StrictDaemon,
+		PinStore:        &daemonPinStoreAdapter{dPtr: &dPtr},
+		TaintClient:     &daemonTaintAdapter{dPtr: &dPtr},
+		LeaseClient:     &daemonLeaseAdapter{dPtr: &dPtr},
+		HITLClient:      &daemonHITLAdapter{dPtr: &dPtr},
+		DockerClient:    &daemonDockerAdapter{dPtr: &dPtr},
+		AuditClient:     &daemonAuditAdapter{dPtr: &dPtr},
+		LocalTaintCache: nil,
+		IsDaemonKilled: func() bool {
+			if cur := dPtr.Load(); cur != nil {
+				return cur.IsKilled()
+			}
+			return false
+		},
+	})
+
+	d, err := daemon.New(daemon.Options{
+		Config:     cfg,
+		StateDir:   stateDir,
+		MCPHandler: mcpHandler,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	dPtr.Store(d)
+
+	if err := d.Start(ctx); err != nil {
+		return "", nil, err
+	}
+	return d.LaunchURL(), func() { _ = d.Close() }, nil
 }
 
 func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -851,6 +1112,191 @@ func trustWithLockAndOfflineFallback(ctx context.Context, cfg *config.Config, st
 		return 0, fmt.Errorf("close sqlite store: %w", closeErr)
 	}
 	return updated, nil
+}
+
+func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	var (
+		presetFlag    string
+		modeFlag      string
+		workspaceFlag string
+		outputFlag    string
+		stdoutFlag    bool
+		forceFlag     bool
+		clientFlag    string
+		langFlag      string
+	)
+	fs.StringVar(&presetFlag, "preset", initgen.DefaultPreset, "Comma-separated presets: filesystem, git, github, or all")
+	fs.StringVar(&modeFlag, "mode", initgen.DefaultMode, "Starter security mode: strict or observe")
+	fs.StringVar(&workspaceFlag, "workspace", "", "Workspace root path (default: current working directory)")
+	fs.StringVar(&outputFlag, "output", initgen.DefaultOutput, "Output YAML file path (refuses overwrite unless --force)")
+	fs.BoolVar(&stdoutFlag, "stdout", false, "Print generated YAML to stdout instead of writing a file")
+	fs.BoolVar(&forceFlag, "force", false, "Overwrite existing --output file")
+	fs.StringVar(&clientFlag, "client", initgen.DefaultClient, "Client integration snippets: claude, cursor, codex, all, or none")
+	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en (defaults to MCP_GUARD_LANG or OS locale)")
+
+	_, code, ok := parseSubcommandFlags(fs, args, "Usage: mcp-guard init [flags]", stdout, stderr)
+	if !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "mcp-guard init: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	lang, err := i18n.Resolve(langFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		return 2
+	}
+
+	presets, err := initgen.ParsePresets(presetFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		return 2
+	}
+
+	mode, err := initgen.NormalizeMode(modeFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		return 2
+	}
+
+	client, err := initgen.NormalizeClient(clientFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		return 2
+	}
+
+	outputPath := strings.TrimSpace(outputFlag)
+	if !stdoutFlag && outputPath == "" {
+		fmt.Fprintln(stderr, "mcp-guard init: --output path cannot be empty")
+		fmt.Fprint(stderr, formatUsage("Usage: mcp-guard init [flags]", fs))
+		return 2
+	}
+
+	displayConfigPath := outputPath
+	if !stdoutFlag {
+		outputPath = filepath.Clean(outputPath)
+		if absOut, absErr := filepath.Abs(outputPath); absErr == nil {
+			displayConfigPath = absOut
+		} else {
+			displayConfigPath = outputPath
+		}
+	} else if displayConfigPath == "" {
+		displayConfigPath = initgen.DefaultOutput
+	}
+
+	res, err := initgen.Generate(initgen.Options{
+		Presets:    presets,
+		Mode:       mode,
+		Workspace:  workspaceFlag,
+		ConfigPath: displayConfigPath,
+		Client:     client,
+		Lang:       string(lang),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
+		return 2
+	}
+
+	if stdoutFlag {
+		fmt.Fprint(stdout, res.YAML)
+		return 0
+	}
+
+	if err := writeInitConfigFile(outputPath, []byte(res.YAML), forceFlag); err != nil {
+		fmt.Fprintf(stderr, "mcp-guard init: %v\n", err)
+		return 1
+	}
+
+	if lang == i18n.ZH {
+		fmt.Fprintf(stdout, "已生成配置文件 %s (mode=%s, presets=%s, workspace=%s)\n",
+			res.ConfigPath, res.Mode, strings.Join(res.Presets, ","), res.Workspace)
+	} else {
+		fmt.Fprintf(stdout, "Generated %s (mode=%s, presets=%s, workspace=%s)\n",
+			res.ConfigPath, res.Mode, strings.Join(res.Presets, ","), res.Workspace)
+	}
+	if res.ClientSnippets != "" {
+		fmt.Fprintln(stdout)
+		fmt.Fprint(stdout, res.ClientSnippets)
+	}
+	fmt.Fprintln(stdout)
+	fmt.Fprint(stdout, res.NextSteps)
+	return 0
+}
+
+func writeInitConfigFile(outputPath string, data []byte, force bool) error {
+	if fi, err := os.Lstat(outputPath); err == nil {
+		if fi.IsDir() {
+			return fmt.Errorf("output path %q is a directory", outputPath)
+		}
+		if !force {
+			return fmt.Errorf("output file %q already exists (use --force to overwrite or --stdout to preview)", outputPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat output file %q: %w", outputPath, err)
+	}
+
+	parentDir := filepath.Dir(outputPath)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("create output directory %q: %w", parentDir, err)
+	}
+
+	if !force {
+		f, err := os.OpenFile(outputPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("output file %q already exists (use --force to overwrite or --stdout to preview)", outputPath)
+			}
+			return fmt.Errorf("create output file %q: %w", outputPath, err)
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(outputPath)
+			return fmt.Errorf("write output file %q: %w", outputPath, err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(outputPath)
+			return fmt.Errorf("close output file %q: %w", outputPath, err)
+		}
+		return nil
+	}
+
+	tmpFile, err := os.CreateTemp(parentDir, ".mcp-guard-init-*.yaml.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, outputPath); err != nil {
+		return fmt.Errorf("replace output file %q: %w", outputPath, err)
+	}
+	committed = true
+	return nil
 }
 
 func runScan(args []string, stdout, stderr io.Writer) int {
