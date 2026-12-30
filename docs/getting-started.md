@@ -42,7 +42,9 @@
   CGO_ENABLED=0 go install github.com/yingzhongshuoqi/mcp-guard/cmd/mcp-guard@latest
   ```
 
-验证安装（CLI 语言按 `--lang zh|en` → 环境变量 `MCP_GUARD_LANG` → 系统语言 `LC_ALL`/`LC_MESSAGES`/`LANG` 或 Windows `GetUserDefaultUILanguage()` 自动解析）：
+> 更多原生 IDE Hook（Claude Code Plugin / Cursor `hooks.json`）与 GitHub Actions SARIF CI 集成请参阅 **[`docs/hooks-and-ci.md`](hooks-and-ci.md)**。
+
+验证安装（当前版本 `0.2.0`；CLI 语言按 `--lang zh|en` → 环境变量 `MCP_GUARD_LANG` → 系统语言 `LC_ALL`/`LC_MESSAGES`/`LANG` 或 Windows `GetUserDefaultUILanguage()` 自动解析）：
 
 ```bash
 mcp-guard version
@@ -69,6 +71,7 @@ mcp-guard init --preset filesystem,git --mode strict
 | `--mode <strict\|observe>` | `strict` | `strict`（关闭自动信任、严格零信任）或 `observe`（开启 `trust_on_first_use: true` 并保留全部核心护栏与收敛注释） |
 | `--workspace <dir>` | 当前目录 | 工作区根目录（自动规范化为跨平台正斜杠路径） |
 | `--output <path>` | `./mcp-guard.yaml` | 配置文件输出路径；目标已存在时默认拒绝覆盖，需配合 `--force` |
+| `--binary-path <path>` | 自动解析 | 覆盖生成客户端配置片段中使用的 `mcp-guard` 可执行文件路径 |
 | `--stdout` | `false` | 仅将纯 YAML 配置输出到标准输出，不写文件 |
 | `--force` | `false` | 允许覆盖已存在的 `--output` 文件 |
 | `--client <target>` | `all` | 输出客户端接入片段目标：`claude` \| `cursor` \| `codex` \| `all` \| `none` |
@@ -80,20 +83,28 @@ mcp-guard init --preset filesystem,git --mode strict
 - [`examples/github-streamable-http.yaml`](../examples/github-streamable-http.yaml)：远程 Streamable HTTP `github`（含 `untrusted_source: true` 污点隔离、SSRF 防护、凭据脱敏与 `create_issue_comment` HITL）
 - [`examples/observe-and-converge.yaml`](../examples/observe-and-converge.yaml)：新手「先观察，再收敛」入门配置（含四步收敛注释）
 
-### 第三步：启动控制面并粘贴客户端配置
+### 第三步：启动控制面并接入客户端（自动发现配置 & 一键安全包装）
 
 1. 启动本地控制面守护进程（提供工具钉扎、HITL 审批台与防篡改审计账本）：
    ```bash
    mcp-guard daemon --config ./mcp-guard.yaml
    ```
-2. 打开本地防 ASI09 HITL 审批控制台（仅监听 `127.0.0.1`，`#token` 仅存内存，顶部支持一键 **`中文 / EN`** 切换）：
+   > **自动配置发现**：省略 `--config` 时，`daemon`、`wrap`、`proxy` 与 `hook` 会按顺序自动发现配置：`MCP_GUARD_CONFIG` 环境变量 → 当前目录 `./mcp-guard.yaml` → `~/.mcp-guard/mcp-guard.yaml` → 内置默认安全配置。
+2. 打开本地防 ASI09 HITL 审批控制台（仅监听 `127.0.0.1`，`#token` 仅存内存，顶部支持 **`中文 / EN`** 切换、**桌面通知与 `(N)` 标题角标**、**卡片实时倒计时**、**`Y` / `N` 快捷键**、**断线指数退避自动重连**、**`导出 YAML 规则`** 以及 **Tool Pins & Drift 语义差异管理面板**）：
    ```bash
    mcp-guard ui --open
    ```
-3. 将 `mcp-guard init` 输出的片段粘贴到你的 AI Coding Agent 配置中：
-   - **Claude Code / Cursor**（JSON `mcpServers`）：使用 `mcp-guard wrap --server-id <id> --config <path> -- <原命令>` 包装本地 STDIO MCP Server；
-   - **Codex CLI**（TOML `[mcp_servers.<id>]`）：同样使用 `mcp-guard wrap`；
-   - **远程 Streamable HTTP Server**（如 GitHub）：启动 `mcp-guard proxy` 或直接连接 Daemon 的 `http://127.0.0.1:8787/mcp/<server_id>`。
+3. 将客户端配置接入 MCP-Guard（任选以下两种方式之一）：
+   - **方式 A（推荐）：`mcp-guard wrap-config` 原子包装**（先 `--dry-run` 预览，再自动生成带时间戳 `.mcp-guard.bak` 备份并改写配置，支持随时 `mcp-guard unwrap` 无损还原）：
+     ```bash
+     mcp-guard wrap-config --client all --config ./mcp-guard.yaml --dry-run
+     mcp-guard wrap-config --client all --config ./mcp-guard.yaml
+     ```
+   - **方式 B：手动粘贴 `mcp-guard init` 输出片段**：
+     - **Claude Code / Cursor / VS Code / Windsurf / OpenCode**（JSON/JSONC）：使用 `mcp-guard wrap --server-id <id> --config <path> [--pass-env HTTP_PROXY] -- <原命令>` 包装本地 STDIO MCP Server；
+     - **Codex CLI**（TOML `[mcp_servers.<id>]`）：同样使用 `mcp-guard wrap`；
+     - **远程 Streamable HTTP Server**（如 GitHub）：可在 `mcp-guard.yaml` 中配置 `auth_bearer_secret` 自动注入受管 Bearer Token，启动 `mcp-guard proxy` 或直接连接 Daemon 的 `http://127.0.0.1:8787/mcp/<server_id>`。
+   - **可选增强（原生 IDE Hook）**：搭配 [`docs/hooks-and-ci.md`](hooks-and-ci.md) 中的 `.claude-plugin/plugin.json` 或 Cursor `hooks.json` 使用 `mcp-guard hook claude-code|cursor`，对 IDE 侧工具调用提供毫秒级前后置拦截与脱敏。
 
 ---
 
@@ -110,9 +121,9 @@ MCP-Guard 默认启用 **`security.default_action: "deny"`** 与 **`trust_on_fir
 
 | 阶段 | 目标与命令 | 关键动作与产出 |
 | :--- | :--- | :--- |
-| **Step 1：体检现状** | `mcp-guard scan --format terminal` | 只读扫描本机 Claude / Cursor / Codex 配置，找出明文密钥、过宽目录挂载与未纳管的裸 Server（零修改）。 |
-| **Step 2：观察期接入** | `mcp-guard init --preset filesystem,git --mode observe` | 生成 `trust_on_first_use: true` 的 Starter 配置：首次见到的工具自动锁定指纹，同时**全程保留** Layer 1 路径边界、环境变量剥离、密钥脱敏、污点隔离、写操作 HITL 与全量审计记录。 |
-| **Step 3：复盘与信任** | `mcp-guard ui --open`<br/>`mcp-guard audit verify --db ~/.mcp-guard/ledger.db`<br/>`mcp-guard trust <server_id>` | 运行 1–3 天后，在 Web 控制台或 `GET /api/v1/pins` 审查实际用到的工具清单，通过 `audit verify` 校验 SHA-256 审计账本，确认无异常后显式审定工具指纹。 |
+| **Step 1：体检现状** | `mcp-guard scan --format terminal`<br/>`mcp-guard scan --workspace . --format sarif --fail-on high` | 只读扫描本机 7 大客户端（Claude Desktop/Code、Cursor、VS Code/Copilot、Windsurf/Devin、Codex、OpenCode + Hermes）及工作区配置，检测明文密钥、过宽目录挂载、未纳管裸 Server 与 **Lethal Trifecta** 跨服务组合风险（支持 CI SARIF 2.1.0 门禁）。 |
+| **Step 2：观察期接入** | `mcp-guard init --preset filesystem,git --mode observe`<br/>`mcp-guard wrap-config --config ./mcp-guard.yaml` | 生成 `trust_on_first_use: true` 的 Starter 配置并原子包装客户端（保留 `.mcp-guard.bak` 备份）：首次见到的工具自动锁定指纹，同时**全程保留** Layer 1 路径边界、环境变量剥离（可配 `--pass-env` 透传非敏感变量）、密钥脱敏、污点隔离、写操作 HITL 与全量审计记录。 |
+| **Step 3：复盘与信任** | `mcp-guard ui --open`<br/>`mcp-guard audit verify --db ~/.mcp-guard/ledger.db`<br/>`mcp-guard trust --diff <server_id>` | 运行 1–3 天后，在 Web 控制台或 `GET /api/v1/pins` 审查实际用到的工具清单（可直接在卡片点击 **`导出 YAML 规则`** 生成最小白名单），通过 `audit verify` 校验 SHA-256 审计账本；遇到漂移先用 `trust --diff` 只读预览语义差异，确认无异常后再显式审定。 |
 | **Step 4：收敛至严格零信任** | 切换为 `strict`（或修改 `trust_on_first_use: false`） | 1. 将 `trust_on_first_use` 设为 `false`，新增工具必须 `mcp-guard trust`；<br/>2. 从 `allow_tools` 删除未使用的工具；<br/>3. 为写操作补充参数级 `cel_condition`（如禁止覆写 `.env`、禁止 `force: true`）；<br/>4. 对不可信外部黑盒 Server 启用 Layer 3 Docker 容器沙箱（`sandbox.mode: "docker"` + `network: "none"`）。 |
 
 ---
@@ -124,7 +135,7 @@ MCP-Guard 默认启用 **`security.default_action: "deny"`** 与 **`trust_on_fir
 | 错误码 | 常见标识 / 场景 | 触发原因 | 推荐处理方式 |
 | :--- | :--- | :--- | :--- |
 | **`-32012`** | `PENDING_TRUST` / `DENY` | 1. 工具尚未通过首次信任（`trust_on_first_use: false`）；<br/>2. 工具未写入 `servers.<id>.allow_tools`（Default-Deny）；<br/>3. 参数未通过 JSON Schema 或 `cel_condition` 校验；<br/>4. 触发了被禁止的反向请求（`sampling`/`elicitation`）。 | 1. 若是合法首次工具：执行 `mcp-guard trust <server_id>`（或指定 `--tool <name>`）；<br/>2. 若不在白名单：按需将其加入 `allow_tools` 并重启/重载；<br/>3. 若为 CEL/Schema 拦截：检查报错信息中的字段约束（如禁止写入 `.env` 或 `force=true`）。 |
-| **`-32010`** | `DRIFT_BLOCKED` | 上游 MCP Server 的工具定义（名称、描述、Schema 等 9 字段 JCS 指纹）发生变更，疑似 Rug Pull 投毒或上游版本升级。 | 先人工核对上游变更内容是否可信（确认无隐藏指令）；确认安全后执行 `mcp-guard trust <server_id> --tool <name> --force` 刷新钉扎指纹。 |
+| **`-32010`** | `DRIFT_BLOCKED` | 上游 MCP Server 的工具定义（名称、描述、Schema 等 9 字段 JCS 指纹）发生变更，疑似 Rug Pull 投毒或上游版本升级。 | 先执行 `mcp-guard trust --diff <server_id> --tool <name>`（或在 Web 控制台 Tool Pins 面板）查看语义差异报告，确认无隐藏指令后执行 `mcp-guard trust <server_id> --tool <name> --force` 刷新钉扎指纹。 |
 | **`-32015`** | `PATH` 越界 / 符号链接拦截 | 工具路径参数超出 `allowed_workspace_roots` / `path_prefixes`，包含 `..`、双百分号编码、UNC/Win32 设备前缀（`\\.\`），或命中符号链接/NTFS Junction 指向工作区外部。 | 确认目标文件位于授权工作区内；若是新增合法项目目录，将其加入 `security.allowed_workspace_roots` 与对应工具的 `path_prefixes`。 |
 | **`-32016`** | `TAINT` 动态污点流阻断 | 当前会话已读取标记为 `untrusted_source: true`（如 GitHub Issue/PR）或 `taint_on_read` 的不可信内容，随后 Agent 试图调用携带 `block_tags_when_tainted` 标签的高危工具（如 `shell`、`network_egress`）。 | 先检查上下文是否遭遇间接提示词注入；确认安全并需恢复高危操作时，通过控制面接口 `POST /api/v1/sessions/{session_id}/clear-taint`（需提供 `confirm: true` 与 `reason`）人工清污，或开启新会话。 |
 | **`-32013`** | `HITL` 人工审批拒绝或超时 | 触发 `require_hitl: true`（或污点态强制单次审批）的高危调用在控制台被点击 **Deny**，或超过 `daemon.hitl_timeout_sec`（默认 `60` 秒）无人审批。 | 运行 `mcp-guard ui --open` 保持本地审批台打开并在超时前点击 **Approve Once**（未污染时可选 **Approve Lease**）；若需更长决策窗口，适当调大 `daemon.hitl_timeout_sec`。 |

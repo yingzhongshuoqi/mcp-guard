@@ -8,7 +8,7 @@
 
 ## 30 秒快速上手
 
-> 首次使用？请参阅分步入门指南 **[新手快速上手与「先观察再收敛」实践](docs/getting-started.md)**，或直接复用 **[`examples/`](examples/)** 中的 4 份开箱配置。
+> 首次使用？请参阅分步入门指南 **[新手快速上手与「先观察再收敛」实践](docs/getting-started.md)**、**[原生 IDE Hook 与 CI/SARIF 集成指南](docs/hooks-and-ci.md)**，或直接复用 **[`examples/`](examples/)** 中的 4 份开箱配置。
 
 ### 1. 多渠道一键安装
 
@@ -118,6 +118,7 @@ flowchart LR
 包边界规则：
 - `internal/protocol` 仅依赖 Go 标准库。
 - `internal/scanner`、`internal/sandbox`、`internal/taint`、`internal/ipc`、`internal/config`、`internal/initgen`、`internal/i18n` 禁止导入 `sqlite`、`cel-go`、`jsonschema`、`daemon`、`dockersandbox`、`observability` 或 `embed`。
+- `internal/hook`（本地 IDE Hook 轻评估器）受 `policyProxyPkgs` 门禁约束，仅可复用 `config`、`policy`、`protocol`、`sandbox`、`taint`、`scanner`，严禁导入 `daemon`、`store`、`dockersandbox`、`observability`、`sqlite`、`docker` 或 `embed`。
 - `internal/dockersandbox`、`internal/observability`、`internal/store`（仅 `cmd/mcp-guard` 离线 `trust`/`audit` 命令例外）仅允许由 `internal/daemon` 导入。
 
 ---
@@ -138,29 +139,36 @@ flowchart LR
   - Linux/macOS 采用 `0600` Unix Domain Socket + `flock`；Windows 采用限定当前用户 SID 的 SDDL Named Pipe + `LockFileEx`；拒绝受管子进程树读取 `GetUILaunchURL`；
   - HTTP 控制面强制 `Host` 白名单（`127.0.0.1:<port>` / `localhost:<port>`）、`Origin` 白名单（禁止 `null` 和通配符 `*`）、拒绝 `?token=` Query 参数并常量时间校验 `Authorization: Bearer`、强制 `POST /api/v1/*` 携带 `Content-Type: application/json`。
 
-### M2：UTF-16 JCS 工具钉扎、静态投毒扫描与配置体检
+### M2：UTF-16 JCS 工具钉扎、Rug-Pull 语义 Diff、静态投毒扫描与 7 客户端体检
 
-- **RFC 8785 §3.2.3 UTF-16 JCS 规范化与 Rug Pull 闭环**：
+- **RFC 8785 §3.2.3 UTF-16 JCS 规范化与 Rug Pull 语义 Diff 闭环**：
   - 按 UTF-16 代码单元（`uint16`）升序排序对象键、遵循 ES6 最短精确数字与最小转义，对 9 字段 `CanonicalToolPayload` 计算 SHA-256 `pin_hash`；
-  - `tool_pins` 表由 Daemon 独占 SQLite WAL `BEGIN IMMEDIATE` 原子维护；未信任工具保持 `PENDING_TRUST`（调用拒绝 `-32012`）；`pin_hash` 漂移立即转入 `DRIFT_BLOCKED`（`-32010`）；
+  - `tool_pins` 表由 Daemon 独占 SQLite WAL `BEGIN IMMEDIATE` 原子维护（支持从 v0.1 自动无损迁移增加 `prev_pin_hash` 与 `prev_schema_snapshot`）；未信任工具保持 `PENDING_TRUST`（调用拒绝 `-32012`）；`pin_hash` 漂移立即转入 `DRIFT_BLOCKED`（`-32010`）并自动保留最近一次可信基线快照；
   - 拦截 `notifications/tools/list_changed` 转入 `STALE_REVALIDATING`，在下次 `tools/call` 前同步重拉上游 `tools/list` 并复核 `pin_hash`；
-  - 提供 `mcp-guard trust <server_id> [--tool <tool_name>] [--force]`（支持在线 IPC 与持 `control.lock` 离线 SQLite 回退）及控制面 `GET /api/v1/pins`、`POST /api/v1/pins/{server_id}/{tool_name}/trust`。
+  - 提供纯标准库 `DiffToolSnapshots` 语义差异比对（标题、描述、属性增删改、必填项、枚举、输出 Schema、Annotations、`_meta`）、`mcp-guard trust [--diff] <server_id> [--tool <tool_name>] [--force]`（`--diff` 只读预览中/英语义差异，配合 `--force` 确认重放行并刷新基线；支持在线 IPC 与持 `control.lock` 离线 SQLite 回退）及控制面 `GET /api/v1/pins`（含 `diff_summary`）、`POST /api/v1/pins/{server_id}/{tool_name}/trust`。
 - **静态投毒与跨服务劫持扫描（`internal/scanner`）**：
   - 递归扫描 `tools/list`、`resources/list`、`prompts/list` 与 `_meta`，检出 Unicode `Cf` 隐形字符（如 `U+200B`）、Variation Selectors（`U+FE00`/`U+E0100`）、Unicode Tag Block（`U+E0001..U+E007F`）及敏感路径隐蔽指令（`-32011`）；
   - 强制 ASCII 工具名白名单 `^[a-zA-Z0-9_.-]+$`，阻断大小写碰撞、同形字欺骗与跨服务覆盖劫持描述（`-32018`）；
   - `namespace_prefix: true` 时执行双向 `<server_id>__<tool_name>` 重写与路由映射，免疫伪造前缀注入。
-- **只读配置体检（`mcp-guard scan`）**：扫描 Claude Desktop/Code、Cursor、Codex/Hermes 等 JSON/TOML 本地配置，识别明文凭据（脱敏前缀显示）、过宽根目录挂载与未纳管裸 Server，输出 `terminal` 或 `json` 报告。
+- **7 大 AI 客户端只读体检、Lethal Trifecta、SARIF 2.1.0 与原子 `wrap-config` / `unwrap`**：
+  - `mcp-guard scan` 覆盖 **7 大 AI Coding 客户端（+ Hermes）**：Claude Desktop（含 macOS、Windows `%APPDATA%` 与 Windows MSIX 沙箱路径）、Claude Code（`~/.claude.json`、`.mcp.json`）、Cursor、VS Code / GitHub Copilot（支持 `"servers"` 与 `"inputs"` 占位符及默认值检测）、Windsurf / Devin、OpenAI Codex CLI（`config.toml`）与 OpenCode（支持 JSONC 去注释与 `"mcp"` 数组型 `"command"` / `"environment"`）；
+  - **Lethal Trifecta 跨服务组合风险评估**：当同一批未包装 MCP Server 同时覆盖「敏感私有数据访问 + 不可信外部内容输入 + 外泄/执行出口」三条腿时，自动产出 `CRITICAL` 级 `LETHAL_TRIFECTA_RISK` 告警；
+  - 支持 `terminal`、`json` 与 **OASIS SARIF 2.1.0**（`--format sarif`）输出、`--fail-on <none|low|medium|high|critical>` CI 门禁退出码及 `--workspace` / `--paths` 隔离扫描，并配套官方复合 GitHub Action（[`action.yml`](action.yml)）；
+  - **`mcp-guard wrap-config` / `mcp-guard unwrap`**：支持 `--dry-run` 差异预览、按路径哈希隔离的带时间戳 `.mcp-guard.bak` 原子备份与临时文件重命名替换、明文密钥告警（提示迁移至 `env:VAR`）以及跨 JSON / JSONC / Codex TOML 的无损双向还原（含 `--from-backup` 逐字节恢复）。
 
-### M3：凭证托管、策略引擎、Scoped HITL 与全局熔断
+### M3：凭证托管、策略引擎、Scoped HITL、原生 Hook 与防 ASI09 控制台
 
-- **STDIO 环境变量剥离与出站双引擎脱敏**：启动子进程前清空宿主机环境（如 `OP_SERVICE_ACCOUNT_TOKEN`、`AWS_SECRET_ACCESS_KEY`），仅注入收敛运行基线与 `injected_secrets`；基于纯 Go Aho-Corasick 与正则对 `result`、`error`、`tasks/result` 及 SSE 事件流执行 `[REDACTED_BY_MCP_GUARD]` 脱敏并记录 `SECRET_LEAK_ATTEMPT`。
+- **STDIO 环境变量剥离、受控透传与出站双引擎脱敏**：启动子进程前清空宿主机环境（如 `OP_SERVICE_ACCOUNT_TOKEN`、`AWS_SECRET_ACCESS_KEY`），仅注入收敛运行基线、`injected_secrets` 及显式声明的非敏感变量白名单（`passthrough_env` / `--pass-env`，内置自动过滤密钥命名变量）；远程 HTTP 上游支持通过 `auth_bearer_secret` 引用托管密钥注入 `Authorization: Bearer`；基于纯 Go Aho-Corasick 与正则对 `result`、`error`、`tasks/result` 及 SSE 事件流执行 `[REDACTED_BY_MCP_GUARD]` 脱敏并记录 `SECRET_LEAK_ATTEMPT`。
 - **Default-Deny + JSON Schema + CEL 策略引擎**：默认拒绝所有未声明工具（`-32012`）；执行 `jsonschema/v6` 入参校验、支持 `schema_overrides` 覆写、以及 5 ms 超时 Fail-Closed 的 `cel-go` 条件表达式评估。
 - **Scoped HITL 租约审批（`scoped_leases`）**：
   - 结合 `path_arg_fields[]` 提取与 `filepath.Rel` 段边界校验计算规范 `arg_scope_hash`；
   - 仅在未污染会话下允许签发受限租约，通过单语句 `UPDATE ... RETURNING` 原子扣减 `remaining_calls`，高并发下严格零超扣。
-- **防 ASI09 带外双语 Web 控制台（`internal/daemon/static/index.html`）**：
+- **升级版防 ASI09 带外双语 Web 控制台（`internal/daemon/static/index.html`）**：
   - `HITLCard` 强制剥离工具 `description` 与 `_reason` 等安抚性字段，清理不可见/BiDi/控制字符与多余空白，文本参数仅展示 `content_bytes` 与 `content_sha256`；
-  - 零外部构建依赖 SPA：顶部内置 **`中文 / EN`** 语言切换（自动检测 `navigator.language` 并持久化至 `localStorage`），读取 `#token=` 至 JS 内存后立即执行 `history.replaceState(null, "", "/")`，通过 `fetch()` + `ReadableStream` 携带 `Authorization: Bearer` 消费 `GET /api/v1/hitl/stream`，严格使用 `textContent` 渲染防止 DOM XSS，提供 `Approve Once`、`Approve Lease`（污点态禁用）、`Deny` 与一键全局熔断。
+  - 零外部构建依赖 SPA：顶部内置 **`中文 / EN`** 语言切换（自动检测 `navigator.language` 并持久化至 `localStorage`），读取 `#token=` 至 JS 内存后立即执行 `history.replaceState(null, "", "/")`，通过 `fetch()` + `ReadableStream` 携带 `Authorization: Bearer` 消费 `GET /api/v1/hitl/stream` 并支持 **`1s -> 2s -> 4s -> 8s -> 15s` 指数退避断线重连**；
+  - 严格使用 `textContent` 渲染防止 DOM XSS，内置 **Browser Notification API 桌面通知开关 + `(N)` 标题未读角标**、**卡片实时倒计时**、**`Y` / `N` 键盘快捷键**、**`导出 YAML 规则` 一键生成安全 `allow_tools` 片段**，以及 **Tool Pins & Drift 语义差异管理面板**（支持直接在控制台查看 `diff_summary` 并执行 Trust / Force Trust）。
+- **原生 IDE 生命周期 Hook 模式（`mcp-guard hook` + `.claude-plugin/plugin.json`）**：
+  - 轻量无 Daemon 评估模式（`internal/hook`），支持 **Claude Code**（`PreToolUse` / `PostToolUse`，仓库内置 [`.claude-plugin/plugin.json`](.claude-plugin/plugin.json)）与 **Cursor**（`beforeMCPExecution` / `afterMCPExecution`），复用完整策略引擎、启发式/Webhook 分类器、Layer 1 路径守门、入站密钥检测以及出站脱敏/隐形字符剥离/投毒围栏，纯单行 JSON 输出（详见 [`docs/hooks-and-ci.md`](docs/hooks-and-ci.md)）。
 - **Kill Switch 全局紧急熔断**：通过 `mcp-guard kill`、`POST /api/v1/kill` 或 IPC `KillAll` 立即广播 `KILL` 事件、唤醒并拒绝挂起 HITL 请求（`-32014`）、强杀所有 `managed_pid_tree` 进程树并清理残留容器。
 
 ### M4：三层跨平台自适应执行沙箱
@@ -202,24 +210,28 @@ flowchart LR
 # 静态构建单二进制（默认 CGO_ENABLED=0）
 CGO_ENABLED=0 go build -o mcp-guard ./cmd/mcp-guard
 
-# 查看版本与运行时平台（默认输出 0.1.0，发布构建由 ldflags 注入版本）
+# 查看版本与运行时平台（默认输出 0.2.0，发布构建由 ldflags 注入版本）
 ./mcp-guard version
 # 或 ./mcp-guard --version / ./mcp-guard -v
 ```
 
 ### 3.2 CLI 子命令全览（100% 对齐 `cmd/mcp-guard/main.go`）
 
-全局与帮助/初始化语言选项：`--lang zh|en`（优先级：`--lang` → `MCP_GUARD_LANG` → 系统语言 `LC_ALL`/`LC_MESSAGES`/`LANG` 或 Windows `GetUserDefaultUILanguage()`）。
+- **全局语言参数**：`--lang zh|en`（优先级：`--lang` → `MCP_GUARD_LANG` → 系统语言 `LC_ALL`/`LC_MESSAGES`/`LANG` 或 Windows `GetUserDefaultUILanguage()`）。
+- **配置文件自动发现顺序**（省略 `--config` 时）：`MCP_GUARD_CONFIG` 环境变量 → 当前工作目录 `./mcp-guard.yaml` → `<state-dir>/mcp-guard.yaml` → 内置默认安全配置（`default_action: deny`）。
 
 | 子命令 | 用法与完整参数 | 说明 |
 | :--- | :--- | :--- |
-| `init` | `mcp-guard init [--preset <list>] [--mode strict\|observe] [--workspace <dir>] [--output <path>] [--stdout] [--force] [--client claude\|cursor\|codex\|all\|none] [--lang zh\|en]` | 生成可直接运行的 `mcp-guard.yaml` 与可复制客户端片段（默认 `--preset filesystem --mode strict --output ./mcp-guard.yaml --client all`，不修改用户现有客户端配置） |
+| `init` | `mcp-guard init [--preset <list>] [--mode strict\|observe] [--workspace <dir>] [--output <path>] [--binary-path <path>] [--stdout] [--force] [--client claude\|cursor\|codex\|all\|none] [--lang zh\|en]` | 生成可直接运行的 `mcp-guard.yaml` 与可复制客户端片段（默认 `--preset filesystem --mode strict --output ./mcp-guard.yaml --client all`，不修改用户现有客户端配置） |
 | `version` | `mcp-guard version`（或 `--version` / `-v`） | 输出版本与 Go OS/Arch 信息 |
 | `daemon` | `mcp-guard daemon [--config <path>] [--state-dir <dir>] [--listen <addr>] [--write-token-file]` | 启动控制面守护进程、IPC、SQLite WAL 与 HTTP 服务 |
-| `wrap` | `mcp-guard wrap [--server-id <id>] [--config <path>] [--state-dir <dir>] [--session-key <key>] [--workspace-root <dir>] [--strict-daemon] [--standalone] -- <cmd> [args...]` | 零侵入包装本地 STDIO MCP Server（`--strict-daemon` 与 `--standalone` 互斥） |
+| `wrap` | `mcp-guard wrap [--server-id <id>] [--config <path>] [--state-dir <dir>] [--session-key <key>] [--workspace-root <dir>] [--pass-env <vars>] [--strict-daemon] [--standalone] -- <cmd> [args...]` | 零侵入包装本地 STDIO MCP Server（`--pass-env` 透传非敏感环境变量；`--strict-daemon` 与 `--standalone` 互斥） |
 | `proxy` | `mcp-guard proxy [--config <path>] [--state-dir <dir>] [--listen <addr>] [--strict-daemon] [--standalone]` | 启动 Streamable HTTP 代理端点 `/mcp/{server_id}` |
-| `trust` | `mcp-guard trust <server_id> [--tool <name>] [--force] [--state-dir <dir>] [--config <path>]` | 晋升 `PENDING_TRUST` 工具钉扎为 `TRUSTED`；`--force` 确认重放行 `DRIFT_BLOCKED` |
-| `scan` | `mcp-guard scan [--format terminal\|json] [--home <dir>] [--paths <p1,p2>]` | 只读扫描本地 MCP 客户端配置安全风险 |
+| `trust` | `mcp-guard trust [--diff] <server_id> [--tool <name>] [--force] [--state-dir <dir>] [--config <path>] [--lang zh\|en]` | 晋升 `PENDING_TRUST` 工具钉扎为 `TRUSTED`；`--diff` 预览语义差异（仅加 `--force` 时写入晋升） |
+| `scan` | `mcp-guard scan [--format terminal\|json\|sarif] [--fail-on none\|low\|medium\|high\|critical] [--home <dir>] [--workspace <dir>] [--paths <p1,p2>]` | 只读安全审计 7 大客户端与工作区 MCP 配置（含 Lethal Trifecta 评分与 SARIF 2.1.0 CI 门禁） |
+| `wrap-config` | `mcp-guard wrap-config [--path <file> \| --client claude\|cursor\|vscode\|windsurf\|codex\|opencode\|all] [--home <dir>] [--workspace <dir>] [--config <path>] [--binary-path <path>] [--dry-run] [--backup-dir <dir>]` | 原子、可逆地将裸 STDIO MCP 配置改写为 `mcp-guard wrap`，写入前生成带时间戳 `.mcp-guard.bak` 备份 |
+| `unwrap` | `mcp-guard unwrap [--path <file> \| --client <...>] [--home <dir>] [--workspace <dir>] [--from-backup] [--backup-dir <dir>] [--dry-run]` | 确定性还原被 `wrap-config` 包装的配置，或通过 `--from-backup` 逐字节恢复备份 |
+| `hook` | `mcp-guard hook <claude-code\|cursor> [--event <name>] [--config <path>] [--lang zh\|en]` | 原生 IDE 生命周期 Hook 评估（读取 stdin JSON，输出纯单行 JSON 裁决或脱敏结果） |
 | `audit export` | `mcp-guard audit export --jsonl <path> [--db <path>] [--state-dir <dir>] [--config <path>]` | 将 `audit_ledger` 原子导出为 JSONL（`--jsonl` 必填） |
 | `audit verify` | `mcp-guard audit verify [--db <path> \| --jsonl <path>] [--state-dir <dir>] [--config <path>]` | 校验 SQLite DB 或 JSONL 导出文件的哈希链完整性（`--db` 与 `--jsonl` 互斥） |
 | `ui` | `mcp-guard ui [--config <path>] [--state-dir <dir>] [--open]` | 获取（并可选在浏览器打开）带内存 `#token=` 的控制面 URL |
@@ -228,20 +240,25 @@ CGO_ENABLED=0 go build -o mcp-guard ./cmd/mcp-guard
 
 ### 3.3 常用集成示例
 
-**1. 生成入门配置并只读体检现有客户端配置：**
+**1. 生成入门配置、只读体检并原子包装/还原客户端配置：**
 
 ```bash
 # 30 秒生成本地配置与 Claude Code / Cursor / Codex 可复制片段（不改动原配置）
 mcp-guard init --preset filesystem,git --mode observe --output ./mcp-guard.yaml
 
-# 扫描本机 Claude / Cursor / Codex 等配置
+# 扫描本机 7 大客户端与工作区配置（含 Lethal Trifecta 检测）
 mcp-guard scan --format terminal
 
-# 输出结构化 JSON 体检报告
-mcp-guard scan --format json --paths ~/.cursor/mcp.json
+# CI / 代码扫描输出 OASIS SARIF 2.1.0 并在发现 HIGH/CRITICAL 时退出码 1
+mcp-guard scan --workspace . --format sarif --fail-on high > mcp-guard.sarif
+
+# 预览并原子包装客户端配置（支持随时无损 unwrap 还原）
+mcp-guard wrap-config --client cursor --config ./mcp-guard.yaml --dry-run
+mcp-guard wrap-config --client cursor --config ./mcp-guard.yaml
+mcp-guard unwrap --client cursor
 ```
 
-**2. 在 Agent 客户端配置中接入 `mcp-guard wrap`：**
+**2. 在 Agent 客户端配置中接入 `mcp-guard wrap`（或使用 `wrap-config` 自动生成）：**
 
 ```json
 {
@@ -253,6 +270,7 @@ mcp-guard scan --format json --paths ~/.cursor/mcp.json
         "--server-id", "fs",
         "--config", "/path/to/mcp-guard.yaml",
         "--workspace-root", "/path/to/workspace",
+        "--pass-env", "HTTP_PROXY,HTTPS_PROXY",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"
       ]
@@ -261,27 +279,28 @@ mcp-guard scan --format json --paths ~/.cursor/mcp.json
 }
 ```
 
-**3. 审核工具指纹、启动 HITL 控制台与导出验真审计日志：**
+**3. 审核工具指纹（`--diff`）、原生 Hook 与 GitHub Actions SARIF：**
 
 ```bash
-# 1) 启动控制面 Daemon
+# 1) 启动控制面 Daemon 并打开防 ASI09 HITL 控制台（URL #token 仅存内存）
 mcp-guard daemon --config ./mcp-guard.yaml
-
-# 2) 打开本地防 ASI09 HITL 控制台（URL #token 仅存内存）
 mcp-guard ui --open
 
-# 3) 首次信任工具或人工复核后强制晋升漂移工具
+# 2) 首次信任工具、只读预览 DRIFT_BLOCKED 语义差异，人工复核后强制晋升
 mcp-guard trust fs
-mcp-guard trust fs --tool read_file --force
+mcp-guard trust --diff fs --tool read_file
+mcp-guard trust --diff fs --tool read_file --force
 
-# 4) 导出并离线验真 SHA-256 哈希链审计账本
+# 3) 导出并离线验真 SHA-256 哈希链审计账本
 mcp-guard audit export --jsonl ./audit-backup.jsonl
 mcp-guard audit verify --jsonl ./audit-backup.jsonl
 mcp-guard audit verify --db ~/.mcp-guard/ledger.db
 
-# 5) 紧急全局熔断
+# 4) 紧急全局熔断
 mcp-guard kill
 ```
+
+> Claude Code Plugin（`.claude-plugin/plugin.json`）、Cursor `hooks.json` 与 GitHub Actions 官方复合 Action（`uses: yingzhongshuoqi/mcp-guard@v0.2.0` + `upload-sarif@v4`）完整示例请参阅 **[`docs/hooks-and-ci.md`](docs/hooks-and-ci.md)**。
 
 ### 3.4 最小可用 `mcp-guard.yaml` 配置示例
 
@@ -327,6 +346,7 @@ servers:
     transport: "stdio"
     trust_on_first_use: false
     timeout_ms: 5000
+    passthrough_env: ["HTTP_PROXY", "HTTPS_PROXY"] # 仅透传非敏感白名单环境变量
     reverse_requests:
       sampling: "deny"           # "deny" | "hitl"
       elicitation: "deny"
@@ -352,6 +372,7 @@ servers:
     allow_private_upstream: false
     untrusted_source: true
     timeout_ms: 5000
+    auth_bearer_secret: "GITHUB_TOKEN" # 引用 injected_secrets 键或 env:VAR_NAME 自动注入 Bearer Token
     injected_secrets:
       GITHUB_TOKEN: "ghp_example_managed_secret"
     allow_tools:
