@@ -217,7 +217,7 @@ func TestHelperProcess(t *testing.T) {
 					"id":      req.ID,
 					"result": map[string]any{
 						"taskId": "task-1",
-						"output": fmt.Sprintf("managed=%s ops=ops_1234567890abcdef", apiTok),
+						"output": fmt.Sprintf("managed=%s ops=ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12", apiTok),
 					},
 				})
 			case "tools/call":
@@ -1760,7 +1760,7 @@ func TestStdio_EnvIsolationAndOutboundRedaction(t *testing.T) {
 	// 4. Outbound redaction on tasks/get
 	h.send(t, `{"jsonrpc":"2.0","id":6,"method":"tasks/get","params":{"taskId":"task-1"}}`)
 	line6, _ := h.readEnvelope(t)
-	if strings.Contains(line6, "managed_secret_value_XYZ") || strings.Contains(line6, "ops_1234567890abcdef") {
+	if strings.Contains(line6, "managed_secret_value_XYZ") || strings.Contains(line6, "ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12") {
 		t.Fatalf("secret leaked in tasks/get: %s", line6)
 	}
 	if !strings.Contains(line6, policy.RedactedPlaceholder) {

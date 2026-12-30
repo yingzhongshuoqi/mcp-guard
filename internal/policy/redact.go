@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -52,8 +53,144 @@ var standardSecretPatterns = []secretPatternRule{
 	},
 	{
 		ruleID: "SECRET_PATTERN_ONEPASSWORD_SA",
-		re:     regexp.MustCompile(`ops_[A-Za-z0-9_-]{8,}`),
+		re:     regexp.MustCompile(`ops_eyJ[A-Za-z0-9_-]{24,}`),
 	},
+}
+
+var benignPlaceholderSubstrings = []string{
+	"your_api_key",
+	"your-api-key",
+	"api_key_here",
+	"api-key-here",
+	"your_token_here",
+	"your-token-here",
+	"placeholder",
+	"replace_with",
+	"replace-with",
+	"example",
+	"dummy",
+	"changeme",
+	"redacted",
+}
+
+func isBenignSecretMatch(ruleID, matched string) bool {
+	if ruleID == "SECRET_PATTERN_AWS_AKIA" {
+		upper := strings.ToUpper(matched)
+		if upper == "AKIAIOSFODNN7EXAMPLE" ||
+			upper == "AKIAI44QH8DHBEXAMPLE" ||
+			(strings.HasPrefix(upper, "AKIA") && strings.HasSuffix(upper, "EXAMPLE")) {
+			return true
+		}
+	}
+
+	body := extractSecretBody(ruleID, matched)
+	if body == "" {
+		return true
+	}
+
+	lowerBody := strings.ToLower(body)
+	for _, sub := range benignPlaceholderSubstrings {
+		if idx := strings.Index(lowerBody, sub); idx >= 0 {
+			prefix := strings.Trim(body[:idx], "_-")
+			if len(prefix) >= 12 && !isLowEntropyOrRepetitive(prefix) {
+				continue
+			}
+			return true
+		}
+	}
+
+	return isLowEntropyOrRepetitive(body)
+}
+
+func extractSecretBody(ruleID, matched string) string {
+	switch ruleID {
+	case "SECRET_PATTERN_AWS_AKIA":
+		return strings.TrimPrefix(matched, "AKIA")
+	case "SECRET_PATTERN_GITHUB_TOKEN":
+		if idx := strings.IndexByte(matched, '_'); idx >= 0 {
+			return matched[idx+1:]
+		}
+		return matched
+	case "SECRET_PATTERN_GITHUB_PAT":
+		return strings.TrimPrefix(matched, "github_pat_")
+	case "SECRET_PATTERN_API_SK":
+		if strings.HasPrefix(matched, "sk-proj-") {
+			return strings.TrimPrefix(matched, "sk-proj-")
+		}
+		if strings.HasPrefix(matched, "sk-ant-api") {
+			rest := strings.TrimPrefix(matched, "sk-ant-api")
+			if idx := strings.IndexByte(rest, '-'); idx >= 0 {
+				return rest[idx+1:]
+			}
+			return rest
+		}
+		return strings.TrimPrefix(matched, "sk-")
+	case "SECRET_PATTERN_ONEPASSWORD_SA":
+		return strings.TrimPrefix(matched, "ops_")
+	default:
+		return matched
+	}
+}
+
+func isLowEntropyOrRepetitive(body string) bool {
+	if !isLowEntropyOrRepetitiveWindow(body) {
+		return false
+	}
+	if len(body) > 16 {
+		return isLowEntropyOrRepetitiveWindow(body[:16])
+	}
+	return true
+}
+
+func isLowEntropyOrRepetitiveWindow(body string) bool {
+	n := len(body)
+	if n == 0 {
+		return true
+	}
+
+	var freq [256]int
+	distinct := 0
+	maxRun := 1
+	curRun := 1
+	for i := 0; i < n; i++ {
+		b := body[i]
+		if freq[b] == 0 {
+			distinct++
+		}
+		freq[b]++
+		if i > 0 {
+			if b == body[i-1] {
+				curRun++
+				if curRun > maxRun {
+					maxRun = curRun
+				}
+			} else {
+				curRun = 1
+			}
+		}
+	}
+
+	if distinct <= 2 {
+		return true
+	}
+
+	entropy := 0.0
+	fn := float64(n)
+	for _, count := range freq {
+		if count == 0 {
+			continue
+		}
+		p := float64(count) / fn
+		entropy -= p * math.Log2(p)
+	}
+
+	if entropy < 2.5 {
+		return true
+	}
+	if maxRun >= 6 && (maxRun*2 >= n || entropy < 3.0) {
+		return true
+	}
+	return false
 }
 
 // Redactor scans outbound strings, JSON payloads, and JSON-RPC envelopes for
@@ -99,6 +236,9 @@ func (r *Redactor) RedactString(serverID, sessionID, method, jsonPath, input str
 	for _, pat := range standardSecretPatterns {
 		locs := pat.re.FindAllStringIndex(input, -1)
 		for _, loc := range locs {
+			if isBenignSecretMatch(pat.ruleID, input[loc[0]:loc[1]]) {
+				continue
+			}
 			spans = append(spans, redactionSpan{
 				start:  loc[0],
 				end:    loc[1],

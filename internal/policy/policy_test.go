@@ -41,7 +41,7 @@ func TestBuildChildEnv_StripsHostSecretsAndResolvesPerServer(t *testing.T) {
 		Transport: "stdio",
 		InjectedSecrets: map[string]string{
 			"DOWNSTREAM_API_KEY": "env:TEST_DOWNSTREAM_KEY",
-			"TINY_FLAG":          "ok", // len < 4 should not be added to secretValues
+			"TINY_FLAG":          "ok", // len < 12 should not be added to secretValues
 		},
 	}
 	// Unrelated server with missing env var must NOT fail srvA env resolution.
@@ -187,7 +187,7 @@ func TestRedactor_ManagedSecretsRegexAndJSONLeaves(t *testing.T) {
 	raw := json.RawMessage(`{
 		"content": [
 			{"type": "text", "text": "overlap=my-managed-secret-xyz-ext utf8=中文密码Token99"},
-			{"type": "text", "text": "aws=AKIAIOSFODNN7EXAMPLE gh=ghp_1234567890abcdef pat=github_pat_1234567890abcdefgh sk=sk-proj-abc1234567890 ops=ops_token123456"}
+			{"type": "text", "text": "aws=AKIA47CR9X2M8Q5ZLPNW gh=ghp_1234567890abcdef pat=github_pat_1234567890abcdefgh sk=sk-proj-abc1234567890 ops=ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12"}
 		],
 		"count": 9007199254740993,
 		"ok": true,
@@ -207,11 +207,11 @@ func TestRedactor_ManagedSecretsRegexAndJSONLeaves(t *testing.T) {
 		"my-managed-secret-xyz",
 		"managed-secret-xyz-ext",
 		"中文密码Token99",
-		"AKIAIOSFODNN7EXAMPLE",
+		"AKIA47CR9X2M8Q5ZLPNW",
 		"ghp_1234567890abcdef",
 		"github_pat_1234567890abcdefgh",
 		"sk-proj-abc1234567890",
-		"ops_token123456",
+		"ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12",
 	} {
 		if strings.Contains(outStr, secret) {
 			t.Fatalf("redacted output still contains secret %q: %s", secret, outStr)
@@ -247,14 +247,95 @@ func TestRedactor_ManagedSecretsRegexAndJSONLeaves(t *testing.T) {
 	env := &protocol.JSONRPCEnvelope{
 		JSONRPC: "2.0",
 		ID:      json.RawMessage("1"),
-		Error:   json.RawMessage(`{"code":-32000,"message":"boom sk-ant-api03-secretvalue12345","data":{"detail":"ops_secret123456"}}`),
+		Error:   json.RawMessage(`{"code":-32000,"message":"boom sk-ant-api03-secretvalue12345","data":{"detail":"ops_eyJzZWNyZXRfaWQiOiJhYmNkZWZnaGlqIn0_mock99"}}`),
 	}
 	envChanged, err := redactor.RedactEnvelope("api_proxy", "sess-2", "tasks/result", env)
 	if err != nil || !envChanged {
 		t.Fatalf("RedactEnvelope failed: changed=%v err=%v", envChanged, err)
 	}
-	if strings.Contains(string(env.Error), "sk-ant-api03-") || strings.Contains(string(env.Error), "ops_secret123456") {
+	if strings.Contains(string(env.Error), "sk-ant-api03-") || strings.Contains(string(env.Error), "ops_eyJzZWNyZXRfaWQiOiJhYmNkZWZnaGlqIn0_mock99") {
 		t.Fatalf("error envelope still contains secret: %s", string(env.Error))
+	}
+}
+
+func TestRedactor_AUD06_BenignIdentifiersPlaceholdersAndShortEnv(t *testing.T) {
+	var leakCount int
+	redactor := NewRedactor([]string{"AKIAIOSFODNN7EXAMPLE-managed-exact"}, func(SecretLeakEvent) {
+		leakCount++
+	})
+
+	benignInputs := []string{
+		"metrics=ops_dashboard_metrics loader=ops_config_loader handler=ops_retry_handler",
+		"aws_doc=AKIAIOSFODNN7EXAMPLE aws_doc2=AKIAI44QH8DHBEXAMPLE aws_doc3=AKIA123456789EXAMPLE",
+		"rep1=sk-xxxxxxxxxxxxxxxxxxxx rep2=ghp_xxxxxxxxxxxxxxxxxxxx rep3=AKIA0000000000000000 rep4=sk-abababababababab rep5=sk-xxxxxxxxxxxxxxxxxxxxxxxx rep6=sk-test-xxxxxxxxxxxxxxxx",
+		"ph1=sk-proj-your-api-key-here ph2=sk-YOUR_API_KEY_HERE ph3=ghp_YOUR_TOKEN_HERE ph4=YOUR_API_KEY_HERE ph5=sk-my-example-key",
+		"ph5=sk-placeholder123456 ph6=ghp_dummy_token_val ph7=sk-ant-api03-replace_with_real_key",
+		"short_env=prod port=8080 flag=true short_val=test-val",
+	}
+	for _, in := range benignInputs {
+		out, changed := redactor.RedactString("srv", "sess-1", "tools/call", "$.result.text", in)
+		if changed || out != in {
+			t.Fatalf("expected benign input %q NOT to be redacted, got %q (changed=%v)", in, out, changed)
+		}
+	}
+	if leakCount != 0 {
+		t.Fatalf("expected 0 leak events for benign inputs, got %d", leakCount)
+	}
+
+	// Managed Aho-Corasick secret MUST still be redacted even if it contains placeholder words.
+	outManaged, changedManaged := redactor.RedactString("srv", "sess-1", "tools/call", "$.result.text", "exact=AKIAIOSFODNN7EXAMPLE-managed-exact")
+	if !changedManaged || strings.Contains(outManaged, "AKIAIOSFODNN7EXAMPLE-managed-exact") {
+		t.Fatalf("expected exact managed secret to be redacted, got %q", outManaged)
+	}
+
+	// Real high-entropy secrets (including bypass probes with trailing EXAMPLE, placeholder words, or low-entropy padding) MUST still be redacted.
+	realSecrets := []string{
+		"AKIA47CR9X2M8Q5ZLPNW",
+		"AKIA8F3K9L2M4N6P7Q8R",
+		"AKIA47CR9X2M8Q5ZLPNWEXAMPLE",
+		"ghp_9aBcDeFgHiJkLmNoPqRs",
+		"ghp_9aBcDeFgHiJkLmNoPqRsTuVwXyZ_example",
+		"github_pat_11ABCDEFG_0123456789abcdef",
+		"github_pat_11ABCDEFG0123456789_dummy",
+		"sk-proj-a1b2c3d4e5f6g7h8",
+		"sk-proj-a1b2c3d4e5f6g7h8i9j0-placeholder",
+		"sk-ant-api03-z9y8x7w6v5u4t3s2",
+		"ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12",
+		"ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12_example",
+		"sk-proj-a1b2c3d4e5f6g7h8i9j0" + strings.Repeat("a", 80),
+		"sk-proj-a1b2c3d4e5f6" + strings.Repeat("a", 80),
+		"ghp_9aBcDeFgHiJkLmNoPqRs" + strings.Repeat("0", 80),
+	}
+	for _, sec := range realSecrets {
+		out, changed := redactor.RedactString("srv", "sess-1", "tools/call", "$.result.text", "val="+sec)
+		if !changed || strings.Contains(out, sec) || !strings.Contains(out, RedactedPlaceholder) {
+			t.Fatalf("expected real secret %q to be redacted, got %q (changed=%v)", sec, out, changed)
+		}
+	}
+
+	// ResolveServerSecrets threshold >= 12 bytes.
+	cfg := config.DefaultConfig()
+	cfg.Servers["s1"] = config.ServerConfig{
+		Transport: "stdio",
+		InjectedSecrets: map[string]string{
+			"SHORT_BOOL":   "true",
+			"SHORT_ENV":    "prod",
+			"SHORT_PORT":   "8080",
+			"SHORT_8":      "test-val",
+			"SHORT_11":     "elevenchars",
+			"VALID_12":     "twelve-chars",
+			"VALID_LONGER": "long-managed-secret-value",
+		},
+	}
+	resolved, secretVals, err := ResolveServerSecrets(cfg, "s1", nil)
+	if err != nil {
+		t.Fatalf("ResolveServerSecrets: %v", err)
+	}
+	if len(resolved) != 7 {
+		t.Fatalf("expected all 7 env vars resolved for child process, got %d", len(resolved))
+	}
+	if len(secretVals) != 2 || secretVals[0] != "twelve-chars" || secretVals[1] != "long-managed-secret-value" {
+		t.Fatalf("expected only >= 12 byte secrets in secretValues, got %v", secretVals)
 	}
 }
 

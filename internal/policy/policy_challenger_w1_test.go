@@ -205,7 +205,7 @@ func TestWave1Challenger_SEC02_DefaultAllowCamelCaseAndAnnotations(t *testing.T)
 
 func TestWave1Challenger_UX02_WindowsCaseInsensitivePassthrough(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-val")
-	t.Setenv("MY_TOKEN", "my-tok-val")
+	t.Setenv("MY_TOKEN", "my-tok-val-123")
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
 
 	cfg := config.DefaultConfig()
@@ -234,11 +234,11 @@ func TestWave1Challenger_UX02_WindowsCaseInsensitivePassthrough(t *testing.T) {
 	if strings.Contains(joined, "aws-secret-val") {
 		t.Fatalf("lowercase aws_secret_access_key leaked into child env: %s", joined)
 	}
-	if !strings.Contains(joined, "MY_TOKEN=my-tok-val") {
+	if !strings.Contains(joined, "MY_TOKEN=my-tok-val-123") {
 		t.Fatalf("expected declared MY_TOKEN in child env, got: %s", joined)
 	}
-	if !slices.Contains(secrets, "my-tok-val") {
-		t.Fatalf("expected my-tok-val in redactor secrets, got: %v", secrets)
+	if !slices.Contains(secrets, "my-tok-val-123") {
+		t.Fatalf("expected my-tok-val-123 in redactor secrets, got: %v", secrets)
 	}
 	if runtime.GOOS == "windows" {
 		m := envSliceToMap(env)

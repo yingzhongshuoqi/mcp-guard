@@ -39,7 +39,7 @@ type EnvOptions struct {
 
 // ResolveServerSecrets resolves injected_secrets exclusively for serverID.
 // It returns resolved key=value pairs (with deterministic key order) and secret values
-// of length >= 4 for outbound redaction.
+// of length >= 12 for outbound redaction.
 func ResolveServerSecrets(cfg *config.Config, serverID string, lookupEnv func(string) (string, bool)) (resolved map[string]string, secretValues []string, err error) {
 	resolved = make(map[string]string)
 	if cfg == nil || serverID == "" {
@@ -87,7 +87,7 @@ func ResolveServerSecrets(cfg *config.Config, serverID string, lookupEnv func(st
 		}
 
 		resolved[envKey] = val
-		if len(val) >= 4 {
+		if len(val) >= 12 {
 			if _, dup := seenSecrets[val]; !dup {
 				seenSecrets[val] = struct{}{}
 				secretValues = append(secretValues, val)

@@ -906,11 +906,11 @@ func TestChallenger_PolicyEngineAndRedactionProbes(t *testing.T) {
 			case "tools/call":
 				w.Header().Set("Content-Type", "text/event-stream")
 				fl, _ := w.(http.Flusher)
-				_, _ = fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"msg\":\"overlap-secret-xyz123 and AKIAIOSFODNN7EXAMPLE\"}}\n\n")
+				_, _ = fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"msg\":\"overlap-secret-xyz123 and AKIA47CR9X2M8Q5ZLPNW\"}}\n\n")
 				if fl != nil {
 					fl.Flush()
 				}
-				_, _ = fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"fail ops_tok123456\",\"data\":{\"trace\":\"ghp_abcdef1234567890\"}}}\n\n", req.ID)
+				_, _ = fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"fail ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12\",\"data\":{\"trace\":\"ghp_abcdef1234567890\"}}}\n\n", req.ID)
 			case "tasks/result":
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"value\":\"sk-proj-secret12345678\"}}\n\n", req.ID)
@@ -953,7 +953,7 @@ func TestChallenger_PolicyEngineAndRedactionProbes(t *testing.T) {
 		_, _ = httpJSON(t, "POST", ts.URL+"/mcp/sse_srv", map[string]string{"Mcp-Session-Id": sid}, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 
 		_, sseBody := httpJSON(t, "POST", ts.URL+"/mcp/sse_srv", map[string]string{"Mcp-Session-Id": sid}, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"leak_sse","arguments":{}}}`)
-		for _, sec := range []string{"overlap-secret", "secret-xyz123", "AKIAIOSFODNN7EXAMPLE", "ops_tok123456", "ghp_abcdef1234567890"} {
+		for _, sec := range []string{"overlap-secret", "secret-xyz123", "AKIA47CR9X2M8Q5ZLPNW", "ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12", "ghp_abcdef1234567890"} {
 			if strings.Contains(sseBody, sec) {
 				t.Fatalf("SSE frame leaked secret %q:\n%s", sec, sseBody)
 			}
@@ -1215,7 +1215,7 @@ func TestChallenger_AdditionalConcurrencyAndBatchProbes(t *testing.T) {
 			case "tools/call":
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"rev-99\",\"method\":\"sampling/createMessage\",\"params\":{}}\n\n")
-				_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"AKIAIOSFODNN7EXAMPLE\"}]}}\n\n", req.ID)
+				_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"AKIA47CR9X2M8Q5ZLPNW\"}]}}\n\n", req.ID)
 			}
 		}))
 		defer upstream.Close()
@@ -1246,7 +1246,7 @@ func TestChallenger_AdditionalConcurrencyAndBatchProbes(t *testing.T) {
 		if rBatch.StatusCode != 200 {
 			t.Fatalf("expected 200 for 2024-11-05 batch, got %d %s", rBatch.StatusCode, bodyBatch)
 		}
-		if strings.Contains(bodyBatch, "AKIAIOSFODNN7EXAMPLE") || !strings.Contains(bodyBatch, policy.RedactedPlaceholder) {
+		if strings.Contains(bodyBatch, "AKIA47CR9X2M8Q5ZLPNW") || !strings.Contains(bodyBatch, policy.RedactedPlaceholder) {
 			t.Fatalf("batch SSE response leaked secret or missed redaction: %s", bodyBatch)
 		}
 		if !strings.Contains(bodyBatch, "-32012") {

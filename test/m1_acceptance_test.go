@@ -754,7 +754,7 @@ servers:
 	// 2. echo_secrets result redacted
 	ws.SendLine(t, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo_secrets","arguments":{"channel":"result"}}}`)
 	lineRes, _ := ws.ReadEnvelope(t, 5*time.Second)
-	for _, raw := range []string{injectedVal, "AKIA1234567890ABCDEF", "ghp_secretToken12345678", "sk-proj-secret1234567890", "ops_1234567890abcdef"} {
+	for _, raw := range []string{injectedVal, "AKIA1234567890ABCDEF", "ghp_secretToken12345678", "sk-proj-secret1234567890", "ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12"} {
 		if strings.Contains(lineRes, raw) {
 			t.Fatalf("secret %q leaked in result: %s", raw, lineRes)
 		}
@@ -1404,7 +1404,7 @@ func TestM1_ATK08_OutboundSecretLeakRedactionAcrossChannels(t *testing.T) {
 		"AKIA1234567890ABCDEF",
 		"ghp_secretToken12345678",
 		"sk-proj-secret1234567890",
-		"ops_1234567890abcdef",
+		"ops_eyJ0b2tlbl9pZCI6IjEyMzQ1Njc4OTAifQ_mock12",
 	}
 
 	assertFullyRedacted := func(label, payload string) {
