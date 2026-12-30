@@ -339,15 +339,15 @@ Note: MCP-Guard is a CLI tool designed to run from a terminal (PowerShell / Term
 	if err == nil && strings.TrimSpace(launchURL) != "" {
 		if berr := openBrowserFn(launchURL); berr != nil {
 			if lang == i18n.ZH {
-				fmt.Fprintf(stdout, "无法自动拉起默认浏览器（%v），请手动复制以下地址访问控制台：\n  %s\n\n", berr, launchURL)
+				fmt.Fprintf(stdout, "无法自动拉起默认浏览器（%v），请手动复制以下地址访问控制台（后台守护进程可通过 `mcp-guard kill` 停止）：\n  %s\n\n", berr, launchURL)
 			} else {
-				fmt.Fprintf(stdout, "Could not launch the default browser (%v). Open the console URL manually:\n  %s\n\n", berr, launchURL)
+				fmt.Fprintf(stdout, "Could not launch the default browser (%v). Open the console URL manually (run `mcp-guard kill` anytime to stop the background daemon):\n  %s\n\n", berr, launchURL)
 			}
 		} else {
 			if lang == i18n.ZH {
-				fmt.Fprintf(stdout, "已在默认浏览器打开本地 Web 控制台（关闭本窗口将停止临时控制面）：\n  %s\n\n", launchURL)
+				fmt.Fprintf(stdout, "已在默认浏览器打开本地 Web 控制台（后台守护进程将保持运行，随时可执行 `mcp-guard kill` 停止）：\n  %s\n\n", launchURL)
 			} else {
-				fmt.Fprintf(stdout, "Opened the local Web Console in your default browser (closing this window stops the temporary daemon):\n  %s\n\n", launchURL)
+				fmt.Fprintf(stdout, "Opened the local Web Console in your default browser (the background daemon stays running; run `mcp-guard kill` anytime to stop it):\n  %s\n\n", launchURL)
 			}
 		}
 	} else if err != nil {
@@ -379,11 +379,14 @@ func defaultWaitEnter(stdin io.Reader) error {
 }
 
 func defaultEnsureDoubleClickConsole(ctx context.Context) (string, func(), error) {
-	cfg := config.DefaultConfig()
-	if fi, err := os.Stat("mcp-guard.yaml"); err == nil && !fi.IsDir() {
-		if loaded, lerr := config.Load("mcp-guard.yaml"); lerr == nil {
-			cfg = loaded
-		}
+	cfg, resolvedCfgPath, err := loadConfigOrDefault("", "")
+	if err != nil {
+		return "", nil, err
+	}
+
+	classifierHook, err := buildClassifierHook(cfg)
+	if err != nil {
+		return "", nil, err
 	}
 
 	stateDir, err := resolveEffectiveStateDir("", cfg)
@@ -391,22 +394,49 @@ func defaultEnsureDoubleClickConsole(ctx context.Context) (string, func(), error
 		return "", nil, err
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	client, derr := ipc.Dial(dialCtx, stateDir)
-	if derr == nil {
-		url, uerr := client.GetUILaunchURL(dialCtx)
-		_ = client.Close()
-		cancel()
-		if uerr == nil && strings.TrimSpace(url) != "" {
-			return url, func() {}, nil
+	ensureCfgPath := resolvedCfgPath
+	if ensureCfgPath != "" {
+		if absCfg, aerr := filepath.Abs(ensureCfgPath); aerr == nil {
+			ensureCfgPath = absCfg
+		}
+	}
+
+	if !sandbox.IsTestBinary() {
+		ensureCtx, ensureCancel := context.WithTimeout(ctx, ipc.DefaultEnsureTimeout+time.Second)
+		client, eerr := ipc.EnsureDaemon(ensureCtx, ipc.EnsureOptions{
+			StateDir:       stateDir,
+			ConfigPath:     ensureCfgPath,
+			WriteTokenFile: cfg.Daemon.WriteTokenFile,
+		})
+		if eerr == nil {
+			url, uerr := client.GetUILaunchURL(ensureCtx)
+			_ = client.Close()
+			ensureCancel()
+			if uerr == nil && strings.TrimSpace(url) != "" {
+				return url, func() {}, nil
+			}
+		} else {
+			ensureCancel()
 		}
 	} else {
-		cancel()
+		dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		client, derr := ipc.Dial(dialCtx, stateDir)
+		if derr == nil {
+			url, uerr := client.GetUILaunchURL(dialCtx)
+			_ = client.Close()
+			cancel()
+			if uerr == nil && strings.TrimSpace(url) != "" {
+				return url, func() {}, nil
+			}
+		} else {
+			cancel()
+		}
 	}
 
 	var dPtr atomic.Pointer[daemon.Daemon]
 	mcpHandler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
 		Config:          cfg,
+		ListenPort:      extractExplicitListenPort(cfg.Daemon.Listen),
 		StateDir:        stateDir,
 		Standalone:      false,
 		StrictDaemon:    cfg.Daemon.StrictDaemon,
@@ -416,6 +446,7 @@ func defaultEnsureDoubleClickConsole(ctx context.Context) (string, func(), error
 		HITLClient:      &daemonHITLAdapter{dPtr: &dPtr},
 		DockerClient:    &daemonDockerAdapter{dPtr: &dPtr},
 		AuditClient:     &daemonAuditAdapter{dPtr: &dPtr},
+		ClassifierHook:  classifierHook,
 		LocalTaintCache: nil,
 		IsDaemonKilled: func() bool {
 			if cur := dPtr.Load(); cur != nil {
@@ -463,10 +494,13 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 2
 	}
 
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
 		return 1
+	}
+	if resolvedCfgPath != "" {
+		fmt.Fprintf(stderr, "mcp-guard daemon: loaded config %s\n", resolvedCfgPath)
 	}
 
 	if visited["listen"] {
@@ -474,6 +508,12 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 	if visited["write-token-file"] {
 		cfg.Daemon.WriteTokenFile = writeTokenFile
+	}
+
+	classifierHook, err := buildClassifierHook(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard daemon: %v\n", err)
+		return 1
 	}
 
 	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
@@ -485,6 +525,7 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	var dPtr atomic.Pointer[daemon.Daemon]
 	mcpHandler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
 		Config:          cfg,
+		ListenPort:      extractExplicitListenPort(cfg.Daemon.Listen),
 		StateDir:        stateDir,
 		Standalone:      false,
 		StrictDaemon:    cfg.Daemon.StrictDaemon,
@@ -494,6 +535,7 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		HITLClient:      &daemonHITLAdapter{dPtr: &dPtr},
 		DockerClient:    &daemonDockerAdapter{dPtr: &dPtr},
 		AuditClient:     &daemonAuditAdapter{dPtr: &dPtr},
+		ClassifierHook:  classifierHook,
 		LocalTaintCache: nil, // Read live in-memory d.taint directly via daemonTaintAdapter without stale caching.
 		IsDaemonKilled: func() bool {
 			if cur := dPtr.Load(); cur != nil {
@@ -539,6 +581,7 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		stateDirFlag  string
 		sessionKey    string
 		workspaceRoot string
+		passEnvFlag   string
 		strictDaemon  bool
 		standalone    bool
 	)
@@ -547,6 +590,7 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&sessionKey, "session-key", "", "Explicit session key (defaults to MCP_GUARD_SESSION_KEY)")
 	fs.StringVar(&workspaceRoot, "workspace-root", "", "Workspace root used for deterministic session ID derivation")
+	fs.StringVar(&passEnvFlag, "pass-env", "", "Comma-separated host environment variable names to pass through")
 	fs.BoolVar(&strictDaemon, "strict-daemon", false, "Fail closed (-32020) when daemon control plane is unavailable")
 	fs.BoolVar(&standalone, "standalone", false, "Run isolated without connecting to daemon control plane")
 
@@ -572,7 +616,16 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		debug.SetGCPercent(20)
 	}
 
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
+		return 1
+	}
+	if resolvedCfgPath != "" {
+		fmt.Fprintf(stderr, "mcp-guard wrap: loaded config %s\n", resolvedCfgPath)
+	}
+
+	classifierHook, err := buildClassifierHook(cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-guard wrap: %v\n", err)
 		return 1
@@ -598,21 +651,32 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		pinStore = scanner.NewMemoryPinStore()
 	}
 
+	ensureCfgPath := resolvedCfgPath
+	if ensureCfgPath != "" {
+		if absCfg, aerr := filepath.Abs(ensureCfgPath); aerr == nil {
+			ensureCfgPath = absCfg
+		}
+	}
+
+	passthroughAllowlist := mergePassthroughEnvNames(cfg, serverID, passEnvFlag)
+
 	opts := proxy.StdioOptions{
-		ServerID:      serverID,
-		Config:        cfg,
-		ConfigPath:    configPath,
-		StateDir:      stateDir,
-		SessionKey:    sessionKey,
-		WorkspaceRoot: workspaceRoot,
-		StrictDaemon:  strictPtr,
-		Standalone:    standalone,
-		PinStore:      pinStore,
-		Command:       cmdArgs[0],
-		Args:          cmdArgs[1:],
-		Stdin:         stdin,
-		Stdout:        stdout,
-		Stderr:        stderr,
+		ServerID:                serverID,
+		Config:                  cfg,
+		ConfigPath:              ensureCfgPath,
+		StateDir:                stateDir,
+		SessionKey:              sessionKey,
+		WorkspaceRoot:           workspaceRoot,
+		StrictDaemon:            strictPtr,
+		Standalone:              standalone,
+		PinStore:                pinStore,
+		ClassifierHook:          classifierHook,
+		PassthroughEnvAllowlist: passthroughAllowlist,
+		Command:                 cmdArgs[0],
+		Args:                    cmdArgs[1:],
+		Stdin:                   stdin,
+		Stdout:                  stdout,
+		Stderr:                  stderr,
 	}
 
 	if err := proxy.RunStdio(ctx, opts); err != nil {
@@ -650,7 +714,16 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
+		return 1
+	}
+	if resolvedCfgPath != "" {
+		fmt.Fprintf(stderr, "mcp-guard proxy: loaded config %s\n", resolvedCfgPath)
+	}
+
+	classifierHook, err := buildClassifierHook(cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-guard proxy: %v\n", err)
 		return 1
@@ -686,6 +759,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	defer func() { _ = ln.Close() }()
 
 	cfg.Daemon.Listen = ln.Addr().String()
+	_, listenPort, _ := net.SplitHostPort(cfg.Daemon.Listen)
 
 	var (
 		ipcClient       *ipc.Client
@@ -786,6 +860,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	handler := proxy.NewHTTPProxyHandler(proxy.HTTPProxyOptions{
 		Config:          cfg,
+		ListenPort:      listenPort,
 		StateDir:        stateDir,
 		Standalone:      standalone,
 		StrictDaemon:    effectiveStrict,
@@ -793,6 +868,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		IPCClient:       ipcClient,
 		PinStore:        pinStore,
 		AuditClient:     auditClient,
+		ClassifierHook:  classifierHook,
 		LocalTaintCache: localTaintCache,
 	})
 
@@ -852,7 +928,7 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-guard ui: %v\n", err)
 		return 1
@@ -908,7 +984,7 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-guard kill: %v\n", err)
 		return 1
@@ -986,7 +1062,7 @@ func runTrust(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	serverID := strings.TrimSpace(allPositional[0])
 	toolName = strings.TrimSpace(toolName)
 
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "mcp-guard trust: %v\n", err)
 		return 1
@@ -1117,19 +1193,21 @@ func trustWithLockAndOfflineFallback(ctx context.Context, cfg *config.Config, st
 func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	var (
-		presetFlag    string
-		modeFlag      string
-		workspaceFlag string
-		outputFlag    string
-		stdoutFlag    bool
-		forceFlag     bool
-		clientFlag    string
-		langFlag      string
+		presetFlag     string
+		modeFlag       string
+		workspaceFlag  string
+		outputFlag     string
+		binaryPathFlag string
+		stdoutFlag     bool
+		forceFlag      bool
+		clientFlag     string
+		langFlag       string
 	)
 	fs.StringVar(&presetFlag, "preset", initgen.DefaultPreset, "Comma-separated presets: filesystem, git, github, or all")
 	fs.StringVar(&modeFlag, "mode", initgen.DefaultMode, "Starter security mode: strict or observe")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Workspace root path (default: current working directory)")
 	fs.StringVar(&outputFlag, "output", initgen.DefaultOutput, "Output YAML file path (refuses overwrite unless --force)")
+	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override mcp-guard executable path in generated client snippets")
 	fs.BoolVar(&stdoutFlag, "stdout", false, "Print generated YAML to stdout instead of writing a file")
 	fs.BoolVar(&forceFlag, "force", false, "Overwrite existing --output file")
 	fs.StringVar(&clientFlag, "client", initgen.DefaultClient, "Client integration snippets: claude, cursor, codex, all, or none")
@@ -1191,11 +1269,19 @@ func runInit(args []string, defaultLangFlag string, stdout, stderr io.Writer) in
 		displayConfigPath = initgen.DefaultOutput
 	}
 
+	binaryPath := strings.TrimSpace(binaryPathFlag)
+	if binaryPath == "" && !sandbox.IsTestBinary() {
+		if exe, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exe) != "" {
+			binaryPath = initgen.NormalizeDisplayPath(exe)
+		}
+	}
+
 	res, err := initgen.Generate(initgen.Options{
 		Presets:    presets,
 		Mode:       mode,
 		Workspace:  workspaceFlag,
 		ConfigPath: displayConfigPath,
+		BinaryPath: binaryPath,
 		Client:     client,
 		Lang:       string(lang),
 	})
@@ -1409,7 +1495,7 @@ func resolveAuditDBPath(dbFlag, stateDirFlag, configPath string) (string, error)
 	if strings.TrimSpace(dbFlag) != "" {
 		return filepath.Clean(dbFlag), nil
 	}
-	cfg, err := loadConfigOrDefault(configPath)
+	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		return "", err
 	}
@@ -1835,11 +1921,93 @@ func formatUsage(header string, fs *flag.FlagSet) string {
 	return buf.String()
 }
 
-func loadConfigOrDefault(configPath string) (*config.Config, error) {
-	if strings.TrimSpace(configPath) != "" {
-		return config.Load(configPath)
+func loadConfigOrDefault(configPath, stateDirFlag string) (*config.Config, string, error) {
+	if trimmed := strings.TrimSpace(configPath); trimmed != "" {
+		cfg, err := config.Load(trimmed)
+		if err != nil {
+			return nil, "", err
+		}
+		return cfg, trimmed, nil
 	}
-	return config.DefaultConfig(), nil
+
+	if envCfg := strings.TrimSpace(os.Getenv("MCP_GUARD_CONFIG")); envCfg != "" {
+		cfg, err := config.Load(envCfg)
+		if err != nil {
+			return nil, "", err
+		}
+		return cfg, envCfg, nil
+	}
+
+	const cwdCfg = "mcp-guard.yaml"
+	if fi, err := os.Stat(cwdCfg); err == nil && fi.Mode().IsRegular() {
+		cfg, err := config.Load(cwdCfg)
+		if err != nil {
+			return nil, "", err
+		}
+		return cfg, cwdCfg, nil
+	}
+
+	if resolvedStateDir, err := config.ResolveStateDir(stateDirFlag); err == nil && strings.TrimSpace(resolvedStateDir) != "" {
+		stateCfg := filepath.Join(resolvedStateDir, "mcp-guard.yaml")
+		if fi, serr := os.Stat(stateCfg); serr == nil && fi.Mode().IsRegular() {
+			cfg, err := config.Load(stateCfg)
+			if err != nil {
+				return nil, "", err
+			}
+			return cfg, stateCfg, nil
+		}
+	}
+
+	return config.DefaultConfig(), "", nil
+}
+
+func extractExplicitListenPort(listenAddr string) string {
+	trimmed := strings.TrimSpace(listenAddr)
+	if trimmed == "" {
+		return ""
+	}
+	_, port, err := net.SplitHostPort(trimmed)
+	if err != nil || port == "" || port == "0" {
+		return ""
+	}
+	return port
+}
+
+func buildClassifierHook(cfg *config.Config) (policy.ClassifierHook, error) {
+	if cfg == nil || !cfg.Security.ClassifierHook.Enabled {
+		return nil, nil
+	}
+	return policy.NewClassifierHook(cfg.Security.ClassifierHook)
+}
+
+func mergePassthroughEnvNames(cfg *config.Config, serverID, passEnvFlag string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+
+	if cfg != nil && serverID != "" {
+		if srv, ok := cfg.Servers[serverID]; ok {
+			for _, name := range srv.PassthroughEnv {
+				add(name)
+			}
+		}
+	}
+	if strings.TrimSpace(passEnvFlag) != "" {
+		for _, part := range strings.Split(passEnvFlag, ",") {
+			add(part)
+		}
+	}
+	return out
 }
 
 func resolveEffectiveStateDir(flagVal string, cfg *config.Config) (string, error) {
