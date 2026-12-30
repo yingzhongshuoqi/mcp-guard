@@ -10,7 +10,7 @@
     }
     body {
       font-family: system-ui, -apple-system, sans-serif;
-      max-width: 920px;
+      max-width: 960px;
       margin: 2rem auto;
       padding: 0 1rem;
       color: #111827;
@@ -61,6 +61,11 @@
     button.lang-toggle:hover {
       background: #e5e7eb;
     }
+    button.notify-active {
+      background: #dcfce7;
+      border-color: #86efac;
+      color: #166534;
+    }
     button:disabled {
       opacity: 0.45;
       cursor: not-allowed;
@@ -89,15 +94,28 @@
       background: #e5e7eb;
       color: #1f2937;
     }
-    .badge.risk-high, .badge.risk-critical, .badge.tainted {
+    .badge.risk-high, .badge.risk-critical, .badge.tainted, .badge.pin-drift {
       background: #fee2e2;
       color: #991b1b;
     }
-    .badge.stream-ok {
+    .badge.pin-pending {
+      background: #fef3c7;
+      color: #92400e;
+    }
+    .badge.stream-ok, .badge.pin-trusted {
       background: #dcfce7;
       color: #166534;
     }
-    .hitl-card {
+    .badge.countdown-badge {
+      background: #dbeafe;
+      color: #1e40af;
+      font-variant-numeric: tabular-nums;
+    }
+    .hint-text {
+      font-size: 0.8rem;
+      color: #4b5563;
+    }
+    .hitl-card, .pin-card {
       border: 1px solid #d1d5db;
       border-left: 4px solid #1d4ed8;
       border-radius: 6px;
@@ -105,8 +123,14 @@
       margin-top: 0.75rem;
       background: #fcfcfd;
     }
-    .hitl-card.is-tainted {
+    .hitl-card.is-tainted, .pin-card.is-drift {
       border-left-color: #dc2626;
+    }
+    .pin-card.is-pending {
+      border-left-color: #d97706;
+    }
+    .pin-card.is-trusted {
+      border-left-color: #16a34a;
     }
     .meta-grid {
       display: grid;
@@ -137,6 +161,13 @@
       border: 1px solid #d1d5db;
       border-radius: 4px;
     }
+    .diff-list {
+      margin: 0.4rem 0;
+      padding-left: 1.25rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      color: #7f1d1d;
+    }
     pre {
       background: #f3f4f6;
       padding: 0.75rem;
@@ -153,6 +184,7 @@
       <h1 id="title-control-plane">MCP-Guard Control Plane</h1>
       <div class="header-controls">
         <span id="stream-status" class="badge">Stream: idle</span>
+        <button id="btn-notify-toggle" class="lang-toggle" type="button">Alerts: Off</button>
         <button id="btn-lang-toggle" class="lang-toggle" type="button" data-lang="en">中文 / EN</button>
       </div>
     </div>
@@ -167,10 +199,25 @@
   <div class="panel">
     <div class="header-row">
       <h2 id="heading-pending-hitl">Pending HITL Approvals</h2>
-      <span id="pending-count" class="badge">0 pending</span>
+      <div class="header-controls">
+        <span id="hitl-shortcuts-hint" class="hint-text">Shortcuts: Y approve once / N deny</span>
+        <span id="pending-count" class="badge">0 pending</span>
+      </div>
     </div>
     <p id="hitl-empty">No pending approval requests.</p>
     <div id="hitl-list"></div>
+  </div>
+
+  <div id="pins-panel" class="panel">
+    <div class="header-row">
+      <h2 id="heading-pins">Tool Pins &amp; Drift</h2>
+      <div class="header-controls">
+        <button id="btn-refresh-pins" type="button">Refresh Pins</button>
+      </div>
+    </div>
+    <p id="pins-empty">No tool pins recorded.</p>
+    <div id="pins-list"></div>
+    <pre id="pins-output">Ready.</pre>
   </div>
 
   <div class="panel">
@@ -193,17 +240,23 @@
   <script>
     (function () {
       var LANG_STORAGE_KEY = "mcp_guard_lang";
+      var NOTIFY_STORAGE_KEY = "mcp_guard_notify";
       var I18N = /*I18N_START*/{
         "en": {
           "pageTitle": "MCP-Guard Control Plane",
           "headerTitle": "MCP-Guard Control Plane",
           "langToggleTitle": "Switch to Chinese (切换到中文)",
+          "notifyOff": "Alerts: Off",
+          "notifyOn": "Alerts: On",
+          "notifyDenied": "Alerts: Blocked",
+          "notifyTitlePrefix": "HITL Approval: ",
           "streamIdle": "Stream: idle",
           "streamMissingToken": "Stream: missing token",
           "streamConnecting": "Stream: connecting",
           "streamConnected": "Stream: connected",
           "streamClosed": "Stream: closed",
           "streamDisconnected": "Stream: disconnected",
+          "streamReconnectingPrefix": "Stream: reconnecting in ",
           "streamErrorPrefix": "Stream: error ",
           "tokenLoaded": "Control token loaded in memory (fragment scrubbed from URL).",
           "tokenMissing": "No control token provided in URL fragment.",
@@ -213,8 +266,12 @@
           "sseParseErrorPrefix": "SSE parse error: ",
           "streamErrorDetailPrefix": "Stream error: ",
           "headingPendingHitl": "Pending HITL Approvals",
+          "hitlShortcutsHint": "Shortcuts: Y approve once / N deny",
           "pendingCountSuffix": " pending",
           "hitlEmpty": "No pending approval requests.",
+          "countdownPrefix": "Expires in ",
+          "countdownSuffix": "s",
+          "countdownExpired": "Expired",
           "riskPrefix": "risk: ",
           "taintedPrefix": "TAINTED: ",
           "singleUseOnly": "single-use only",
@@ -235,6 +292,18 @@
           "btnApproveOnce": "Approve Once",
           "btnApproveLease": "Approve Lease",
           "btnDeny": "Deny",
+          "btnExportYaml": "Export as YAML rule",
+          "yamlCopiedNote": "Copied YAML rule snippet to clipboard.",
+          "yamlGeneratedNote": "YAML rule snippet generated below.",
+          "headingPins": "Tool Pins & Drift",
+          "btnRefreshPins": "Refresh Pins",
+          "pinsEmpty": "No tool pins recorded.",
+          "pinsOutputReady": "Ready.",
+          "metaPinHash": "Pin SHA-256",
+          "metaPrevPinHash": "Previous SHA-256",
+          "metaDiffSummary": "Semantic Diff",
+          "btnTrustPin": "Trust",
+          "btnForceTrustPin": "Force Trust",
           "headingSessionTaint": "Session Taint Control",
           "labelSessionId": "Session ID",
           "placeholderSessionId": "session_id",
@@ -250,12 +319,17 @@
           "pageTitle": "MCP-Guard 控制面板",
           "headerTitle": "MCP-Guard 控制面板",
           "langToggleTitle": "切换到英文 (Switch to English)",
+          "notifyOff": "桌面通知：关",
+          "notifyOn": "桌面通知：开",
+          "notifyDenied": "桌面通知：已禁用",
+          "notifyTitlePrefix": "待人工审批：",
           "streamIdle": "事件流：空闲",
           "streamMissingToken": "事件流：缺少令牌",
           "streamConnecting": "事件流：连接中",
           "streamConnected": "事件流：已连接",
           "streamClosed": "事件流：已关闭",
           "streamDisconnected": "事件流：已断开",
+          "streamReconnectingPrefix": "事件流：重连倒计时 ",
           "streamErrorPrefix": "事件流：错误 ",
           "tokenLoaded": "控制令牌已加载至内存（已从 URL 片段中清除）。",
           "tokenMissing": "URL 片段中未提供控制令牌。",
@@ -265,8 +339,12 @@
           "sseParseErrorPrefix": "SSE 解析错误：",
           "streamErrorDetailPrefix": "事件流错误：",
           "headingPendingHitl": "待处理人工审批 (HITL)",
+          "hitlShortcutsHint": "快捷键：Y 单次批准 / N 拒绝",
           "pendingCountSuffix": " 项待审批",
           "hitlEmpty": "暂无待审批请求。",
+          "countdownPrefix": "剩余 ",
+          "countdownSuffix": " 秒",
+          "countdownExpired": "已超时",
           "riskPrefix": "风险：",
           "taintedPrefix": "已污染 (TAINTED)：",
           "singleUseOnly": "仅限单次授权",
@@ -287,6 +365,18 @@
           "btnApproveOnce": "批准一次",
           "btnApproveLease": "批准租约",
           "btnDeny": "拒绝",
+          "btnExportYaml": "导出 YAML 规则",
+          "yamlCopiedNote": "已复制 YAML 规则片段到剪贴板。",
+          "yamlGeneratedNote": "已在下方生成 YAML 规则片段。",
+          "headingPins": "工具指纹与漂移管理",
+          "btnRefreshPins": "刷新指纹",
+          "pinsEmpty": "暂无工具指纹记录。",
+          "pinsOutputReady": "就绪。",
+          "metaPinHash": "当前 SHA-256",
+          "metaPrevPinHash": "原基线 SHA-256",
+          "metaDiffSummary": "语义差异",
+          "btnTrustPin": "信任",
+          "btnForceTrustPin": "强制信任",
           "headingSessionTaint": "会话污点控制",
           "labelSessionId": "会话 ID",
           "placeholderSessionId": "输入会话 ID",
@@ -314,7 +404,16 @@
         return /^zh/i.test(navLang) ? "zh" : "en";
       }
 
+      function loadNotifyPreference() {
+        try {
+          return window.localStorage.getItem(NOTIFY_STORAGE_KEY) === "1";
+        } catch (e) {
+          return false;
+        }
+      }
+
       var currentLang = detectInitialLang();
+      var notifyEnabled = loadNotifyPreference();
 
       function t(key) {
         var dict = I18N[currentLang] || I18N.en;
@@ -334,6 +433,7 @@
       }
 
       var titleControlPlaneEl = document.getElementById("title-control-plane");
+      var btnNotifyToggleEl = document.getElementById("btn-notify-toggle");
       var langToggleBtn = document.getElementById("btn-lang-toggle");
       var statusEl = document.getElementById("token-status");
       var streamEl = document.getElementById("stream-status");
@@ -341,9 +441,15 @@
       var btnKillEl = document.getElementById("btn-kill");
       var outEl = document.getElementById("output");
       var headingPendingHitlEl = document.getElementById("heading-pending-hitl");
+      var hitlShortcutsHintEl = document.getElementById("hitl-shortcuts-hint");
       var pendingCountEl = document.getElementById("pending-count");
       var emptyEl = document.getElementById("hitl-empty");
       var listEl = document.getElementById("hitl-list");
+      var headingPinsEl = document.getElementById("heading-pins");
+      var btnRefreshPinsEl = document.getElementById("btn-refresh-pins");
+      var pinsEmptyEl = document.getElementById("pins-empty");
+      var pinsListEl = document.getElementById("pins-list");
+      var pinsOutEl = document.getElementById("pins-output");
       var headingSessionTaintEl = document.getElementById("heading-session-taint");
       var labelTaintSessionIdEl = document.getElementById("label-taint-session-id");
       var taintSessionInput = document.getElementById("taint-session-id");
@@ -358,10 +464,79 @@
 
       var pendingCards = new Map();
       var cardDrafts = new Map();
-      var streamState = { kind: "idle", code: null };
+      var cardYamlVisible = new Map();
+      var streamState = { kind: "idle", code: null, delayMs: 0 };
       var outputState = { kind: "ready", detail: "" };
+      var pinsOutputState = { kind: "ready", raw: "" };
       var taintOutputState = { kind: "empty", raw: "" };
       var lastTaintState = null;
+      var lastPins = [];
+      var sseBackoffMs = 1000;
+      var sseReconnectTimer = null;
+
+      function updateDocumentTitle() {
+        var base = t("pageTitle");
+        var count = pendingCards.size;
+        document.title = count > 0 ? "(" + String(count) + ") " + base : base;
+      }
+
+      function renderNotifyButton() {
+        var perm = (typeof Notification !== "undefined" && Notification.permission) ? Notification.permission : "default";
+        if (perm === "denied") {
+          btnNotifyToggleEl.className = "lang-toggle";
+          btnNotifyToggleEl.textContent = t("notifyDenied");
+          return;
+        }
+        if (notifyEnabled && perm === "granted") {
+          btnNotifyToggleEl.className = "lang-toggle notify-active";
+          btnNotifyToggleEl.textContent = t("notifyOn");
+          return;
+        }
+        btnNotifyToggleEl.className = "lang-toggle";
+        btnNotifyToggleEl.textContent = t("notifyOff");
+      }
+
+      btnNotifyToggleEl.addEventListener("click", function () {
+        if (!notifyEnabled) {
+          if (typeof Notification !== "undefined" && typeof Notification.requestPermission === "function") {
+            if (Notification.permission === "default") {
+              Notification.requestPermission().then(function (perm) {
+                notifyEnabled = perm === "granted";
+                try {
+                  window.localStorage.setItem(NOTIFY_STORAGE_KEY, notifyEnabled ? "1" : "0");
+                } catch (e) {}
+                renderNotifyButton();
+              }).catch(function () {
+                renderNotifyButton();
+              });
+              return;
+            }
+            notifyEnabled = Notification.permission === "granted";
+          } else {
+            notifyEnabled = true;
+          }
+        } else {
+          notifyEnabled = false;
+        }
+        try {
+          window.localStorage.setItem(NOTIFY_STORAGE_KEY, notifyEnabled ? "1" : "0");
+        } catch (e) {}
+        renderNotifyButton();
+      });
+
+      function maybeNotifyNewHITL(card) {
+        if (!notifyEnabled) {
+          return;
+        }
+        if (typeof Notification === "undefined" || Notification.permission !== "granted") {
+          return;
+        }
+        try {
+          var title = t("notifyTitlePrefix") + String(card.server_id || "") + " / " + String(card.tool_name || "");
+          var body = t("riskPrefix") + String(card.risk_level || "unknown");
+          new Notification(title, { body: body, tag: String(card.approval_id || "") });
+        } catch (e) {}
+      }
 
       function renderStreamStatus() {
         switch (streamState.kind) {
@@ -385,6 +560,10 @@
             streamEl.className = "badge";
             streamEl.textContent = t("streamDisconnected");
             break;
+          case "reconnecting":
+            streamEl.className = "badge";
+            streamEl.textContent = t("streamReconnectingPrefix") + String(Math.max(1, Math.ceil((streamState.delayMs || 1000) / 1000))) + t("countdownSuffix");
+            break;
           case "error":
             streamEl.className = "badge";
             streamEl.textContent = t("streamErrorPrefix") + String(streamState.code != null ? streamState.code : "");
@@ -396,8 +575,12 @@
         }
       }
 
-      function setStreamState(kind, code) {
-        streamState = { kind: kind, code: code != null ? code : null };
+      function setStreamState(kind, code, delayMs) {
+        streamState = {
+          kind: kind,
+          code: code != null ? code : null,
+          delayMs: delayMs != null ? delayMs : 0
+        };
         renderStreamStatus();
       }
 
@@ -421,6 +604,17 @@
         outEl.textContent = text;
       }
 
+      function renderPinsOutputState() {
+        if (pinsOutputState.kind === "ready") {
+          pinsOutEl.textContent = t("pinsOutputReady");
+        }
+      }
+
+      function setPinsOutputRaw(text) {
+        pinsOutputState = { kind: "raw", raw: text };
+        pinsOutEl.textContent = text;
+      }
+
       function renderTaintOutputState() {
         if (taintOutputState.kind === "empty") {
           taintOutEl.textContent = t("taintOutputEmpty");
@@ -441,16 +635,21 @@
 
       function applyLanguage() {
         document.documentElement.lang = currentLang;
-        document.title = t("pageTitle");
+        updateDocumentTitle();
         titleControlPlaneEl.textContent = t("headerTitle");
         langToggleBtn.setAttribute("data-lang", currentLang);
         langToggleBtn.title = t("langToggleTitle");
         langToggleBtn.setAttribute("aria-label", t("langToggleTitle"));
+        renderNotifyButton();
         statusEl.textContent = controlToken ? t("tokenLoaded") : t("tokenMissing");
         btnHealthEl.textContent = t("btnHealth");
         btnKillEl.textContent = t("btnKill");
         headingPendingHitlEl.textContent = t("headingPendingHitl");
+        hitlShortcutsHintEl.textContent = t("hitlShortcutsHint");
         emptyEl.textContent = t("hitlEmpty");
+        headingPinsEl.textContent = t("headingPins");
+        btnRefreshPinsEl.textContent = t("btnRefreshPins");
+        pinsEmptyEl.textContent = t("pinsEmpty");
         headingSessionTaintEl.textContent = t("headingSessionTaint");
         labelTaintSessionIdEl.textContent = t("labelSessionId");
         taintSessionInput.placeholder = t("placeholderSessionId");
@@ -461,8 +660,10 @@
         btnClearTaintEl.textContent = t("btnClearTaint");
         renderStreamStatus();
         renderOutputState();
+        renderPinsOutputState();
         renderTaintOutputState();
         renderPending();
+        renderPins(lastPins);
         if (lastTaintState) {
           renderTaintState(lastTaintState);
         }
@@ -498,6 +699,83 @@
         grid.appendChild(val);
       }
 
+      function formatCountdownText(expiresAtMs) {
+        if (!expiresAtMs || expiresAtMs <= 0) {
+          return "";
+        }
+        var remSec = Math.ceil((expiresAtMs - Date.now()) / 1000);
+        if (remSec <= 0) {
+          return t("countdownExpired");
+        }
+        return t("countdownPrefix") + String(remSec) + t("countdownSuffix");
+      }
+
+      function updateCountdowns() {
+        var badges = listEl.querySelectorAll(".countdown-badge");
+        for (var i = 0; i < badges.length; i++) {
+          var badge = badges[i];
+          var exp = Number(badge.getAttribute("data-expires-ms") || "0");
+          badge.textContent = formatCountdownText(exp);
+        }
+      }
+
+      function yamlQuote(val) {
+        return JSON.stringify(String(val == null ? "" : val));
+      }
+
+      function deriveSafePrefix(rawPath) {
+        var s = String(rawPath || "").trim();
+        if (!s) {
+          return "";
+        }
+        var normalized = s.replace(/\\/g, "/");
+        var lastSlash = normalized.lastIndexOf("/");
+        if (lastSlash > 0) {
+          return s.slice(0, lastSlash);
+        }
+        return s;
+      }
+
+      function buildYamlRuleSnippet(card) {
+        var serverId = String(card.server_id || "default");
+        var toolName = String(card.tool_name || "tool");
+        var riskLevel = String(card.risk_level || "medium").toLowerCase();
+        var lines = [
+          "servers:",
+          "  " + yamlQuote(serverId) + ":",
+          "    allow_tools:",
+          "      - name: " + yamlQuote(toolName),
+          "        risk_level: " + yamlQuote(riskLevel)
+        ];
+        var norm = card.normalized_args || {};
+        var resolved = norm.resolved_paths || {};
+        var fieldKeys = Object.keys(resolved).sort();
+        if (fieldKeys.length > 0) {
+          lines.push("        path_arg_fields:");
+          var prefixSeen = Object.create(null);
+          var prefixes = [];
+          for (var i = 0; i < fieldKeys.length; i++) {
+            var fk = fieldKeys[i];
+            lines.push("          - " + yamlQuote(fk));
+            var vals = Array.isArray(resolved[fk]) ? resolved[fk] : [];
+            for (var j = 0; j < vals.length; j++) {
+              var pfx = deriveSafePrefix(vals[j]);
+              if (pfx && !prefixSeen[pfx]) {
+                prefixSeen[pfx] = true;
+                prefixes.push(pfx);
+              }
+            }
+          }
+          if (prefixes.length > 0) {
+            lines.push("        path_prefixes:");
+            for (var k = 0; k < prefixes.length; k++) {
+              lines.push("          - " + yamlQuote(prefixes[k]));
+            }
+          }
+        }
+        return lines.join("\n");
+      }
+
       function sendDecision(approvalId, payload) {
         fetch("/api/v1/hitl/" + encodeURIComponent(approvalId) + "/decision", {
           method: "POST",
@@ -509,6 +787,7 @@
             if (resp.ok) {
               pendingCards.delete(approvalId);
               cardDrafts.delete(approvalId);
+              cardYamlVisible.delete(approvalId);
               renderPending();
             }
           });
@@ -524,6 +803,7 @@
         var cards = Array.from(pendingCards.values());
         pendingCountEl.textContent = String(cards.length) + t("pendingCountSuffix");
         emptyEl.style.display = cards.length === 0 ? "block" : "none";
+        updateDocumentTitle();
 
         cards.forEach(function (card) {
           var box = document.createElement("div");
@@ -538,19 +818,31 @@
           title.textContent = (card.server_id || "") + " / " + (card.tool_name || "");
           header.appendChild(title);
 
+          var badgeGroup = document.createElement("div");
+          badgeGroup.className = "header-controls";
+
+          if (card.expires_at_ms && card.expires_at_ms > 0) {
+            var countdownBadge = document.createElement("span");
+            countdownBadge.className = "badge countdown-badge";
+            countdownBadge.setAttribute("data-expires-ms", String(card.expires_at_ms));
+            countdownBadge.textContent = formatCountdownText(card.expires_at_ms);
+            badgeGroup.appendChild(countdownBadge);
+          }
+
           var riskBadge = document.createElement("span");
           var riskLevel = String(card.risk_level || "unknown").toLowerCase();
           riskBadge.className = "badge risk-" + riskLevel;
           riskBadge.textContent = t("riskPrefix") + (card.risk_level || "unknown");
-          header.appendChild(riskBadge);
+          badgeGroup.appendChild(riskBadge);
 
           if (isTainted) {
             var taintBadge = document.createElement("span");
             taintBadge.className = "badge tainted";
             taintBadge.textContent = t("taintedPrefix") + (taints.length > 0 ? taints.join(", ") : t("singleUseOnly"));
-            header.appendChild(taintBadge);
+            badgeGroup.appendChild(taintBadge);
           }
 
+          header.appendChild(badgeGroup);
           box.appendChild(header);
 
           var grid = document.createElement("div");
@@ -650,14 +942,70 @@
             sendDecision(card.approval_id, { decision: "deny" });
           });
 
+          var yamlNote = document.createElement("span");
+          yamlNote.className = "hint-text";
+          var yamlPre = document.createElement("pre");
+          yamlPre.style.display = cardYamlVisible.get(card.approval_id) ? "block" : "none";
+          if (cardYamlVisible.get(card.approval_id)) {
+            yamlPre.textContent = buildYamlRuleSnippet(card);
+          }
+
+          var btnExportYaml = document.createElement("button");
+          btnExportYaml.type = "button";
+          btnExportYaml.className = "lang-toggle";
+          btnExportYaml.textContent = t("btnExportYaml");
+          btnExportYaml.addEventListener("click", function () {
+            var snippet = buildYamlRuleSnippet(card);
+            cardYamlVisible.set(card.approval_id, true);
+            yamlPre.textContent = snippet;
+            yamlPre.style.display = "block";
+            if (window.navigator && window.navigator.clipboard && typeof window.navigator.clipboard.writeText === "function") {
+              window.navigator.clipboard.writeText(snippet).then(function () {
+                yamlNote.textContent = t("yamlCopiedNote");
+              }).catch(function () {
+                yamlNote.textContent = t("yamlGeneratedNote");
+              });
+            } else {
+              yamlNote.textContent = t("yamlGeneratedNote");
+            }
+          });
+
           btnRow.appendChild(btnApproveOnce);
           btnRow.appendChild(btnApproveLease);
           btnRow.appendChild(btnDeny);
+          btnRow.appendChild(btnExportYaml);
           box.appendChild(btnRow);
+          box.appendChild(yamlNote);
+          box.appendChild(yamlPre);
 
           listEl.appendChild(box);
         });
       }
+
+      document.addEventListener("keydown", function (ev) {
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) {
+          return;
+        }
+        var active = document.activeElement;
+        if (active) {
+          var tag = String(active.tagName || "").toUpperCase();
+          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active.isContentEditable) {
+            return;
+          }
+        }
+        var topCard = pendingCards.values().next().value;
+        if (!topCard || !topCard.approval_id) {
+          return;
+        }
+        var key = String(ev.key || "");
+        if (key === "y" || key === "Y") {
+          ev.preventDefault();
+          sendDecision(topCard.approval_id, { decision: "approve_once" });
+        } else if (key === "n" || key === "N") {
+          ev.preventDefault();
+          sendDecision(topCard.approval_id, { decision: "deny" });
+        }
+      });
 
       function handleSSEBlock(block) {
         var lines = block.split(/\r?\n/);
@@ -681,11 +1029,16 @@
         try {
           var payload = JSON.parse(rawData);
           if (eventType === "hitl_request" && payload && payload.approval_id) {
+            var isNew = !pendingCards.has(payload.approval_id);
             pendingCards.set(payload.approval_id, payload);
             renderPending();
+            if (isNew) {
+              maybeNotifyNewHITL(payload);
+            }
           } else if (eventType === "hitl_resolved" && payload && payload.approval_id) {
             pendingCards.delete(payload.approval_id);
             cardDrafts.delete(payload.approval_id);
+            cardYamlVisible.delete(payload.approval_id);
             renderPending();
           }
         } catch (e) {
@@ -693,10 +1046,31 @@
         }
       }
 
+      function scheduleSSEReconnect() {
+        if (!controlToken) {
+          return;
+        }
+        if (sseReconnectTimer !== null) {
+          window.clearTimeout(sseReconnectTimer);
+          sseReconnectTimer = null;
+        }
+        var delay = sseBackoffMs;
+        sseBackoffMs = Math.min(15000, sseBackoffMs * 2);
+        setStreamState("reconnecting", null, delay);
+        sseReconnectTimer = window.setTimeout(function () {
+          sseReconnectTimer = null;
+          startHITLStream();
+        }, delay);
+      }
+
       function startHITLStream() {
         if (!controlToken) {
           setStreamState("missing_token");
           return;
+        }
+        if (sseReconnectTimer !== null) {
+          window.clearTimeout(sseReconnectTimer);
+          sseReconnectTimer = null;
         }
         setStreamState("connecting");
         fetch("/api/v1/hitl/stream", {
@@ -705,8 +1079,10 @@
         }).then(function (resp) {
           if (!resp.ok || !resp.body) {
             setStreamState("error", resp.status);
+            scheduleSSEReconnect();
             return;
           }
+          sseBackoffMs = 1000;
           setStreamState("connected");
           var reader = resp.body.getReader();
           var decoder = new TextDecoder("utf-8");
@@ -716,6 +1092,7 @@
             return reader.read().then(function (chunk) {
               if (chunk.done) {
                 setStreamState("closed");
+                scheduleSSEReconnect();
                 return;
               }
               buffer += decoder.decode(chunk.value, { stream: true });
@@ -731,8 +1108,150 @@
         }).catch(function (err) {
           setStreamState("disconnected");
           setOutputLocalized("stream_error", String(err));
+          scheduleSSEReconnect();
         });
       }
+
+      function pinStatusRank(status) {
+        if (status === "DRIFT_BLOCKED") {
+          return 0;
+        }
+        if (status === "PENDING_TRUST") {
+          return 1;
+        }
+        return 2;
+      }
+
+      function renderPins(pins) {
+        lastPins = Array.isArray(pins) ? pins.slice() : [];
+        while (pinsListEl.firstChild) {
+          pinsListEl.removeChild(pinsListEl.firstChild);
+        }
+        pinsEmptyEl.style.display = lastPins.length === 0 ? "block" : "none";
+        if (lastPins.length === 0) {
+          return;
+        }
+
+        lastPins.sort(function (a, b) {
+          var ra = pinStatusRank(a.status);
+          var rb = pinStatusRank(b.status);
+          if (ra !== rb) {
+            return ra - rb;
+          }
+          var sa = String(a.server_id || "");
+          var sb = String(b.server_id || "");
+          if (sa !== sb) {
+            return sa < sb ? -1 : 1;
+          }
+          var ta = String(a.tool_name || "");
+          var tb = String(b.tool_name || "");
+          return ta < tb ? -1 : (ta > tb ? 1 : 0);
+        });
+
+        lastPins.forEach(function (pin) {
+          var card = document.createElement("div");
+          var status = String(pin.status || "");
+          var statusClass = status === "DRIFT_BLOCKED" ? "is-drift" : (status === "PENDING_TRUST" ? "is-pending" : "is-trusted");
+          card.className = "pin-card " + statusClass;
+
+          var header = document.createElement("div");
+          header.className = "header-row";
+          var title = document.createElement("strong");
+          title.textContent = String(pin.server_id || "") + " / " + String(pin.tool_name || "");
+          header.appendChild(title);
+
+          var statusBadge = document.createElement("span");
+          statusBadge.className = status === "DRIFT_BLOCKED" ? "badge pin-drift" : (status === "PENDING_TRUST" ? "badge pin-pending" : "badge pin-trusted");
+          statusBadge.textContent = status;
+          header.appendChild(statusBadge);
+          card.appendChild(header);
+
+          var grid = document.createElement("div");
+          grid.className = "meta-grid";
+          appendMetaRow(grid, t("metaPinHash"), String(pin.pin_hash || ""));
+          if (pin.prev_pin_hash) {
+            appendMetaRow(grid, t("metaPrevPinHash"), String(pin.prev_pin_hash));
+          }
+          card.appendChild(grid);
+
+          var diffLines = Array.isArray(pin.diff_summary) ? pin.diff_summary : [];
+          if (diffLines.length > 0) {
+            var diffTitle = document.createElement("div");
+            diffTitle.className = "meta-label";
+            diffTitle.textContent = t("metaDiffSummary");
+            card.appendChild(diffTitle);
+
+            var ul = document.createElement("ul");
+            ul.className = "diff-list";
+            diffLines.forEach(function (line) {
+              var li = document.createElement("li");
+              li.textContent = String(line);
+              ul.appendChild(li);
+            });
+            card.appendChild(ul);
+          }
+
+          if (status === "PENDING_TRUST" || status === "DRIFT_BLOCKED") {
+            var actionRow = document.createElement("div");
+            actionRow.className = "actions";
+            var trustBtn = document.createElement("button");
+            trustBtn.type = "button";
+            var isDrift = status === "DRIFT_BLOCKED";
+            trustBtn.className = isDrift ? "danger" : "primary";
+            trustBtn.textContent = isDrift ? t("btnForceTrustPin") : t("btnTrustPin");
+            trustBtn.addEventListener("click", function () {
+              trustPin(pin.server_id, pin.tool_name, isDrift);
+            });
+            actionRow.appendChild(trustBtn);
+            card.appendChild(actionRow);
+          }
+
+          pinsListEl.appendChild(card);
+        });
+      }
+
+      function fetchPins() {
+        if (!controlToken) {
+          return;
+        }
+        fetch("/api/v1/pins", {
+          method: "GET",
+          headers: authHeaders(false)
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            setPinsOutputRaw(resp.status + " " + body);
+            if (resp.ok) {
+              try {
+                var parsed = JSON.parse(body);
+                renderPins(parsed && parsed.pins ? parsed.pins : []);
+              } catch (e) {}
+            }
+          });
+        }).catch(function (err) {
+          setPinsOutputRaw(String(err));
+        });
+      }
+
+      function trustPin(serverId, toolName, force) {
+        fetch("/api/v1/pins/" + encodeURIComponent(serverId) + "/" + encodeURIComponent(toolName) + "/trust", {
+          method: "POST",
+          headers: authHeaders(true),
+          body: JSON.stringify({ force: Boolean(force) })
+        }).then(function (resp) {
+          return resp.text().then(function (body) {
+            setPinsOutputRaw(resp.status + " " + body);
+            if (resp.ok) {
+              fetchPins();
+            }
+          });
+        }).catch(function (err) {
+          setPinsOutputRaw(String(err));
+        });
+      }
+
+      btnRefreshPinsEl.addEventListener("click", function () {
+        fetchPins();
+      });
 
       btnHealthEl.addEventListener("click", function () {
         fetch("/api/v1/health", {
@@ -831,8 +1350,10 @@
         });
       });
 
+      window.setInterval(updateCountdowns, 1000);
       applyLanguage();
       startHITLStream();
+      fetchPins();
     })();
   </script>
 </body>

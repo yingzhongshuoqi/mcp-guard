@@ -200,11 +200,9 @@ func (d *Daemon) handleListPins(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if pins == nil {
-		pins = []store.ToolPin{}
-	}
+	records := toIPCPinRecords(pins)
 	writeJSONResponse(w, http.StatusOK, map[string]any{
-		"pins": pins,
+		"pins": records,
 	})
 }
 

@@ -1237,15 +1237,22 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 func toIPCPinRecords(pins []store.ToolPin) []ipc.PinRecord {
 	out := make([]ipc.PinRecord, len(pins))
 	for i, p := range pins {
+		var diffSummary []string
+		if p.Status == store.PinStatusDriftBlocked && p.PrevSchemaSnapshot != "" {
+			diffSummary = scanner.DiffToolSnapshots(p.PrevSchemaSnapshot, p.SchemaSnapshot).Summary
+		}
 		out[i] = ipc.PinRecord{
-			ServerID:       p.ServerID,
-			ToolName:       p.ToolName,
-			PinHash:        p.PinHash,
-			SchemaSnapshot: p.SchemaSnapshot,
-			Status:         p.Status,
-			FirstSeenAt:    p.FirstSeenAt,
-			UpdatedAt:      p.UpdatedAt,
-			Drifted:        p.Drifted || p.Status == store.PinStatusDriftBlocked,
+			ServerID:           p.ServerID,
+			ToolName:           p.ToolName,
+			PinHash:            p.PinHash,
+			SchemaSnapshot:     p.SchemaSnapshot,
+			PrevPinHash:        p.PrevPinHash,
+			PrevSchemaSnapshot: p.PrevSchemaSnapshot,
+			DiffSummary:        diffSummary,
+			Status:             p.Status,
+			FirstSeenAt:        p.FirstSeenAt,
+			UpdatedAt:          p.UpdatedAt,
+			Drifted:            p.Drifted || p.Status == store.PinStatusDriftBlocked,
 		}
 	}
 	return out

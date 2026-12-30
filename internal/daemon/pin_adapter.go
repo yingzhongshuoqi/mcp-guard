@@ -89,15 +89,22 @@ func mapStoreError(err error) error {
 func toScannerPinResults(pins []store.ToolPin) []scanner.PinVerifyResult {
 	out := make([]scanner.PinVerifyResult, len(pins))
 	for i, p := range pins {
+		var diffSummary []string
+		if p.Status == store.PinStatusDriftBlocked && p.PrevSchemaSnapshot != "" {
+			diffSummary = scanner.DiffToolSnapshots(p.PrevSchemaSnapshot, p.SchemaSnapshot).Summary
+		}
 		out[i] = scanner.PinVerifyResult{
-			ServerID:       p.ServerID,
-			ToolName:       p.ToolName,
-			PinHash:        p.PinHash,
-			SchemaSnapshot: p.SchemaSnapshot,
-			Status:         p.Status,
-			FirstSeenAt:    p.FirstSeenAt,
-			UpdatedAt:      p.UpdatedAt,
-			Drifted:        p.Drifted || p.Status == store.PinStatusDriftBlocked,
+			ServerID:           p.ServerID,
+			ToolName:           p.ToolName,
+			PinHash:            p.PinHash,
+			SchemaSnapshot:     p.SchemaSnapshot,
+			PrevPinHash:        p.PrevPinHash,
+			PrevSchemaSnapshot: p.PrevSchemaSnapshot,
+			DiffSummary:        diffSummary,
+			Status:             p.Status,
+			FirstSeenAt:        p.FirstSeenAt,
+			UpdatedAt:          p.UpdatedAt,
+			Drifted:            p.Drifted || p.Status == store.PinStatusDriftBlocked,
 		}
 	}
 	return out
