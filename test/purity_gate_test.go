@@ -126,6 +126,7 @@ func TestPurityGate_GoListDepsAndImports(t *testing.T) {
 	policyProxyPkgs := []string{
 		"./internal/proxy",
 		"./internal/policy",
+		"./internal/hook",
 	}
 	policyProxyForbiddenDeps := []string{
 		"github.com/yingzhongshuoqi/mcp-guard/internal/daemon",
