@@ -3,9 +3,11 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -70,6 +72,8 @@ type SecurityConfig struct {
 	AutoWorkspaceFromArgs       bool                 `yaml:"auto_workspace_from_args,omitempty"`
 	AllowIntraWorkspaceSymlinks *bool                `yaml:"allow_intra_workspace_symlinks,omitempty"`
 	AllowedWorkspaceRoots       []string             `yaml:"allowed_workspace_roots"`
+	RedactInboundSecrets        bool                 `yaml:"redact_inbound_secrets,omitempty"`
+	BlockInboundSecrets         bool                 `yaml:"block_inbound_secrets,omitempty"`
 	ClassifierHook              ClassifierHookConfig `yaml:"classifier_hook"`
 	TaintPolicy                 TaintPolicyConfig    `yaml:"taint_policy"`
 
@@ -104,6 +108,8 @@ type ServerConfig struct {
 	Transport            string                `yaml:"transport"` // "stdio" | "streamable-http"
 	UpstreamURL          string                `yaml:"upstream_url"`
 	AllowPrivateUpstream bool                  `yaml:"allow_private_upstream"` // default false
+	AllowRedirects       bool                  `yaml:"allow_redirects,omitempty"`
+	MaxRedirects         int                   `yaml:"max_redirects,omitempty"`
 	TrustOnFirstUse      bool                  `yaml:"trust_on_first_use"`     // default false
 	TrustOnFirstUseSet   bool                  `yaml:"-"`
 	TimeoutMs            int                   `yaml:"timeout_ms"` // default 5000
@@ -130,19 +136,29 @@ type ReverseRequestsConfig struct {
 }
 
 type SandboxConfig struct {
-	Mode          string              `yaml:"mode"` // "os" | "docker" | "none"
-	DockerOptions DockerOptionsConfig `yaml:"docker_options"`
+	Mode                string              `yaml:"mode"` // "os" | "docker" | "none"
+	RequireDirIsolation bool                `yaml:"require_dir_isolation,omitempty"`
+	EnableSeatbelt      *bool               `yaml:"enable_seatbelt,omitempty"`
+	RestrictNetwork     *bool               `yaml:"restrict_network,omitempty"`
+	AllowedNetPorts     []uint16            `yaml:"allowed_net_ports,omitempty"`
+	CPULimitSec         uint64              `yaml:"cpu_limit_sec,omitempty"`
+	DockerOptions       DockerOptionsConfig `yaml:"docker_options"`
 }
 
 type DockerOptionsConfig struct {
-	Image          string `yaml:"image,omitempty"`
-	Network        string `yaml:"network"`
-	ReadOnlyRoot   bool   `yaml:"read_only_root"`
-	ReadOnly       bool   `yaml:"read_only"`
-	MemoryMB       int    `yaml:"memory_mb"`
-	Memory         string `yaml:"memory"`
-	PidsLimit      int    `yaml:"pids_limit"`
-	ContainerReuse string `yaml:"container_reuse"`
+	Image          string   `yaml:"image,omitempty"`
+	Network        string   `yaml:"network"`
+	ReadOnlyRoot   bool     `yaml:"read_only_root"`
+	ReadOnly       bool     `yaml:"read_only"`
+	MemoryMB       int      `yaml:"memory_mb"`
+	Memory         string   `yaml:"memory"`
+	PidsLimit      int      `yaml:"pids_limit"`
+	NanoCPUs       int64    `yaml:"nano_cpus,omitempty"`
+	CPUs           float64  `yaml:"cpus,omitempty"`
+	MemorySwap     int64    `yaml:"memory_swap,omitempty"`
+	NofileLimit    int64    `yaml:"nofile_limit,omitempty"`
+	AllowedRoots   []string `yaml:"allowed_roots,omitempty"`
+	ContainerReuse string   `yaml:"container_reuse"`
 }
 
 type AllowToolConfig struct {
@@ -207,6 +223,8 @@ func (s *SecurityConfig) UnmarshalYAML(value *yaml.Node) error {
 		AutoWorkspaceFromArgs       bool                 `yaml:"auto_workspace_from_args,omitempty"`
 		AllowIntraWorkspaceSymlinks *bool                `yaml:"allow_intra_workspace_symlinks,omitempty"`
 		AllowedWorkspaceRoots       []string             `yaml:"allowed_workspace_roots"`
+		RedactInboundSecrets        bool                 `yaml:"redact_inbound_secrets,omitempty"`
+		BlockInboundSecrets         bool                 `yaml:"block_inbound_secrets,omitempty"`
 		ClassifierHook              ClassifierHookConfig `yaml:"classifier_hook"`
 		TaintPolicy                 TaintPolicyConfig    `yaml:"taint_policy"`
 	}
@@ -221,6 +239,8 @@ func (s *SecurityConfig) UnmarshalYAML(value *yaml.Node) error {
 		AutoWorkspaceFromArgs:       s.AutoWorkspaceFromArgs,
 		AllowIntraWorkspaceSymlinks: s.AllowIntraWorkspaceSymlinks,
 		AllowedWorkspaceRoots:       s.AllowedWorkspaceRoots,
+		RedactInboundSecrets:        s.RedactInboundSecrets,
+		BlockInboundSecrets:         s.BlockInboundSecrets,
 		ClassifierHook:              s.ClassifierHook,
 		TaintPolicy:                 s.TaintPolicy,
 	}
@@ -237,6 +257,8 @@ func (s *SecurityConfig) UnmarshalYAML(value *yaml.Node) error {
 	s.AutoWorkspaceFromArgs = raw.AutoWorkspaceFromArgs
 	s.AllowIntraWorkspaceSymlinks = raw.AllowIntraWorkspaceSymlinks
 	s.AllowedWorkspaceRoots = raw.AllowedWorkspaceRoots
+	s.RedactInboundSecrets = raw.RedactInboundSecrets
+	s.BlockInboundSecrets = raw.BlockInboundSecrets
 	s.ClassifierHook = raw.ClassifierHook
 	s.TaintPolicy = raw.TaintPolicy
 
@@ -306,6 +328,8 @@ func (s SecurityConfig) MarshalYAML() (any, error) {
 		AutoWorkspaceFromArgs       bool                 `yaml:"auto_workspace_from_args,omitempty"`
 		AllowIntraWorkspaceSymlinks *bool                `yaml:"allow_intra_workspace_symlinks,omitempty"`
 		AllowedWorkspaceRoots       []string             `yaml:"allowed_workspace_roots,omitempty"`
+		RedactInboundSecrets        bool                 `yaml:"redact_inbound_secrets,omitempty"`
+		BlockInboundSecrets         bool                 `yaml:"block_inbound_secrets,omitempty"`
 		ClassifierHook              ClassifierHookConfig `yaml:"classifier_hook"`
 		TaintPolicy                 TaintPolicyConfig    `yaml:"taint_policy,omitempty"`
 	}
@@ -321,6 +345,8 @@ func (s SecurityConfig) MarshalYAML() (any, error) {
 		AutoWorkspaceFromArgs:       s.AutoWorkspaceFromArgs,
 		AllowIntraWorkspaceSymlinks: s.AllowIntraWorkspaceSymlinks,
 		AllowedWorkspaceRoots:       s.AllowedWorkspaceRoots,
+		RedactInboundSecrets:        s.RedactInboundSecrets,
+		BlockInboundSecrets:         s.BlockInboundSecrets,
 		ClassifierHook:              s.ClassifierHook,
 		TaintPolicy:                 s.TaintPolicy,
 	}, nil
@@ -771,6 +797,9 @@ func (c *Config) Validate() error {
 		if srv.TimeoutMs < 0 {
 			return fmt.Errorf("server %q: invalid timeout_ms %d: must be >= 0", id, srv.TimeoutMs)
 		}
+		if srv.MaxRedirects < 0 {
+			return fmt.Errorf("server %q: invalid max_redirects %d: must be >= 0", id, srv.MaxRedirects)
+		}
 
 		if err := validateReverseRequestAction(srv.ReverseRequests.Sampling); err != nil {
 			return fmt.Errorf("server %q: reverse_requests.sampling: %w", id, err)
@@ -784,6 +813,27 @@ func (c *Config) Validate() error {
 			case "os", "docker", "none":
 			default:
 				return fmt.Errorf("server %q: invalid sandbox.mode %q (expected \"os\", \"docker\", or \"none\")", id, srv.Sandbox.Mode)
+			}
+		}
+		if srv.Sandbox.RequireDirIsolation && srv.Sandbox.EnableSeatbelt != nil && !*srv.Sandbox.EnableSeatbelt {
+			return fmt.Errorf("server %q: sandbox.enable_seatbelt cannot be false when sandbox.require_dir_isolation is true", id)
+		}
+
+		if srv.Sandbox.DockerOptions.NanoCPUs < 0 {
+			return fmt.Errorf("server %q: invalid sandbox.docker_options.nano_cpus %d: must be >= 0", id, srv.Sandbox.DockerOptions.NanoCPUs)
+		}
+		if srv.Sandbox.DockerOptions.CPUs < 0 || math.IsNaN(srv.Sandbox.DockerOptions.CPUs) || math.IsInf(srv.Sandbox.DockerOptions.CPUs, 0) {
+			return fmt.Errorf("server %q: invalid sandbox.docker_options.cpus %v: must be finite and >= 0", id, srv.Sandbox.DockerOptions.CPUs)
+		}
+		if srv.Sandbox.DockerOptions.MemorySwap < 0 {
+			return fmt.Errorf("server %q: invalid sandbox.docker_options.memory_swap %d: must be >= 0", id, srv.Sandbox.DockerOptions.MemorySwap)
+		}
+		if srv.Sandbox.DockerOptions.NofileLimit < 0 {
+			return fmt.Errorf("server %q: invalid sandbox.docker_options.nofile_limit %d: must be >= 0", id, srv.Sandbox.DockerOptions.NofileLimit)
+		}
+		if len(srv.Sandbox.DockerOptions.AllowedRoots) > 0 && len(c.Security.AllowedWorkspaceRoots) > 0 {
+			if err := validateDockerAllowedRootsSubset(srv.Sandbox.DockerOptions.AllowedRoots, c.Security.AllowedWorkspaceRoots); err != nil {
+				return fmt.Errorf("server %q: sandbox.docker_options.allowed_roots: %w", id, err)
 			}
 		}
 
@@ -849,6 +899,71 @@ func (c *Config) Validate() error {
 	}
 
 	return nil
+}
+
+func validateDockerAllowedRootsSubset(dockerRoots, workspaceRoots []string) error {
+	for i, dr := range dockerRoots {
+		if strings.TrimSpace(dr) == "" {
+			return fmt.Errorf("entry [%d] cannot be empty", i)
+		}
+		matched := false
+		for _, wr := range workspaceRoots {
+			if strings.TrimSpace(wr) == "" {
+				continue
+			}
+			if isConfigRootContained(dr, wr) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("root %q must be within security.allowed_workspace_roots", dr)
+		}
+	}
+	return nil
+}
+
+func isConfigRootContained(candidate, base string) bool {
+	candNorm, candWin := normalizeConfigRootPath(candidate)
+	baseNorm, baseWin := normalizeConfigRootPath(base)
+	if candNorm == "" || baseNorm == "" || candWin != baseWin {
+		return false
+	}
+	if candNorm == baseNorm {
+		return true
+	}
+	if baseWin {
+		// Windows drive root looks like "c:/"
+		if strings.HasSuffix(baseNorm, ":/") {
+			return strings.HasPrefix(candNorm, baseNorm)
+		}
+		return strings.HasPrefix(candNorm, baseNorm+"/")
+	}
+	if baseNorm == "/" {
+		return strings.HasPrefix(candNorm, "/")
+	}
+	return strings.HasPrefix(candNorm, baseNorm+"/")
+}
+
+func normalizeConfigRootPath(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' {
+		s = strings.ReplaceAll(s, "\\", "/")
+		drive := strings.ToLower(s[:2])
+		rest := s[2:]
+		if rest == "" || rest[0] != '/' {
+			rest = "/" + rest
+		}
+		cleaned := path.Clean(rest)
+		if cleaned == "/" {
+			return drive + "/", true
+		}
+		return drive + strings.ToLower(cleaned), true
+	}
+	return path.Clean(s), false
 }
 
 func hasHeaderKeyControlOrSpace(s string) bool {

@@ -307,6 +307,29 @@ func (d *Daemon) Start(ctx context.Context) error {
 		}
 	}
 
+	nowMs := time.Now().UnixMilli()
+	activeTaints, err := d.store.LoadAllSessionTaintsForRestore(ctx, nowMs)
+	if err != nil {
+		cleanupObservability()
+		cleanupStore()
+		d.mu.Unlock()
+		return fmt.Errorf("load active session taints: %w", err)
+	}
+	if len(activeTaints) > 0 {
+		restored := make([]ipc.TaintState, 0, len(activeTaints))
+		for _, rec := range activeTaints {
+			restored = append(restored, ipc.TaintState{
+				SessionID:    rec.SessionID,
+				TaintFlags:   rec.TaintLevel,
+				ActiveTaints: append([]string(nil), rec.Sources...),
+				TaintEpoch:   rec.TaintEpoch,
+				TaintReason:  rec.TaintReason,
+				ExpiresAtMs:  rec.ExpiresAt,
+			})
+		}
+		d.taint.Restore(restored, nowMs)
+	}
+
 	ipcLn, err := ipc.Listen(d.stateDir)
 	if err != nil {
 		cleanupObservability()
@@ -411,9 +434,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.touchActivity()
 	d.mu.Unlock()
 
-	d.wg.Add(2)
+	d.wg.Add(3)
 	go d.serveIPC(ipcLn)
 	go d.serveHTTP(srv, httpLn)
+	go d.monitorTaintAndLeaseTTL()
 	if d.idleTimeout > 0 {
 		d.wg.Add(1)
 		go d.monitorIdle(d.idleTimeout)
@@ -1276,6 +1300,8 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				killed := d.IsKilled()
 				if killed {
 					code = ipc.CodePermissionDenied
+				} else if pe, ok := protocol.AsProtocolError(err); ok && (pe.Code == protocol.ErrPolicyDenied || pe.Code == protocol.ErrKillSwitchActive) {
+					code = ipc.CodePermissionDenied
 				}
 				_ = writeIPCJSON(conn, ipc.Response{
 					ID:     req.ID,
@@ -1581,6 +1607,40 @@ func (d *Daemon) IdleTimeout() time.Duration {
 		return 0
 	}
 	return d.idleTimeout
+}
+
+func (d *Daemon) monitorTaintAndLeaseTTL() {
+	defer d.wg.Done()
+	tick := 5 * time.Second
+	if d.cfg != nil && d.cfg.Security.TaintPolicy.TTLSec > 0 {
+		candidate := time.Duration(d.cfg.Security.TaintPolicy.TTLSec) * time.Second / 2
+		if candidate < 50*time.Millisecond {
+			candidate = 50 * time.Millisecond
+		}
+		if candidate < tick {
+			tick = candidate
+		}
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-d.shutdownCh:
+			return
+		case <-ticker.C:
+			nowMs := time.Now().UnixMilli()
+			if d.taint != nil {
+				d.taint.EvictExpired(nowMs)
+			}
+			if st := d.getStore(); st != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = st.CleanupExpiredSessionTaints(ctx, nowMs)
+				_, _ = st.CleanupExpiredLeases(ctx, nowMs)
+				cancel()
+			}
+		}
+	}
 }
 
 func (d *Daemon) monitorIdle(idleTimeout time.Duration) {

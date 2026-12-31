@@ -9,22 +9,26 @@ import (
 	"strings"
 )
 
-// ToolSnapshotDiff captures semantic differences between two canonical tool schema snapshots.
+// ToolSnapshotDiff captures semantic differences between two canonical tool, resource, or prompt snapshots.
 type ToolSnapshotDiff struct {
-	Changed         bool     `json:"changed"`
-	Summary         []string `json:"summary"`
-	TitleChanged    bool     `json:"title_changed,omitempty"`
-	DescChanged     bool     `json:"description_changed,omitempty"`
-	SchemaChanged   bool     `json:"schema_changed,omitempty"`
-	AddedProps      []string `json:"added_properties,omitempty"`
-	RemovedProps    []string `json:"removed_properties,omitempty"`
-	ModifiedProps   []string `json:"modified_properties,omitempty"`
-	AddedRequired   []string `json:"added_required,omitempty"`
-	RemovedRequired []string `json:"removed_required,omitempty"`
-	EnumChanges     []string `json:"enum_changes,omitempty"`
-	OutputChanged   bool     `json:"output_schema_changed,omitempty"`
-	AnnotChanged    bool     `json:"annotations_changed,omitempty"`
-	MetaChanged     bool     `json:"meta_changed,omitempty"`
+	Changed          bool     `json:"changed"`
+	Summary          []string `json:"summary"`
+	KindChanged      bool     `json:"kind_changed,omitempty"`
+	URIChanged       bool     `json:"uri_changed,omitempty"`
+	MimeTypeChanged  bool     `json:"mime_type_changed,omitempty"`
+	ArgumentsChanged bool     `json:"arguments_changed,omitempty"`
+	TitleChanged     bool     `json:"title_changed,omitempty"`
+	DescChanged      bool     `json:"description_changed,omitempty"`
+	SchemaChanged    bool     `json:"schema_changed,omitempty"`
+	AddedProps       []string `json:"added_properties,omitempty"`
+	RemovedProps     []string `json:"removed_properties,omitempty"`
+	ModifiedProps    []string `json:"modified_properties,omitempty"`
+	AddedRequired    []string `json:"added_required,omitempty"`
+	RemovedRequired  []string `json:"removed_required,omitempty"`
+	EnumChanges      []string `json:"enum_changes,omitempty"`
+	OutputChanged    bool     `json:"output_schema_changed,omitempty"`
+	AnnotChanged     bool     `json:"annotations_changed,omitempty"`
+	MetaChanged      bool     `json:"meta_changed,omitempty"`
 }
 
 // DiffToolSnapshots computes a deterministic semantic diff between two JSON tool snapshots.
@@ -46,6 +50,54 @@ func DiffToolSnapshots(oldSnap, newSnap string) ToolSnapshotDiff {
 	}
 
 	var diff ToolSnapshotDiff
+
+	if !canonicalEqual(oldObj["kind"], newObj["kind"]) {
+		diff.KindChanged = true
+		diff.Summary = append(diff.Summary, fmt.Sprintf("kind changed: %s -> %s",
+			formatCompactJSON(oldObj["kind"]),
+			formatCompactJSON(newObj["kind"]),
+		))
+	}
+
+	if !canonicalEqual(oldObj["name"], newObj["name"]) {
+		diff.Changed = true
+		diff.Summary = append(diff.Summary, fmt.Sprintf("name changed: %q -> %q",
+			formatSafeSnapshotText(oldObj["name"]),
+			formatSafeSnapshotText(newObj["name"]),
+		))
+	}
+
+	if !canonicalEqual(oldObj["uri"], newObj["uri"]) {
+		diff.URIChanged = true
+		diff.Summary = append(diff.Summary, fmt.Sprintf("uri changed: %q -> %q",
+			formatSafeSnapshotText(oldObj["uri"]),
+			formatSafeSnapshotText(newObj["uri"]),
+		))
+	}
+
+	if !canonicalEqual(oldObj["uriTemplate"], newObj["uriTemplate"]) {
+		diff.URIChanged = true
+		diff.Summary = append(diff.Summary, fmt.Sprintf("uriTemplate changed: %q -> %q",
+			formatSafeSnapshotText(oldObj["uriTemplate"]),
+			formatSafeSnapshotText(newObj["uriTemplate"]),
+		))
+	}
+
+	if !canonicalEqual(oldObj["mimeType"], newObj["mimeType"]) {
+		diff.MimeTypeChanged = true
+		diff.Summary = append(diff.Summary, fmt.Sprintf("mimeType changed: %q -> %q",
+			formatSafeSnapshotText(oldObj["mimeType"]),
+			formatSafeSnapshotText(newObj["mimeType"]),
+		))
+	}
+
+	if !canonicalEqual(oldObj["arguments"], newObj["arguments"]) {
+		diff.ArgumentsChanged = true
+		diff.Summary = append(diff.Summary, fmt.Sprintf("arguments changed: %s -> %s",
+			formatCompactJSON(oldObj["arguments"]),
+			formatCompactJSON(newObj["arguments"]),
+		))
+	}
 
 	if !canonicalEqual(oldObj["title"], newObj["title"]) {
 		diff.TitleChanged = true
@@ -91,6 +143,10 @@ func DiffToolSnapshots(oldSnap, newSnap string) ToolSnapshotDiff {
 	}
 
 	diff.Changed = diff.Changed ||
+		diff.KindChanged ||
+		diff.URIChanged ||
+		diff.MimeTypeChanged ||
+		diff.ArgumentsChanged ||
 		diff.TitleChanged ||
 		diff.DescChanged ||
 		diff.SchemaChanged ||
@@ -148,11 +204,30 @@ func ClassifyDriftLevel(oldSnap, newSnap string, poisonFindings []ScanFinding) i
 		return 0
 	}
 
-	// server_id, name, and execution changes are always Level 2.
+	// server_id, kind, name, uri, uriTemplate, mimeType, arguments, and execution changes are always Level 2.
 	if !canonicalEqual(oldObj["server_id"], newObj["server_id"]) ||
+		!canonicalEqual(oldObj["kind"], newObj["kind"]) ||
 		!canonicalEqual(oldObj["name"], newObj["name"]) ||
+		!canonicalEqual(oldObj["uri"], newObj["uri"]) ||
+		!canonicalEqual(oldObj["uriTemplate"], newObj["uriTemplate"]) ||
+		!canonicalEqual(oldObj["mimeType"], newObj["mimeType"]) ||
+		!canonicalEqual(oldObj["arguments"], newObj["arguments"]) ||
 		!canonicalEqual(oldObj["execution"], newObj["execution"]) {
 		return 2
+	}
+
+	// Any non-_meta structural change in unknown snapshot fields is Level 2.
+	for _, k := range unionSortedKeys(oldObj, newObj) {
+		switch k {
+		case "server_id", "kind", "name", "uri", "uriTemplate", "mimeType", "arguments",
+			"title", "description", "canonical_input_schema", "inputSchema",
+			"outputSchema", "execution", "annotations", "_meta":
+			continue
+		default:
+			if !canonicalEqual(oldObj[k], newObj[k]) {
+				return 2
+			}
+		}
 	}
 
 	// Top-level description only permits whitespace-only differences.
@@ -177,6 +252,12 @@ func ClassifyDriftLevel(oldSnap, newSnap string, poisonFindings []ScanFinding) i
 
 	if schemaEqual && outputEqual && annotEqual {
 		return 0
+	}
+
+	// Resources and prompts do not support Level 1 tool schema/annotation evolution;
+	// any structural change outside harmless metadata/title/whitespace is Level 2.
+	if oldObj["kind"] != nil || newObj["kind"] != nil {
+		return 2
 	}
 
 	// Level 1 checks:

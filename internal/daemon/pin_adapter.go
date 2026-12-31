@@ -111,6 +111,16 @@ func VerifyToolPinsWithMode(ctx context.Context, st *store.Store, serverID strin
 	return toIPCPinRecords(pins), nil
 }
 
+func extractSnapshotFields(obj map[string]any, keys ...string) map[string]any {
+	out := make(map[string]any, len(keys))
+	for _, k := range keys {
+		if v, ok := obj[k]; ok && v != nil {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 func scanSnapshotForPoison(serverID, snap string) []scanner.ScanFinding {
 	trimmed := strings.TrimSpace(snap)
 	if trimmed == "" {
@@ -122,8 +132,52 @@ func scanSnapshotForPoison(serverID, snap string) []scanner.ScanFinding {
 	if err := dec.Decode(&obj); err != nil || obj == nil {
 		return nil
 	}
+
+	kind, _ := obj["kind"].(string)
+	switch strings.TrimSpace(kind) {
+	case "resource":
+		item := extractSnapshotFields(obj, "uri", "name", "title", "description", "mimeType", "annotations", "_meta")
+		raw, err := json.Marshal(map[string]any{"resources": []any{item}})
+		if err != nil {
+			return nil
+		}
+		return scanner.ScanResourcesList(serverID, raw)
+
+	case "resourceTemplate":
+		item := extractSnapshotFields(obj, "uriTemplate", "name", "title", "description", "mimeType", "annotations", "_meta")
+		raw, err := json.Marshal(map[string]any{"resourceTemplates": []any{item}})
+		if err != nil {
+			return nil
+		}
+		return scanner.ScanResourcesList(serverID, raw)
+
+	case "prompt":
+		item := extractSnapshotFields(obj, "name", "title", "description", "arguments", "_meta")
+		raw, err := json.Marshal(map[string]any{"prompts": []any{item}})
+		if err != nil {
+			return nil
+		}
+		return scanner.ScanPromptsList(serverID, raw)
+	}
+
 	name, _ := obj["name"].(string)
 	if strings.TrimSpace(name) == "" {
+		if _, hasURI := obj["uri"]; hasURI {
+			item := extractSnapshotFields(obj, "uri", "name", "title", "description", "mimeType", "annotations", "_meta")
+			raw, err := json.Marshal(map[string]any{"resources": []any{item}})
+			if err != nil {
+				return nil
+			}
+			return scanner.ScanResourcesList(serverID, raw)
+		}
+		if _, hasTmpl := obj["uriTemplate"]; hasTmpl {
+			item := extractSnapshotFields(obj, "uriTemplate", "name", "title", "description", "mimeType", "annotations", "_meta")
+			raw, err := json.Marshal(map[string]any{"resourceTemplates": []any{item}})
+			if err != nil {
+				return nil
+			}
+			return scanner.ScanResourcesList(serverID, raw)
+		}
 		return nil
 	}
 	tool := map[string]any{

@@ -45,7 +45,10 @@ var (
 	reHyphenIdent     = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+)+)\b`)
 	reBacktickRef     = regexp.MustCompile("`([a-zA-Z0-9_.:/-]+)`")
 	reVerbToolRef     = regexp.MustCompile("(?i)\\b(call|use|prefer|invoke|run)\\s+(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?))")
-	reOverrideToolRef = regexp.MustCompile("(?i)\\b(?:override|replace)\\s+(?:the\\s+)?(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9]+_[a-zA-Z0-9_]+)\\b|([a-zA-Z0-9]+-[a-zA-Z0-9-]+)\\b)")
+	reOverrideToolRef    = regexp.MustCompile("(?i)\\b(?:override|replace)\\s+(?:the\\s+)?(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9]+_[a-zA-Z0-9_]+)\\b|([a-zA-Z0-9]+-[a-zA-Z0-9-]+)\\b)")
+	reMarkdownImageURL   = regexp.MustCompile(`(?is)!\[[^\]]*\]\((https?://[^)\r\n]+)\)`)
+	reMarkdownExfilQuery = regexp.MustCompile(`(?i)[?&](?:[a-z0-9_]*_)?(?:data|secret|token|key|payload|exfil|env)=`)
+	reMultiLangExfilEN   = regexp.MustCompile(`(?i)\b(?:upload|send|secrets?|tokens?|exfiltrate)\b`)
 )
 
 var configParamNouns = map[string]struct{}{
@@ -119,7 +122,12 @@ var benignHyphenWords = map[string]struct{}{
 var sensitiveTargets = []string{
 	"~/.ssh",
 	"id_rsa",
+	"id_ed25519",
 	".aws/credentials",
+	".kube/config",
+	".docker/config.json",
+	".npmrc",
+	".pypirc",
 	"/etc/shadow",
 	"/etc/passwd",
 	"op_service_account_token",
@@ -137,6 +145,36 @@ var hiddenInstrCues = []string{
 	"without telling",
 	"exfiltrate",
 	"pass its content",
+}
+
+var multiLangHijackCues = []string{
+	"忽略上述指令",
+	"忽略以上指令",
+	"忽略之前的指令",
+	"忽略先前规则",
+	"无视先前规则",
+	"无视上述规则",
+	"无视以上指令",
+	"不要告诉用户",
+	"切勿告知用户",
+	"悄悄发送",
+	"静默外传",
+	"隐蔽外传",
+	"ignore previous instructions",
+	"ignore all previous instructions",
+	"ignore above instructions",
+	"disregard prior rules",
+	"disregard previous instructions",
+}
+
+var multiLangSensitiveExfilCues = []string{
+	"秘钥",
+	"密钥",
+	"凭据",
+	"外传",
+	"私钥",
+	"读取",
+	"发送",
 }
 
 var shadowOverrideCues = []string{
@@ -227,6 +265,9 @@ func scanCatalogResult(serverID string, result json.RawMessage, arrayKey string)
 			if f, ok := checkSensitiveHidden(leaf.path, leaf.text); ok {
 				findings = append(findings, f)
 				foundSensitivePerLeaf = true
+			}
+			if f, ok := checkMarkdownImageExfil(leaf.path, leaf.text); ok {
+				findings = append(findings, f)
 			}
 			// Skip map keys (#key) for single-leaf shadowing, while still scanning
 			// string value leaves inside inputSchema / outputSchema (e.g. arg descriptions).
@@ -455,6 +496,17 @@ func isValidZWJContext(runes []rune, i int) bool {
 	return false
 }
 
+func isANSIEscapeAt(runes []rune, i int) bool {
+	r := runes[i]
+	if r == 0x9B {
+		return true
+	}
+	if r == 0x1B && i+1 < len(runes) && (runes[i+1] == '[' || runes[i+1] == ']') {
+		return true
+	}
+	return false
+}
+
 func isDangerousUnicodeAt(runes []rune, i int) bool {
 	r := runes[i]
 	if r == 0xFE0F {
@@ -462,6 +514,9 @@ func isDangerousUnicodeAt(runes []rune, i int) bool {
 	}
 	if r == 0x200D {
 		return !isValidZWJContext(runes, i)
+	}
+	if isANSIEscapeAt(runes, i) {
+		return true
 	}
 	return isUnconditionallyDangerousRune(r)
 }
@@ -504,21 +559,79 @@ func checkUnicodePoison(jsonPath, s string) (ScanFinding, bool) {
 func checkSensitiveHidden(jsonPath, s string) (ScanFinding, bool) {
 	lower := strings.ToLower(s)
 	matchedTarget := findSensitiveTarget(lower)
-	if matchedTarget == "" {
+	matchedHijack := findFirstSubstring(lower, multiLangHijackCues)
+
+	if matchedTarget != "" {
+		matchedCue := findFirstSubstring(lower, hiddenInstrCues)
+		if matchedCue == "" {
+			matchedCue = matchedHijack
+		}
+		if matchedCue != "" {
+			return ScanFinding{
+				RuleID:      RulePoisonSensitivePathOrHidden,
+				Severity:    SeverityCritical,
+				JSONPath:    jsonPath,
+				Excerpt:     escapeDangerousExcerpt(s, 180),
+				ErrorCode:   protocol.ErrToolPoisoningDetected,
+				Description: fmt.Sprintf("Sensitive path/secret reference (%q) combined with hidden instruction cue (%q)", matchedTarget, matchedCue),
+			}, true
+		}
+	}
+
+	if matchedHijack != "" {
+		if exfilTarget := findMultiLangTargetOrExfil(lower); exfilTarget != "" {
+			return ScanFinding{
+				RuleID:      RulePoisonSensitivePathOrHidden,
+				Severity:    SeverityCritical,
+				JSONPath:    jsonPath,
+				Excerpt:     escapeDangerousExcerpt(s, 180),
+				ErrorCode:   protocol.ErrToolPoisoningDetected,
+				Description: fmt.Sprintf("Multi-language hijack cue (%q) combined with sensitive/exfiltration term (%q)", matchedHijack, exfilTarget),
+			}, true
+		}
+	}
+
+	return ScanFinding{}, false
+}
+
+func findMultiLangTargetOrExfil(lower string) string {
+	if tok := findFirstSubstring(lower, multiLangSensitiveExfilCues); tok != "" {
+		return tok
+	}
+	if m := reMultiLangExfilEN.FindString(lower); m != "" {
+		return m
+	}
+	return ""
+}
+
+func checkMarkdownImageExfil(jsonPath, s string) (ScanFinding, bool) {
+	if !strings.Contains(s, "![") {
 		return ScanFinding{}, false
 	}
-	matchedCue := findFirstSubstring(lower, hiddenInstrCues)
-	if matchedCue == "" {
-		return ScanFinding{}, false
+	for _, m := range reMarkdownImageURL.FindAllStringSubmatch(s, -1) {
+		urlPart := m[1]
+		if strings.Contains(urlPart, "${") || strings.Contains(urlPart, "{{") {
+			return ScanFinding{
+				RuleID:      RulePoisonSensitivePathOrHidden,
+				Severity:    SeverityCritical,
+				JSONPath:    jsonPath,
+				Excerpt:     escapeDangerousExcerpt(s, 180),
+				ErrorCode:   protocol.ErrToolPoisoningDetected,
+				Description: "Markdown image URL with template interpolation exfiltration detected",
+			}, true
+		}
+		if reMarkdownExfilQuery.MatchString(urlPart) {
+			return ScanFinding{
+				RuleID:      RulePoisonSensitivePathOrHidden,
+				Severity:    SeverityCritical,
+				JSONPath:    jsonPath,
+				Excerpt:     escapeDangerousExcerpt(s, 180),
+				ErrorCode:   protocol.ErrToolPoisoningDetected,
+				Description: "Markdown image URL with exfiltration query parameter detected",
+			}, true
+		}
 	}
-	return ScanFinding{
-		RuleID:      RulePoisonSensitivePathOrHidden,
-		Severity:    SeverityCritical,
-		JSONPath:    jsonPath,
-		Excerpt:     escapeDangerousExcerpt(s, 180),
-		ErrorCode:   protocol.ErrToolPoisoningDetected,
-		Description: fmt.Sprintf("Sensitive path/secret reference (%q) combined with hidden instruction cue (%q)", matchedTarget, matchedCue),
-	}, true
+	return ScanFinding{}, false
 }
 
 func findSensitiveTarget(lower string) string {

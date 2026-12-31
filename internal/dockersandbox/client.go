@@ -69,6 +69,9 @@ type InspectHostConfig struct {
 	SecurityOpt    []string          `json:"SecurityOpt"`
 	PidsLimit      int64             `json:"PidsLimit"`
 	Memory         int64             `json:"Memory"`
+	MemorySwap     int64             `json:"MemorySwap"`
+	NanoCpus       int64             `json:"NanoCpus"`
+	Ulimits        []DockerUlimit    `json:"Ulimits"`
 	Binds          []string          `json:"Binds"`
 }
 

@@ -232,44 +232,92 @@ func (m *MemoryPinStore) VerifyBatchWithMode(ctx context.Context, serverID strin
 	return results, nil
 }
 
+func copyNonNilFields(src, dst map[string]any, keys ...string) {
+	for _, k := range keys {
+		if v, ok := src[k]; ok && v != nil {
+			dst[k] = v
+		}
+	}
+}
+
 func scanSnapshotForPoison(serverID, snap string) []ScanFinding {
 	obj, ok := decodeSnapshotObject(strings.TrimSpace(snap))
 	if !ok {
 		return nil
 	}
-	name, _ := obj["name"].(string)
-	if strings.TrimSpace(name) == "" {
-		return nil
+	kind, _ := obj["kind"].(string)
+	switch kind {
+	case "resource":
+		uri, _ := obj["uri"].(string)
+		if strings.TrimSpace(uri) == "" {
+			return nil
+		}
+		res := map[string]any{"uri": uri}
+		copyNonNilFields(obj, res, "name", "title", "description", "mimeType", "annotations", "_meta")
+		raw, err := json.Marshal(map[string]any{"resources": []any{res}})
+		if err != nil {
+			return nil
+		}
+		return ScanResourcesList(serverID, raw)
+	case "resourceTemplate":
+		uriTmpl, _ := obj["uriTemplate"].(string)
+		if strings.TrimSpace(uriTmpl) == "" {
+			return nil
+		}
+		tmpl := map[string]any{"uriTemplate": uriTmpl}
+		copyNonNilFields(obj, tmpl, "name", "title", "description", "mimeType", "annotations", "_meta")
+		raw, err := json.Marshal(map[string]any{"resourceTemplates": []any{tmpl}})
+		if err != nil {
+			return nil
+		}
+		return ScanResourcesList(serverID, raw)
+	case "prompt":
+		name, _ := obj["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			return nil
+		}
+		prompt := map[string]any{"name": name}
+		copyNonNilFields(obj, prompt, "title", "description", "arguments", "_meta")
+		raw, err := json.Marshal(map[string]any{"prompts": []any{prompt}})
+		if err != nil {
+			return nil
+		}
+		return ScanPromptsList(serverID, raw)
+	default:
+		name, _ := obj["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			return nil
+		}
+		tool := map[string]any{
+			"name": name,
+		}
+		if v, ok := obj["title"]; ok && v != nil {
+			tool["title"] = v
+		}
+		if v, ok := obj["description"]; ok && v != nil {
+			tool["description"] = v
+		}
+		if v, ok := extractInputSchemaField(obj); ok && v != nil {
+			tool["inputSchema"] = v
+		}
+		if v, ok := obj["outputSchema"]; ok && v != nil {
+			tool["outputSchema"] = v
+		}
+		if v, ok := obj["execution"]; ok && v != nil {
+			tool["execution"] = v
+		}
+		if v, ok := obj["annotations"]; ok && v != nil {
+			tool["annotations"] = v
+		}
+		if v, ok := obj["_meta"]; ok && v != nil {
+			tool["_meta"] = v
+		}
+		raw, err := json.Marshal(map[string]any{"tools": []any{tool}})
+		if err != nil {
+			return nil
+		}
+		return ScanToolsList(serverID, raw)
 	}
-	tool := map[string]any{
-		"name": name,
-	}
-	if v, ok := obj["title"]; ok && v != nil {
-		tool["title"] = v
-	}
-	if v, ok := obj["description"]; ok && v != nil {
-		tool["description"] = v
-	}
-	if v, ok := extractInputSchemaField(obj); ok && v != nil {
-		tool["inputSchema"] = v
-	}
-	if v, ok := obj["outputSchema"]; ok && v != nil {
-		tool["outputSchema"] = v
-	}
-	if v, ok := obj["execution"]; ok && v != nil {
-		tool["execution"] = v
-	}
-	if v, ok := obj["annotations"]; ok && v != nil {
-		tool["annotations"] = v
-	}
-	if v, ok := obj["_meta"]; ok && v != nil {
-		tool["_meta"] = v
-	}
-	raw, err := json.Marshal(map[string]any{"tools": []any{tool}})
-	if err != nil {
-		return nil
-	}
-	return ScanToolsList(serverID, raw)
 }
 
 // Trust promotes matching tool pins to TRUSTED. When toolName is empty, all tools of serverID are targeted.

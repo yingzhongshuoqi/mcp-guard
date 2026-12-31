@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"math"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -18,9 +19,18 @@ const (
 	DefaultNetworkMode = "none"
 	DefaultPidsLimit   = int64(64)
 	DefaultMemoryBytes = int64(256 * 1024 * 1024) // 256 MiB
+	DefaultNanoCPUs    = int64(1_000_000_000)     // 1 vCPU
+	DefaultNofileLimit = int64(1024)
 	DefaultTmpfsPath   = "/tmp"
 	DefaultTmpfsOpts   = "rw,noexec,nosuid,size=64m"
 )
+
+// DockerUlimit represents a Docker Engine HostConfig.Ulimits entry.
+type DockerUlimit struct {
+	Name string `json:"Name"`
+	Soft int64  `json:"Soft"`
+	Hard int64  `json:"Hard"`
+}
 
 // SandboxRequest describes a containerized command execution request under M4 Layer 3.
 type SandboxRequest struct {
@@ -36,6 +46,9 @@ type SandboxRequest struct {
 	MemoryMB      int
 	Memory        string
 	PidsLimit     int
+	NanoCPUs      int64
+	MemorySwap    int64
+	NofileLimit   int64
 	DockerOptions config.DockerOptionsConfig
 	OnStarted     func(ctx context.Context, containerID string) error
 }
@@ -73,6 +86,9 @@ type HostConfig struct {
 	SecurityOpt    []string          `json:"SecurityOpt"`
 	PidsLimit      int64             `json:"PidsLimit"`
 	Memory         int64             `json:"Memory"`
+	MemorySwap     int64             `json:"MemorySwap"`
+	NanoCpus       int64             `json:"NanoCpus"`
+	Ulimits        []DockerUlimit    `json:"Ulimits,omitempty"`
 }
 
 // ParseMemoryBytes parses Docker-style memory strings such as "256m", "512MiB", "1g", or "268435456".
@@ -182,9 +198,52 @@ func BuildCreatePayload(req SandboxRequest) (DockerCreatePayload, error) {
 		memoryBytes = int64(req.DockerOptions.MemoryMB) * 1024 * 1024
 	}
 
-	binds, err := buildWorkspaceBinds(req.AllowedRoots)
+	nanoCPUs := DefaultNanoCPUs
+	switch {
+	case req.NanoCPUs > 0:
+		nanoCPUs = req.NanoCPUs
+	case req.DockerOptions.NanoCPUs > 0:
+		nanoCPUs = req.DockerOptions.NanoCPUs
+	case req.DockerOptions.CPUs > 0:
+		derived := int64(math.Round(req.DockerOptions.CPUs * 1_000_000_000))
+		if derived > 0 {
+			nanoCPUs = derived
+		}
+	}
+
+	memorySwap := memoryBytes
+	switch {
+	case req.MemorySwap > 0:
+		memorySwap = req.MemorySwap
+	case req.DockerOptions.MemorySwap > 0:
+		memorySwap = req.DockerOptions.MemorySwap
+	}
+
+	nofileLimit := DefaultNofileLimit
+	switch {
+	case req.NofileLimit > 0:
+		nofileLimit = req.NofileLimit
+	case req.DockerOptions.NofileLimit > 0:
+		nofileLimit = req.DockerOptions.NofileLimit
+	}
+
+	effectiveRoots := req.AllowedRoots
+	if len(effectiveRoots) == 0 && len(req.DockerOptions.AllowedRoots) > 0 {
+		effectiveRoots = req.DockerOptions.AllowedRoots
+	}
+
+	binds, err := buildWorkspaceBinds(effectiveRoots)
 	if err != nil {
 		return DockerCreatePayload{}, err
+	}
+
+	workingDir := ""
+	if strings.TrimSpace(req.WorkDir) != "" {
+		translatedWD, err := TranslateHostWorkDir(req.WorkDir, effectiveRoots)
+		if err != nil {
+			return DockerCreatePayload{}, err
+		}
+		workingDir = translatedWD
 	}
 
 	cmdCopy := make([]string, len(req.Command))
@@ -201,7 +260,7 @@ func BuildCreatePayload(req SandboxRequest) (DockerCreatePayload, error) {
 		Cmd:          cmdCopy,
 		Env:          envCopy,
 		User:         DefaultUser,
-		WorkingDir:   strings.TrimSpace(req.WorkDir),
+		WorkingDir:   workingDir,
 		AttachStdout: true,
 		AttachStderr: true,
 		Tty:          false,
@@ -216,16 +275,32 @@ func BuildCreatePayload(req SandboxRequest) (DockerCreatePayload, error) {
 			SecurityOpt: []string{"no-new-privileges:true"},
 			PidsLimit:   pidsLimit,
 			Memory:      memoryBytes,
+			MemorySwap:  memorySwap,
+			NanoCpus:    nanoCPUs,
+			Ulimits: []DockerUlimit{
+				{
+					Name: "nofile",
+					Soft: nofileLimit,
+					Hard: nofileLimit,
+				},
+			},
 		},
 	}, nil
 }
 
-func buildWorkspaceBinds(roots []string) ([]string, error) {
+type workspaceBindEntry struct {
+	hostBind      string
+	normMatchPath string
+	containerDir  string
+	isWindows     bool
+}
+
+func buildWorkspaceBindEntries(roots []string) ([]workspaceBindEntry, error) {
 	if len(roots) == 0 {
 		return nil, nil
 	}
 	seen := make(map[string]struct{}, len(roots))
-	var binds []string
+	var entries []workspaceBindEntry
 	winIdx := 0
 
 	for _, raw := range roots {
@@ -234,11 +309,14 @@ func buildWorkspaceBinds(roots []string) ([]string, error) {
 			continue
 		}
 		if isWindowsDrivePath(trimmed) {
-			clean := filepath.Clean(trimmed)
-			if len(clean) <= 3 && strings.HasSuffix(clean, `\`) {
+			hostBind, normSlash, isDriveRoot, err := cleanWindowsDrivePath(trimmed)
+			if err != nil {
+				return nil, err
+			}
+			if isDriveRoot {
 				return nil, fmt.Errorf("dockersandbox: refusing to bind drive root %q", trimmed)
 			}
-			key := strings.ToLower(clean)
+			key := strings.ToLower(normSlash)
 			if _, ok := seen[key]; ok {
 				continue
 			}
@@ -248,26 +326,140 @@ func buildWorkspaceBinds(roots []string) ([]string, error) {
 				target = fmt.Sprintf("/workspace/root_%d", winIdx)
 			}
 			winIdx++
-			binds = append(binds, fmt.Sprintf("%s:%s:rw", clean, target))
+			entries = append(entries, workspaceBindEntry{
+				hostBind:      hostBind,
+				normMatchPath: normSlash,
+				containerDir:  target,
+				isWindows:     true,
+			})
 			continue
 		}
 
-		// POSIX path
-		clean := filepath.ToSlash(filepath.Clean(trimmed))
+		if strings.Contains(trimmed, `\`) || !strings.HasPrefix(trimmed, "/") {
+			return nil, fmt.Errorf("dockersandbox: allowed workspace root %q must be an absolute path", raw)
+		}
+		clean := path.Clean(trimmed)
 		if clean == "/" {
 			return nil, errors.New("dockersandbox: refusing to bind host filesystem root /")
-		}
-		if !strings.HasPrefix(clean, "/") {
-			return nil, fmt.Errorf("dockersandbox: allowed workspace root %q must be an absolute path", raw)
 		}
 		if _, ok := seen[clean]; ok {
 			continue
 		}
 		seen[clean] = struct{}{}
-		binds = append(binds, fmt.Sprintf("%s:%s:rw", clean, clean))
+		entries = append(entries, workspaceBindEntry{
+			hostBind:      clean,
+			normMatchPath: clean,
+			containerDir:  clean,
+			isWindows:     false,
+		})
 	}
 
+	return entries, nil
+}
+
+func buildWorkspaceBinds(roots []string) ([]string, error) {
+	entries, err := buildWorkspaceBindEntries(roots)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	binds := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		binds = append(binds, fmt.Sprintf("%s:%s:rw", entry.hostBind, entry.containerDir))
+	}
 	return binds, nil
+}
+
+// TranslateHostWorkDir maps a host workDir into its mounted POSIX container path
+// against allowedRoots using OS-independent Windows and POSIX path cleaning.
+func TranslateHostWorkDir(workDir string, allowedRoots []string) (string, error) {
+	trimmed := strings.TrimSpace(workDir)
+	if trimmed == "" {
+		return "", nil
+	}
+
+	entries, err := buildWorkspaceBindEntries(allowedRoots)
+	if err != nil {
+		return "", err
+	}
+	if len(entries) == 0 {
+		return "", fmt.Errorf("dockersandbox: work_dir %q is outside allowed workspace roots", workDir)
+	}
+
+	if isWindowsDrivePath(trimmed) {
+		_, normWD, isRoot, err := cleanWindowsDrivePath(trimmed)
+		if err != nil {
+			return "", err
+		}
+		if isRoot {
+			return "", fmt.Errorf("dockersandbox: refusing drive root work_dir %q", workDir)
+		}
+		lowerWD := strings.ToLower(normWD)
+		bestLen := -1
+		translated := ""
+		for _, entry := range entries {
+			if !entry.isWindows {
+				continue
+			}
+			lowerRoot := strings.ToLower(entry.normMatchPath)
+			if lowerWD == lowerRoot {
+				if len(lowerRoot) > bestLen {
+					bestLen = len(lowerRoot)
+					translated = entry.containerDir
+				}
+				continue
+			}
+			if strings.HasPrefix(lowerWD, lowerRoot+"/") {
+				if len(lowerRoot) > bestLen {
+					bestLen = len(lowerRoot)
+					rel := normWD[len(lowerRoot)+1:]
+					translated = path.Clean(entry.containerDir + "/" + rel)
+				}
+			}
+		}
+		if translated == "" {
+			return "", fmt.Errorf("dockersandbox: work_dir %q is outside allowed workspace roots", workDir)
+		}
+		return translated, nil
+	}
+
+	if strings.Contains(trimmed, `\`) || !strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("dockersandbox: work_dir %q must be an absolute path", workDir)
+	}
+	cleanWD := path.Clean(trimmed)
+	if cleanWD == "/" {
+		return "", errors.New("dockersandbox: refusing root work_dir /")
+	}
+	for _, entry := range entries {
+		if entry.isWindows {
+			continue
+		}
+		if cleanWD == entry.normMatchPath || strings.HasPrefix(cleanWD, entry.normMatchPath+"/") {
+			return cleanWD, nil
+		}
+	}
+	return "", fmt.Errorf("dockersandbox: work_dir %q is outside allowed workspace roots", workDir)
+}
+
+func cleanWindowsDrivePath(raw string) (hostBindPath string, normSlashPath string, isDriveRoot bool, err error) {
+	s := strings.TrimSpace(raw)
+	if !isWindowsDrivePath(s) {
+		return "", "", false, fmt.Errorf("dockersandbox: %q is not a Windows drive path", raw)
+	}
+	drive := s[:2]
+	rest := strings.ReplaceAll(s[2:], `\`, "/")
+	if rest == "" || rest[0] != '/' {
+		return "", "", false, fmt.Errorf("dockersandbox: Windows path %q must be drive-absolute", raw)
+	}
+	cleanedRest := path.Clean(rest)
+	if cleanedRest == "/" {
+		return drive + `\`, strings.ToLower(drive) + "/", true, nil
+	}
+	hostBindPath = drive + strings.ReplaceAll(cleanedRest, "/", `\`)
+	normSlashPath = strings.ToLower(drive) + cleanedRest
+	return hostBindPath, normSlashPath, false, nil
 }
 
 func isWindowsDrivePath(p string) bool {

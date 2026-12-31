@@ -534,3 +534,261 @@ func TestM2_Layer3DockerLiveEnforcement(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildCreatePayloadW3AResourceLimitsAndDefaults(t *testing.T) {
+	defPayload, err := BuildCreatePayload(SandboxRequest{
+		Command: []string{"echo", "ok"},
+	})
+	if err != nil {
+		t.Fatalf("BuildCreatePayload defaults: %v", err)
+	}
+	if defPayload.HostConfig.NanoCpus != DefaultNanoCPUs {
+		t.Fatalf("NanoCpus = %d, want %d", defPayload.HostConfig.NanoCpus, DefaultNanoCPUs)
+	}
+	if defPayload.HostConfig.MemorySwap != defPayload.HostConfig.Memory {
+		t.Fatalf("MemorySwap = %d, want %d (=Memory)", defPayload.HostConfig.MemorySwap, defPayload.HostConfig.Memory)
+	}
+	if len(defPayload.HostConfig.Ulimits) != 1 || defPayload.HostConfig.Ulimits[0] != (DockerUlimit{Name: "nofile", Soft: DefaultNofileLimit, Hard: DefaultNofileLimit}) {
+		t.Fatalf("Ulimits = %+v, want nofile 1024/1024", defPayload.HostConfig.Ulimits)
+	}
+
+	customPayload, err := BuildCreatePayload(SandboxRequest{
+		Command: []string{"sh", "-c", "pwd"},
+		DockerOptions: config.DockerOptionsConfig{
+			Memory:      "256m",
+			CPUs:        1.5,
+			MemorySwap:  512 * 1024 * 1024,
+			NofileLimit: 2048,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildCreatePayload custom: %v", err)
+	}
+	if customPayload.HostConfig.NanoCpus != 1_500_000_000 {
+		t.Fatalf("NanoCpus from CPUs=1.5 = %d, want 1500000000", customPayload.HostConfig.NanoCpus)
+	}
+	if customPayload.HostConfig.MemorySwap != 512*1024*1024 {
+		t.Fatalf("MemorySwap = %d, want 512MiB", customPayload.HostConfig.MemorySwap)
+	}
+	if len(customPayload.HostConfig.Ulimits) != 1 || customPayload.HostConfig.Ulimits[0].Soft != 2048 || customPayload.HostConfig.Ulimits[0].Hard != 2048 {
+		t.Fatalf("Ulimits = %+v, want 2048/2048", customPayload.HostConfig.Ulimits)
+	}
+
+	// Explicit NanoCPUs takes precedence over CPUs.
+	precPayload, err := BuildCreatePayload(SandboxRequest{
+		Command: []string{"echo", "ok"},
+		DockerOptions: config.DockerOptionsConfig{
+			NanoCPUs: 250_000_000,
+			CPUs:     4.0,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildCreatePayload precedence: %v", err)
+	}
+	if precPayload.HostConfig.NanoCpus != 250_000_000 {
+		t.Fatalf("NanoCpus = %d, want 250000000", precPayload.HostConfig.NanoCpus)
+	}
+}
+
+func TestTranslateHostWorkDirAndWindowsBindsCrossPlatform(t *testing.T) {
+	cases := []struct {
+		name         string
+		workDir      string
+		allowedRoots []string
+		want         string
+		wantErr      bool
+	}{
+		{
+			name:         "empty workdir",
+			workDir:      "",
+			allowedRoots: []string{`D:\project`},
+			want:         "",
+		},
+		{
+			name:         "windows backslash subdir",
+			workDir:      `D:\project\sub`,
+			allowedRoots: []string{`D:\project`},
+			want:         "/workspace/sub",
+		},
+		{
+			name:         "windows forward slash with dotdot",
+			workDir:      `D:/project/sub/../nested`,
+			allowedRoots: []string{`D:\project\`},
+			want:         "/workspace/nested",
+		},
+		{
+			name:         "windows case-insensitive match preserves suffix case",
+			workDir:      `d:\Project\SubDir`,
+			allowedRoots: []string{`D:\project`},
+			want:         "/workspace/SubDir",
+		},
+		{
+			name:         "windows exact root",
+			workDir:      `D:\project\`,
+			allowedRoots: []string{`D:\project`},
+			want:         "/workspace",
+		},
+		{
+			name:         "windows secondary root",
+			workDir:      `E:\shared\data`,
+			allowedRoots: []string{`D:\project`, `E:\shared`},
+			want:         "/workspace/root_1/data",
+		},
+		{
+			name:         "windows segment boundary rejection",
+			workDir:      `D:\project_evil\sub`,
+			allowedRoots: []string{`D:\project`},
+			wantErr:      true,
+		},
+		{
+			name:         "windows drive root rejected",
+			workDir:      `D:\`,
+			allowedRoots: []string{`D:\project`},
+			wantErr:      true,
+		},
+		{
+			name:         "windows drive relative rejected",
+			workDir:      `D:sub`,
+			allowedRoots: []string{`D:\project`},
+			wantErr:      true,
+		},
+		{
+			name:         "posix valid subdir",
+			workDir:      "/workspace/app/sub",
+			allowedRoots: []string{"/workspace/app"},
+			want:         "/workspace/app/sub",
+		},
+		{
+			name:         "posix segment boundary rejection",
+			workDir:      "/workspace/app2/sub",
+			allowedRoots: []string{"/workspace/app"},
+			wantErr:      true,
+		},
+		{
+			name:         "posix root rejected",
+			workDir:      "/",
+			allowedRoots: []string{"/workspace/app"},
+			wantErr:      true,
+		},
+		{
+			name:         "empty allowedRoots rejects non-empty workDir",
+			workDir:      `D:\project\sub`,
+			allowedRoots: nil,
+			wantErr:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := TranslateHostWorkDir(tc.workDir, tc.allowedRoots)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("TranslateHostWorkDir = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	if _, err := buildWorkspaceBinds([]string{"C:/"}); err == nil {
+		t.Fatal("expected drive root C:/ to be rejected")
+	}
+
+	payload, err := BuildCreatePayload(SandboxRequest{
+		Command:      []string{"pwd"},
+		AllowedRoots: []string{`D:\project`, `d:/project/`},
+		WorkDir:      `D:\project\sub`,
+	})
+	if err != nil {
+		t.Fatalf("BuildCreatePayload windows cross-platform: %v", err)
+	}
+	if payload.WorkingDir != "/workspace/sub" {
+		t.Fatalf("WorkingDir = %q, want /workspace/sub", payload.WorkingDir)
+	}
+	if !slices.Equal(payload.HostConfig.Binds, []string{`D:\project:/workspace:rw`}) {
+		t.Fatalf("Binds = %v, want [D:\\project:/workspace:rw]", payload.HostConfig.Binds)
+	}
+}
+
+func TestRunnerMockServerW3AResourceLimitsAndWorkDir(t *testing.T) {
+	var rawCreate map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			if err := json.NewDecoder(r.Body).Decode(&rawCreate); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "cid-w3a"})
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/cid-w3a/start":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/cid-w3a/wait":
+			_ = json.NewEncoder(w).Encode(map[string]int{"StatusCode": 0})
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/cid-w3a/logs":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(makeDockerFrame(1, "ok"))
+		case r.Method == http.MethodDelete && r.URL.Path == "/containers/cid-w3a":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	res, err := NewRunner(client).Run(context.Background(), SandboxRequest{
+		Command:      []string{"sh", "-c", "pwd"},
+		AllowedRoots: []string{`D:\project`},
+		WorkDir:      `D:\project\sub`,
+		DockerOptions: config.DockerOptionsConfig{
+			Memory:      "256m",
+			NanoCPUs:    500_000_000,
+			MemorySwap:  256 * 1024 * 1024,
+			NofileLimit: 512,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	if res.ExitCode != 0 || res.Stdout != "ok" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	if rawCreate["WorkingDir"] != "/workspace/sub" {
+		t.Fatalf("WorkingDir = %v, want /workspace/sub", rawCreate["WorkingDir"])
+	}
+	hc := rawCreate["HostConfig"].(map[string]any)
+	if hc["NetworkMode"] != "none" || hc["ReadonlyRootfs"] != true {
+		t.Fatalf("unexpected NetworkMode/ReadonlyRootfs: %+v", hc)
+	}
+	if int64(hc["NanoCpus"].(float64)) != 500_000_000 {
+		t.Fatalf("NanoCpus = %v, want 500000000", hc["NanoCpus"])
+	}
+	if int64(hc["MemorySwap"].(float64)) != 256*1024*1024 {
+		t.Fatalf("MemorySwap = %v, want 256MiB", hc["MemorySwap"])
+	}
+	ulimits := hc["Ulimits"].([]any)
+	if len(ulimits) != 1 {
+		t.Fatalf("expected 1 ulimit, got %+v", ulimits)
+	}
+	u0 := ulimits[0].(map[string]any)
+	if u0["Name"] != "nofile" || int64(u0["Soft"].(float64)) != 512 || int64(u0["Hard"].(float64)) != 512 {
+		t.Fatalf("unexpected ulimit: %+v", u0)
+	}
+	binds := hc["Binds"].([]any)
+	if len(binds) != 1 || binds[0] != `D:\project:/workspace:rw` {
+		t.Fatalf("unexpected Binds: %+v", binds)
+	}
+}

@@ -258,7 +258,7 @@ func (d *Daemon) handlePinAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trimmed := strings.TrimSuffix(rest, "/trust")
-	parts := strings.Split(trimmed, "/")
+	parts := strings.SplitN(trimmed, "/", 2)
 	if len(parts) != 2 {
 		http.NotFound(w, r)
 		return
@@ -269,6 +269,13 @@ func (d *Daemon) handlePinAction(w http.ResponseWriter, r *http.Request) {
 		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
 			"error": "server_id and tool_name are required",
 		})
+		return
+	}
+	if strings.Contains(toolName, "/") &&
+		!strings.HasPrefix(toolName, "resource:") &&
+		!strings.HasPrefix(toolName, "resourceTemplate:") &&
+		!strings.HasPrefix(toolName, "prompt:") {
+		http.NotFound(w, r)
 		return
 	}
 	if r.Method != http.MethodPost {

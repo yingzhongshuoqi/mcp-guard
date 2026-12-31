@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -48,10 +50,32 @@ func cloneTaintState(st ipc.TaintState) ipc.TaintState {
 	return out
 }
 
+func (t *taintTracker) normalizeExpiredLocked(st ipc.TaintState, nowMs int64) (ipc.TaintState, bool) {
+	if st.ExpiresAtMs > 0 && nowMs >= st.ExpiresAtMs {
+		st.TaintFlags = 0
+		st.ActiveTaints = []string{}
+		st.TaintReason = ""
+		st.ExpiresAtMs = 0
+		return st, true
+	}
+	return st, false
+}
+
 func (t *taintTracker) Get(sessionID string) ipc.TaintState {
+	return t.GetAt(sessionID, time.Now().UnixMilli())
+}
+
+func (t *taintTracker) GetAt(sessionID string, nowMs int64) ipc.TaintState {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if st, ok := t.sessions[sessionID]; ok {
+		if normalized, expired := t.normalizeExpiredLocked(st, nowMs); expired {
+			t.sessions[sessionID] = normalized
+			st = normalized
+		}
 		return cloneTaintState(st)
 	}
 	return ipc.TaintState{
@@ -61,17 +85,40 @@ func (t *taintTracker) Get(sessionID string) ipc.TaintState {
 }
 
 func (t *taintTracker) Set(sessionID string, addFlags uint32, addTaints []string, reason string, clear bool) ipc.TaintState {
+	return t.SetAt(sessionID, time.Now().UnixMilli(), addFlags, addTaints, reason, clear, 0)
+}
+
+func (t *taintTracker) SetAt(sessionID string, nowMs int64, addFlags uint32, addTaints []string, reason string, clear bool, ttlSec int) ipc.TaintState {
+	st, _ := t.UpdateWithPersist(sessionID, nowMs, addFlags, addTaints, reason, clear, ttlSec, nil)
+	return st
+}
+
+func (t *taintTracker) UpdateWithPersist(
+	sessionID string,
+	nowMs int64,
+	addFlags uint32,
+	addTaints []string,
+	reason string,
+	clear bool,
+	ttlSec int,
+	persistFn func(next ipc.TaintState) error,
+) (ipc.TaintState, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	st := t.sessions[sessionID]
 	st.SessionID = sessionID
+	st, _ = t.normalizeExpiredLocked(st, nowMs)
 	st.TaintEpoch++
 
 	if clear {
 		st.TaintFlags = 0
 		st.ActiveTaints = []string{}
 		st.TaintReason = policy.SanitizeCardString(reason)
+		st.ExpiresAtMs = 0
 	} else {
 		st.TaintFlags |= addFlags
 		merged := make([]string, 0, len(st.ActiveTaints)+len(addTaints))
@@ -86,32 +133,70 @@ func (t *taintTracker) Set(sessionID string, addFlags uint32, addTaints []string
 		if sanitizedReason := policy.SanitizeCardString(reason); sanitizedReason != "" {
 			st.TaintReason = sanitizedReason
 		}
+		if ttlSec > 0 {
+			st.ExpiresAtMs = nowMs + int64(ttlSec)*1000
+		} else {
+			st.ExpiresAtMs = 0
+		}
 	}
 
-	t.sessions[sessionID] = st
-	return cloneTaintState(st)
-}
-
-func (t *taintTracker) ClearWithAudit(sessionID, reason string, auditFn func(next ipc.TaintState) error) (ipc.TaintState, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	st := t.sessions[sessionID]
-	st.SessionID = sessionID
-	st.TaintEpoch++
-	st.TaintFlags = 0
-	st.ActiveTaints = []string{}
-	st.TaintReason = policy.SanitizeCardString(reason)
-
 	next := cloneTaintState(st)
-	if auditFn != nil {
-		if err := auditFn(next); err != nil {
+	if persistFn != nil {
+		if err := persistFn(next); err != nil {
 			return ipc.TaintState{}, err
 		}
 	}
 
 	t.sessions[sessionID] = st
 	return next, nil
+}
+
+func (t *taintTracker) ClearWithAudit(sessionID, reason string, auditFn func(next ipc.TaintState) error) (ipc.TaintState, error) {
+	return t.UpdateWithPersist(sessionID, time.Now().UnixMilli(), 0, nil, reason, true, 0, auditFn)
+}
+
+func (t *taintTracker) Restore(states []ipc.TaintState, nowMs int64) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, st := range states {
+		if strings.TrimSpace(st.SessionID) == "" {
+			continue
+		}
+		st, _ = t.normalizeExpiredLocked(st, nowMs)
+		if st.TaintFlags != 0 || len(st.ActiveTaints) > 0 {
+			st.ActiveTaints = policy.ActiveTaintNames(policy.TaintState{
+				SessionID:    st.SessionID,
+				TaintFlags:   st.TaintFlags,
+				ActiveTaints: st.ActiveTaints,
+				TaintEpoch:   st.TaintEpoch,
+			})
+		} else {
+			st.ActiveTaints = []string{}
+		}
+		if existing, ok := t.sessions[st.SessionID]; ok && st.TaintEpoch < existing.TaintEpoch {
+			continue
+		}
+		t.sessions[st.SessionID] = cloneTaintState(st)
+	}
+}
+
+func (t *taintTracker) EvictExpired(nowMs int64) int {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	evicted := 0
+	for sid, st := range t.sessions {
+		if normalized, expired := t.normalizeExpiredLocked(st, nowMs); expired {
+			t.sessions[sid] = normalized
+			evicted++
+		}
+	}
+	return evicted
 }
 
 type sseEvent struct {
@@ -639,37 +724,81 @@ func (d *Daemon) ExecDockerSandbox(ctx context.Context, sessionID, serverID stri
 		return nil, errors.New("daemon: docker_request.command must be non-empty")
 	}
 
+	var wsRoots []string
+	var dockerOpts config.DockerOptionsConfig
+	if d.cfg != nil {
+		wsRoots = d.cfg.Security.AllowedWorkspaceRoots
+		srvCfg, ok := d.cfg.Servers[serverID]
+		if !ok || srvCfg.Sandbox.Mode != "docker" {
+			return nil, &protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: fmt.Sprintf("docker sandbox is not enabled for server %q", serverID),
+			}
+		}
+		dockerOpts = srvCfg.Sandbox.DockerOptions
+	}
+
+	var authRoots []string
+	if len(dockerOpts.AllowedRoots) > 0 {
+		if len(wsRoots) > 0 && !dockerRootsSubsetOf(dockerOpts.AllowedRoots, wsRoots) {
+			return nil, &protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: "docker sandbox server allowed_roots exceeds security.allowed_workspace_roots",
+			}
+		}
+		authRoots = append([]string(nil), dockerOpts.AllowedRoots...)
+	} else if len(wsRoots) > 0 {
+		authRoots = append([]string(nil), wsRoots...)
+	}
+
+	if len(req.AllowedRoots) > 0 {
+		if len(authRoots) == 0 || !dockerRootsSubsetOf(req.AllowedRoots, authRoots) {
+			return nil, &protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: "docker sandbox allowed_roots exceeds authoritative daemon workspace roots",
+			}
+		}
+	}
+
+	authNetwork := strings.TrimSpace(dockerOpts.Network)
+	if authNetwork == "" {
+		authNetwork = dockersandbox.DefaultNetworkMode
+	}
+	if reqNet := strings.TrimSpace(req.Network); reqNet != "" && !strings.EqualFold(reqNet, authNetwork) {
+		return nil, &protocol.ProtocolError{
+			Code:    protocol.ErrPolicyDenied,
+			Message: fmt.Sprintf("docker sandbox network %q denied by authoritative policy %q", reqNet, authNetwork),
+		}
+	}
+
+	if req.ReadOnlyRoot != nil && !*req.ReadOnlyRoot {
+		return nil, &protocol.ProtocolError{
+			Code:    protocol.ErrPolicyDenied,
+			Message: "docker sandbox read_only_root=false override is forbidden",
+		}
+	}
+	ro := true
+
 	runner, err := d.getOrCreateDockerRunner()
 	if err != nil {
 		return nil, err
 	}
 
-	var allowedRoots []string
-	if len(req.AllowedRoots) > 0 {
-		allowedRoots = append([]string(nil), req.AllowedRoots...)
-	} else if d.cfg != nil && len(d.cfg.Security.AllowedWorkspaceRoots) > 0 {
-		allowedRoots = append([]string(nil), d.cfg.Security.AllowedWorkspaceRoots...)
-	}
-
-	var dockerOpts config.DockerOptionsConfig
-	if d.cfg != nil {
-		if srvCfg, ok := d.cfg.Servers[serverID]; ok {
-			dockerOpts = srvCfg.Sandbox.DockerOptions
-		}
-	}
-
 	sbReq := dockersandbox.SandboxRequest{
-		Image:         req.Image,
+		Image:         dockerOpts.Image,
 		Command:       req.Command,
 		Env:           req.Env,
 		WorkDir:       req.WorkDir,
-		AllowedRoots:  allowedRoots,
+		AllowedRoots:  authRoots,
 		TimeoutMs:     req.TimeoutMs,
-		ReadOnlyRoot:  req.ReadOnlyRoot,
-		Network:       req.Network,
-		MemoryMB:      req.MemoryMB,
-		Memory:        req.Memory,
-		PidsLimit:     req.PidsLimit,
+		ReadOnlyRoot:  &ro,
+		Network:       authNetwork,
+		MemoryMB:      dockerOpts.MemoryMB,
+		Memory:        dockerOpts.Memory,
+		PidsLimit:     dockerOpts.PidsLimit,
+		NanoCPUs:      dockerOpts.NanoCPUs,
+		MemorySwap:    dockerOpts.MemorySwap,
+		NofileLimit:   dockerOpts.NofileLimit,
 		DockerOptions: dockerOpts,
 	}
 
@@ -685,6 +814,67 @@ func (d *Daemon) ExecDockerSandbox(ctx context.Context, sessionID, serverID stri
 		TimedOut:    res.TimedOut,
 		DurationMs:  res.DurationMs,
 	}, nil
+}
+
+func dockerRootsSubsetOf(candidates, bases []string) bool {
+	for _, cand := range candidates {
+		if strings.TrimSpace(cand) == "" {
+			return false
+		}
+		matched := false
+		for _, base := range bases {
+			if strings.TrimSpace(base) == "" {
+				continue
+			}
+			if isDockerRootContained(cand, base) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func isDockerRootContained(candidate, base string) bool {
+	candNorm, candWin, candIsRoot := normalizeDockerRootPath(candidate)
+	baseNorm, baseWin, baseIsRoot := normalizeDockerRootPath(base)
+	if candNorm == "" || baseNorm == "" || candWin != baseWin || candIsRoot || baseIsRoot {
+		return false
+	}
+	if candNorm == baseNorm {
+		return true
+	}
+	return strings.HasPrefix(candNorm, baseNorm+"/")
+}
+
+func normalizeDockerRootPath(raw string) (norm string, isWin bool, isRoot bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false, false
+	}
+	if len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' {
+		drive := strings.ToLower(s[:2])
+		rest := strings.ReplaceAll(s[2:], `\`, "/")
+		if rest == "" || rest[0] != '/' {
+			return "", true, false
+		}
+		cleaned := path.Clean(rest)
+		if cleaned == "/" {
+			return drive + "/", true, true
+		}
+		return drive + strings.ToLower(cleaned), true, false
+	}
+	if strings.Contains(s, `\`) || !strings.HasPrefix(s, "/") {
+		return "", false, false
+	}
+	cleaned := path.Clean(s)
+	if cleaned == "/" {
+		return "/", false, true
+	}
+	return cleaned, false, false
 }
 
 func (d *Daemon) getOrCreateDockerRunner() (*dockersandbox.Runner, error) {
@@ -716,8 +906,11 @@ func (d *Daemon) GetSessionTaint(ctx context.Context, sessionID string) (ipc.Tai
 }
 
 // SetSessionTaint sets or clears taint state for sessionID, monotonically increments taint_epoch,
-// and broadcasts taint_updated to all subscribed IPC clients.
-// Clearing taint requires synchronous TAINT_CLEARED persistence in audit_ledger (fail-closed).
+// persists session_taint to SQLite BEFORE mutating in-memory state, and broadcasts taint_updated
+// to all subscribed IPC clients.
+// Clearing taint requires synchronous TAINT_CLEARED persistence in audit_ledger and SQLite (fail-closed).
+// Adding taint (!clear) attempts SQLite persistence and falls back to enforcing
+// the taint in memory with a stderr warning if the database is read-only/unavailable.
 func (d *Daemon) SetSessionTaint(ctx context.Context, sessionID string, addFlags uint32, addTaints []string, reason string, clear bool) (ipc.TaintState, error) {
 	if d == nil {
 		return ipc.TaintState{}, errors.New("daemon: nil daemon")
@@ -730,31 +923,62 @@ func (d *Daemon) SetSessionTaint(ctx context.Context, sessionID string, addFlags
 		return ipc.TaintState{}, errors.New("daemon: session_id is required")
 	}
 
-	var ts ipc.TaintState
-	if clear {
-		if d.getAuditWriter() != nil {
-			var err error
-			ts, err = d.taint.ClearWithAudit(sessionID, reason, func(next ipc.TaintState) error {
-				_, _, rerr := d.RecordAudit(ctx, ipc.AuditRecord{
-					TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
-					SessionID:     next.SessionID,
-					ServerID:      "daemon",
-					ToolName:      "clear-taint",
-					Decision:      store.DecisionTaintCleared,
-					RiskLevel:     "high",
-					TaintFlags:    0,
-					OperationName: "clear_taint",
-				}, true)
-				return rerr
-			})
-			if err != nil {
-				return ipc.TaintState{}, err
-			}
-		} else {
-			ts = d.taint.Set(sessionID, 0, nil, reason, true)
+	nowMs := time.Now().UnixMilli()
+	ttlSec := 0
+	if !clear && d.cfg != nil && d.cfg.Security.TaintPolicy.TTLSec > 0 {
+		ttlSec = d.cfg.Security.TaintPolicy.TTLSec
+	}
+
+	stStore := d.getStore()
+	persistTaint := func(next ipc.TaintState) error {
+		if stStore == nil {
+			return nil
 		}
+		return stStore.SaveSessionTaint(ctx, store.SessionTaintRecord{
+			SessionID:   next.SessionID,
+			TaintLevel:  next.TaintFlags,
+			TaintEpoch:  next.TaintEpoch,
+			Sources:     append([]string(nil), next.ActiveTaints...),
+			TaintReason: next.TaintReason,
+			UpdatedAt:   nowMs,
+			ExpiresAt:   next.ExpiresAtMs,
+		})
+	}
+
+	var (
+		ts  ipc.TaintState
+		err error
+	)
+	if clear {
+		ts, err = d.taint.UpdateWithPersist(sessionID, nowMs, 0, nil, reason, true, 0, func(next ipc.TaintState) error {
+			aw := d.getAuditWriter()
+			if stStore == nil || aw == nil {
+				return errors.New("daemon: clear-taint requires persistent SQLite store and audit writer")
+			}
+			if _, _, rerr := d.RecordAudit(ctx, ipc.AuditRecord{
+				TimestampUTC:  time.Now().UTC().Format(time.RFC3339Nano),
+				SessionID:     next.SessionID,
+				ServerID:      "daemon",
+				ToolName:      "clear-taint",
+				Decision:      store.DecisionTaintCleared,
+				RiskLevel:     "high",
+				TaintFlags:    0,
+				OperationName: "clear_taint",
+			}, true); rerr != nil {
+				return rerr
+			}
+			return persistTaint(next)
+		})
 	} else {
-		ts = d.taint.Set(sessionID, addFlags, addTaints, reason, false)
+		ts, err = d.taint.UpdateWithPersist(sessionID, nowMs, addFlags, addTaints, reason, false, ttlSec, func(next ipc.TaintState) error {
+			if perr := persistTaint(next); perr != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "[wardcage] warning: persist session taint for %q failed (enforcing in-memory): %v\n", sessionID, perr)
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		return ipc.TaintState{}, err
 	}
 
 	d.broadcastTaintUpdated(ts)

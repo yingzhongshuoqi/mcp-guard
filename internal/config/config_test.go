@@ -879,3 +879,163 @@ servers:
 		t.Fatal("streamable-http server must not be classified as local resource")
 	}
 }
+
+func TestWave3AConfigExtensionsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "w3a.yaml")
+	yamlContent := `version: 1
+security:
+  profile: guarded
+  redact_inbound_secrets: true
+  block_inbound_secrets: true
+  allowed_workspace_roots:
+    - "/workspace/project"
+    - "D:\\work\\repo"
+servers:
+  remote_api:
+    transport: streamable-http
+    upstream_url: "https://api.example.com/mcp"
+    allow_redirects: true
+    max_redirects: 2
+  runner:
+    transport: stdio
+    sandbox:
+      mode: docker
+      require_dir_isolation: true
+      enable_seatbelt: true
+      restrict_network: true
+      allowed_net_ports: [443, 8443]
+      cpu_limit_sec: 30
+      docker_options:
+        image: "alpine:3.20"
+        network: "none"
+        read_only_root: true
+        memory_mb: 256
+        pids_limit: 64
+        nano_cpus: 500000000
+        cpus: 0.5
+        memory_swap: 536870912
+        nofile_limit: 2048
+        allowed_roots:
+          - "/workspace/project/sub"
+          - "d:/work/repo/pkg"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load w3a.yaml failed: %v", err)
+	}
+	if !cfg.Security.RedactInboundSecrets || !cfg.Security.BlockInboundSecrets {
+		t.Fatalf("expected inbound secret guards true, got %+v", cfg.Security)
+	}
+	// Verify SecurityConfig YAML round-trip preserves new fields.
+	marshaled, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("yaml.Marshal: %v", err)
+	}
+	var roundTrip Config
+	if err := yaml.Unmarshal(marshaled, &roundTrip); err != nil {
+		t.Fatalf("yaml.Unmarshal roundTrip: %v", err)
+	}
+	if !roundTrip.Security.RedactInboundSecrets || !roundTrip.Security.BlockInboundSecrets {
+		t.Fatalf("roundTrip lost inbound secret guards: %+v", roundTrip.Security)
+	}
+
+	remote := cfg.Servers["remote_api"]
+	if !remote.AllowRedirects || remote.MaxRedirects != 2 {
+		t.Fatalf("unexpected redirect settings: %+v", remote)
+	}
+
+	runner := cfg.Servers["runner"]
+	if !runner.Sandbox.RequireDirIsolation || runner.Sandbox.EnableSeatbelt == nil || !*runner.Sandbox.EnableSeatbelt ||
+		runner.Sandbox.RestrictNetwork == nil || !*runner.Sandbox.RestrictNetwork ||
+		len(runner.Sandbox.AllowedNetPorts) != 2 || runner.Sandbox.CPULimitSec != 30 {
+		t.Fatalf("unexpected sandbox config: %+v", runner.Sandbox)
+	}
+	dopts := runner.Sandbox.DockerOptions
+	if dopts.NanoCPUs != 500000000 || dopts.CPUs != 0.5 || dopts.MemorySwap != 536870912 || dopts.NofileLimit != 2048 || len(dopts.AllowedRoots) != 2 {
+		t.Fatalf("unexpected docker_options: %+v", dopts)
+	}
+
+	// DockerOptions.AllowedRoots allowed when global AllowedWorkspaceRoots is empty.
+	noGlobal := DefaultConfig()
+	noGlobal.Servers["r"] = ServerConfig{
+		Transport: "stdio",
+		Sandbox: SandboxConfig{
+			Mode: "docker",
+			DockerOptions: DockerOptionsConfig{
+				AllowedRoots: []string{"/workspace/a"},
+			},
+		},
+	}
+	if err := noGlobal.Validate(); err != nil {
+		t.Fatalf("expected validation pass when global allowed_workspace_roots is empty, got: %v", err)
+	}
+
+	badCases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "negative_max_redirects",
+			yaml: "version: 1\nservers:\n  s:\n    transport: streamable-http\n    upstream_url: https://example.com/mcp\n    max_redirects: -1\n",
+			wantErr: "max_redirects",
+		},
+		{
+			name: "negative_nano_cpus",
+			yaml: "version: 1\nservers:\n  s:\n    sandbox:\n      docker_options:\n        nano_cpus: -1\n",
+			wantErr: "nano_cpus",
+		},
+		{
+			name: "negative_cpus",
+			yaml: "version: 1\nservers:\n  s:\n    sandbox:\n      docker_options:\n        cpus: -0.5\n",
+			wantErr: "cpus",
+		},
+		{
+			name: "negative_memory_swap",
+			yaml: "version: 1\nservers:\n  s:\n    sandbox:\n      docker_options:\n        memory_swap: -1\n",
+			wantErr: "memory_swap",
+		},
+		{
+			name: "negative_nofile_limit",
+			yaml: "version: 1\nservers:\n  s:\n    sandbox:\n      docker_options:\n        nofile_limit: -1\n",
+			wantErr: "nofile_limit",
+		},
+		{
+			name: "docker_allowed_roots_outside_workspace",
+			yaml: "version: 1\nsecurity:\n  allowed_workspace_roots:\n    - /workspace/project\nservers:\n  s:\n    sandbox:\n      docker_options:\n        allowed_roots:\n          - /workspace/project_other\n",
+			wantErr: "allowed_workspace_roots",
+		},
+		{
+			name: "docker_allowed_roots_windows_outside_workspace",
+			yaml: "version: 1\nsecurity:\n  allowed_workspace_roots:\n    - D:\\work\\repo\nservers:\n  s:\n    sandbox:\n      docker_options:\n        allowed_roots:\n          - E:\\work\\repo\n",
+			wantErr: "allowed_workspace_roots",
+		},
+		{
+			name: "docker_allowed_roots_empty_entry",
+			yaml: "version: 1\nsecurity:\n  allowed_workspace_roots:\n    - /workspace/project\nservers:\n  s:\n    sandbox:\n      docker_options:\n        allowed_roots:\n          - \" \"\n",
+			wantErr: "cannot be empty",
+		},
+		{
+			name: "contradictory_seatbelt_false_with_require_dir_isolation",
+			yaml: "version: 1\nservers:\n  s:\n    sandbox:\n      mode: os\n      require_dir_isolation: true\n      enable_seatbelt: false\n",
+			wantErr: "enable_seatbelt",
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(p)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
