@@ -2,8 +2,7 @@
 param(
     [string]$Version = "",
     [string]$InstallDir = "",
-    [switch]$AddToPath,
-    [switch]$LegacyShim
+    [switch]$AddToPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,16 +20,12 @@ $BinName = "wardcage"
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:WARDCAGE_INSTALL_DIR)) {
         $InstallDir = $env:WARDCAGE_INSTALL_DIR
-    } elseif (-not [string]::IsNullOrWhiteSpace($env:MCP_GUARD_INSTALL_DIR)) {
-        $InstallDir = $env:MCP_GUARD_INSTALL_DIR
     } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\wardcage\bin"
     } else {
         $InstallDir = Join-Path $HOME ".local\bin"
     }
 }
-
-$CreateLegacyShim = $LegacyShim.IsPresent -or ($env:WARDCAGE_LEGACY_SHIM -eq "1") -or ($env:WARDCAGE_LEGACY_SHIM -eq "true")
 
 function Get-TargetArch {
     try {
@@ -62,9 +57,6 @@ function Resolve-ReleaseTag {
     }
 
     $envVersion = $env:WARDCAGE_VERSION
-    if ([string]::IsNullOrWhiteSpace($envVersion)) {
-        $envVersion = $env:MCP_GUARD_VERSION
-    }
     if (-not [string]::IsNullOrWhiteSpace($envVersion)) {
         $v = $envVersion.Trim()
         if ($v.StartsWith("v")) {
@@ -187,14 +179,6 @@ try {
 
     Write-Host "==> Installed $BinName to $targetExe"
 
-    if ($CreateLegacyShim) {
-        $shimExe = Join-Path $InstallDir "mcp-guard.exe"
-        $stagedShim = Join-Path $InstallDir (".mcp-guard." + [System.Guid]::NewGuid().ToString("N") + ".tmp")
-        Copy-Item -Path $targetExe -Destination $stagedShim -Force
-        Move-Item -Path $stagedShim -Destination $shimExe -Force
-        Write-Host "==> Created deprecated legacy compatibility shim at $shimExe"
-    }
-
     $currentPathEntries = @()
     if ($env:Path) {
         $currentPathEntries = $env:Path.Split(";") | ForEach-Object { $_.Trim().TrimEnd("\") } | Where-Object { $_ -ne "" }
@@ -225,14 +209,6 @@ try {
         Write-Host "  `$env:Path = `"$InstallDir;`$env:Path`""
         Write-Host "Or persist it to your User PATH:"
         Write-Host "  [Environment]::SetEnvironmentVariable('Path', ([Environment]::GetEnvironmentVariable('Path', 'User') + ';$InstallDir').Trim(';'), 'User')"
-    }
-
-    Write-Host ""
-    Write-Host "Compatibility note:"
-    Write-Host "  WardCage (wardcage) is the new name for MCP-Guard."
-    Write-Host "  Existing mcp-guard.yaml, ~/.mcp-guard, and MCP_GUARD_* env vars remain supported for 2 minor versions."
-    if (-not $CreateLegacyShim) {
-        Write-Host "  Need a temporary 'mcp-guard.exe' alias? Re-run with -LegacyShim (or WARDCAGE_LEGACY_SHIM=1)."
     }
 
     Write-Host ""

@@ -82,12 +82,11 @@ brews:
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Formula
     homepage: "https://github.com/yingzhongshuoqi/wardcage"
-    description: "Zero-trust local MCP security gateway and policy control plane for AI coding agents"
+    description: "Local zero-trust MCP security proxy and policy gateway for AI coding agents"
     license: "Apache-2.0"
     skip_upload: "{{ if not .Env.HOMEBREW_TAP_TOKEN }}true{{ end }}"
     install: |
       bin.install "wardcage"
-      bin.install_symlink "wardcage" => "mcp-guard"
     test: |
       assert_match "wardcage", shell_output("#{bin}/wardcage --version")
 
@@ -102,6 +101,6 @@ scoops:
       token: "{{ .Env.SCOOP_BUCKET_TOKEN }}"
     directory: bucket
     homepage: "https://github.com/yingzhongshuoqi/wardcage"
-    description: "Zero-trust local MCP security gateway and policy control plane for AI coding agents"
+    description: "Local zero-trust MCP security proxy and policy gateway for AI coding agents"
     license: "Apache-2.0"
     skip_upload: "{{ if not .Env.SCOOP_BUCKET_TOKEN }}true{{ end }}"

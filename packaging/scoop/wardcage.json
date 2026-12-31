@@ -1,34 +1,26 @@
 {
-  "version": "0.4.0",
-  "description": "Zero-trust local MCP security gateway and policy control plane for AI coding agents",
+  "version": "0.5.0",
+  "description": "Local zero-trust MCP security proxy and policy gateway for AI coding agents",
   "homepage": "https://github.com/yingzhongshuoqi/wardcage",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.4.0/wardcage_v0.4.0_windows_amd64.zip",
+      "url": "https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.5.0/wardcage_v0.5.0_windows_amd64.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "bin": [
         [
           "wardcage.exe",
           "wardcage"
-        ],
-        [
-          "wardcage.exe",
-          "mcp-guard"
         ]
       ]
     },
     "arm64": {
-      "url": "https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.4.0/wardcage_v0.4.0_windows_arm64.zip",
+      "url": "https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.5.0/wardcage_v0.5.0_windows_arm64.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "bin": [
         [
           "wardcage.exe",
           "wardcage"
-        ],
-        [
-          "wardcage.exe",
-          "mcp-guard"
         ]
       ]
     }

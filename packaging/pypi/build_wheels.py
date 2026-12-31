@@ -107,7 +107,7 @@ def read_default_version(script_dir: Path) -> str:
         m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
         if m:
             return m.group(1).strip()
-    return "0.4.0"
+    return "0.5.0"
 
 
 def find_goreleaser_binary(dist_dir: Path, version: str, spec: dict[str, str]) -> Path | None:
@@ -150,7 +150,7 @@ def build_metadata(version: str, readme_text: str) -> str:
         "Metadata-Version: 2.1",
         "Name: wardcage",
         f"Version: {version}",
-        "Summary: Zero-trust local MCP security gateway and policy control plane for AI coding agents",
+        "Summary: Local zero-trust MCP security proxy and policy gateway for AI coding agents",
         "Home-page: https://github.com/yingzhongshuoqi/wardcage",
         "Author: yingzhongshuoqi",
         "License: Apache-2.0",
