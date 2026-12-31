@@ -68,13 +68,50 @@ type httpSession struct {
 	nsMapper           *scanner.NamespaceMapper
 	taskMeta           *taskMetaTracker
 	revalMu            sync.Mutex
-	catalogMu          sync.Mutex
-	cachedPins         []scanner.PinVerifyInput
-	toolPinStatuses    map[string]string
-	toolAnnotations    map[string]string
+	resRevalMu         sync.Mutex
+	promptRevalMu      sync.Mutex
+	catalogState       *catalogPinState
 	pendingReverseMu   sync.Mutex
 	pendingReverseReqs map[string]struct{}
 	lastActive         atomic.Int64
+}
+
+type catalogEpochs struct {
+	tool     uint64
+	resource uint64
+	prompt   uint64
+}
+
+func (s *httpSession) snapshotCatalogEpochs() catalogEpochs {
+	if s == nil {
+		return catalogEpochs{}
+	}
+	ep := catalogEpochs{
+		tool: s.sm.CatalogEpoch(),
+	}
+	if s.catalogState != nil {
+		ep.resource = s.catalogState.ResourceEpoch()
+		ep.prompt = s.catalogState.PromptEpoch()
+	}
+	return ep
+}
+
+func (s *httpSession) handleUpstreamNotification(method string) {
+	if s == nil {
+		return
+	}
+	switch method {
+	case "notifications/tools/list_changed":
+		s.sm.OnToolsListChanged()
+	case "notifications/resources/list_changed":
+		if s.catalogState != nil {
+			s.catalogState.OnResourcesListChanged()
+		}
+	case "notifications/prompts/list_changed":
+		if s.catalogState != nil {
+			s.catalogState.OnPromptsListChanged()
+		}
+	}
 }
 
 func (s *httpSession) addPendingReverse(id json.RawMessage) (string, bool) {
@@ -670,7 +707,7 @@ func (h *HTTPProxyHandler) handleGETStream(
 		fl.Flush()
 	}
 
-	h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, outboundCallMeta{startTime: time.Now()}, nil, 0, maxFrame, maxDepth, true)
+	h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, outboundCallMeta{startTime: time.Now()}, nil, catalogEpochs{}, maxFrame, maxDepth, true)
 }
 
 func (h *HTTPProxyHandler) handleInitialize(
@@ -829,8 +866,7 @@ func (h *HTTPProxyHandler) handleInitialize(
 		sm:                sm,
 		nsMapper:          h.getOrCreateSessionMapper(sessionID),
 		taskMeta:          newTaskMetaTracker(),
-		toolPinStatuses:   make(map[string]string),
-		toolAnnotations:   make(map[string]string),
+		catalogState:      newCatalogPinState(),
 	}
 	sess.lastActive.Store(h.now().UnixNano())
 
@@ -878,7 +914,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 		return
 	}
 
-	reqEpoch := sess.sm.CatalogEpoch()
+	reqEpochs := sess.snapshotCatalogEpochs()
 	if len(syntheticResult) > 0 {
 		if env.IsNotification() {
 			if !meta.preAudited {
@@ -907,7 +943,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 			ID:      env.ID,
 			Result:  syntheticResult,
 		}
-		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpoch); verr != nil {
+		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
 			code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 			writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), env.ID, code, msg)
 			return
@@ -940,7 +976,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 	}
 
 	if isSSEContentType(resp.Header) {
-		h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, meta, env.ID, reqEpoch, maxFrame, maxDepth, false)
+		h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, meta, env.ID, reqEpochs, maxFrame, maxDepth, false)
 		return
 	}
 
@@ -1003,9 +1039,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 			_, _ = w.Write(marshaled)
 			return
 		}
-		if upEnv.Method == "notifications/tools/list_changed" {
-			sess.sm.OnToolsListChanged()
-		}
+		sess.handleUpstreamNotification(upEnv.Method)
 		if _, rerr := redactor.RedactEnvelope(serverID, sess.sessionID, upEnv.Method, &upEnv); rerr != nil {
 			writeHTTPJSONRPCError(w, http.StatusBadGateway, env.ID, protocol.ErrInvalidRequest, "failed to redact upstream notification")
 			return
@@ -1020,7 +1054,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 		return
 	}
 
-	if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpoch); verr != nil {
+	if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
 		code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 		writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), env.ID, code, msg)
 		return
@@ -1067,7 +1101,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 			continue
 		}
 
-		reqEpoch := sess.sm.CatalogEpoch()
+		reqEpochs := sess.snapshotCatalogEpochs()
 		if len(syntheticResult) > 0 {
 			if env.IsNotification() {
 				if !meta.preAudited {
@@ -1095,7 +1129,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 				ID:      env.ID,
 				Result:  syntheticResult,
 			}
-			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpoch); verr != nil {
+			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
 				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
 					responses = append(responses, errResp)
@@ -1166,7 +1200,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 			if upEnv == nil {
 				continue
 			}
-			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, upEnv, true, reqEpoch); verr != nil {
+			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, upEnv, true, reqEpochs); verr != nil {
 				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
 					responses = append(responses, errResp)
@@ -1258,13 +1292,11 @@ func (h *HTTPProxyHandler) handleBatchItems(
 				}
 				continue
 			}
-			if upEnv.Method == "notifications/tools/list_changed" {
-				sess.sm.OnToolsListChanged()
-			}
+			sess.handleUpstreamNotification(upEnv.Method)
 			continue
 		}
 
-		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpoch); verr != nil {
+		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
 			if !env.IsNotification() && !isClientResponse {
 				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
@@ -1352,9 +1384,7 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 			return h.revalidateCatalogHTTP(rctx, serverID, srv, sess, redactor, maxFrame, maxDepth)
 		}
 		recheckFn := func(rctx context.Context) error {
-			sess.catalogMu.Lock()
-			pinsCopy := append([]scanner.PinVerifyInput(nil), sess.cachedPins...)
-			sess.catalogMu.Unlock()
+			pinsCopy := sess.catalogState.ToolPinsCopy()
 			if len(pinsCopy) == 0 {
 				return nil
 			}
@@ -1363,21 +1393,9 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 				return rerr
 			}
 			if updatedStatuses != nil {
-				sess.catalogMu.Lock()
-				sess.toolPinStatuses = updatedStatuses
-				sess.catalogMu.Unlock()
+				sess.catalogState.SetToolStatuses(updatedStatuses)
 			}
 			return nil
-		}
-		pinStatusFn := func(name string) string {
-			sess.catalogMu.Lock()
-			defer sess.catalogMu.Unlock()
-			return sess.toolPinStatuses[name]
-		}
-		annFn := func(name string) string {
-			sess.catalogMu.Lock()
-			defer sess.catalogMu.Unlock()
-			return sess.toolAnnotations[name]
 		}
 		isMultiServer := h.cfg != nil && len(h.cfg.Servers) > 1
 		res, perr := executeToolsCallPipeline(ctx, toolsCallPipelineInput{
@@ -1386,11 +1404,12 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 			Config:            h.cfg,
 			Server:            srv,
 			IsMultiServer:     isMultiServer,
-			ToolPinStatusFn:   pinStatusFn,
-			ToolAnnotationsFn: annFn,
+			ToolPinStatusFn:   sess.catalogState.ToolStatus,
+			ToolAnnotationsFn: sess.catalogState.ToolAnnotation,
 			SM:                sess.sm,
 			NSMapper:          sess.nsMapper,
 			PolicyEngine:      h.policyEngine,
+			Redactor:          redactor,
 			Clients:           h.pipeClients,
 			HITLApprover:      h.hitlApprover,
 			HITLRegistry:      h.hitlReg,
@@ -1445,21 +1464,28 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 
 	case "resources/read":
 		resOut, rerr := evaluateResourcesReadPipeline(ctx, resourcesReadPipelineInput{
-			ServerID:        serverID,
-			SessionID:       sess.sessionID,
-			Config:          h.cfg,
-			Server:          srv,
-			SM:              sess.sm,
-			Clients:         h.pipeClients,
-			HITLApprover:    h.hitlApprover,
-			HITLRegistry:    h.hitlReg,
-			LocalTaintCache: h.localTaintCache,
-			IsKilled:        h.isDaemonKilled,
-			StrictDaemon:    h.strictDaemon,
-			Standalone:      h.standalone,
-			RequestID:       env.ID,
-			StartTime:       startTime,
-			RawParams:       env.Params,
+			ServerID:            serverID,
+			SessionID:           sess.sessionID,
+			Config:              h.cfg,
+			Server:              srv,
+			SM:                  sess.sm,
+			Clients:             h.pipeClients,
+			HITLApprover:        h.hitlApprover,
+			HITLRegistry:        h.hitlReg,
+			LocalTaintCache:     h.localTaintCache,
+			IsKilled:            h.isDaemonKilled,
+			StrictDaemon:        h.strictDaemon,
+			Standalone:          h.standalone,
+			RequestID:           env.ID,
+			StartTime:           startTime,
+			RawParams:           env.Params,
+			ResourcePinStatusFn: sess.catalogState.ResourceStatus,
+			RevalidateResourceFn: func(rctx context.Context) error {
+				return h.revalidateResourcesHTTP(rctx, serverID, srv, sess, redactor, maxFrame, maxDepth)
+			},
+			RecheckResourcePinsFn: func(rctx context.Context) error {
+				return sess.catalogState.RecheckResourcePins(rctx, serverID, h.cfg, srv, h.pinStore)
+			},
 		})
 		if rerr != nil {
 			code, msg := extractProtoErr(rerr, protocol.ErrPolicyDenied)
@@ -1474,21 +1500,28 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 
 	case "prompts/get":
 		promptOut, perr := evaluatePromptsGetPipeline(ctx, promptsGetPipelineInput{
-			ServerID:        serverID,
-			SessionID:       sess.sessionID,
-			Config:          h.cfg,
-			Server:          srv,
-			SM:              sess.sm,
-			Clients:         h.pipeClients,
-			HITLApprover:    h.hitlApprover,
-			HITLRegistry:    h.hitlReg,
-			LocalTaintCache: h.localTaintCache,
-			IsKilled:        h.isDaemonKilled,
-			StrictDaemon:    h.strictDaemon,
-			Standalone:      h.standalone,
-			RequestID:       env.ID,
-			StartTime:       startTime,
-			RawParams:       env.Params,
+			ServerID:          serverID,
+			SessionID:         sess.sessionID,
+			Config:            h.cfg,
+			Server:            srv,
+			SM:                sess.sm,
+			Clients:           h.pipeClients,
+			HITLApprover:      h.hitlApprover,
+			HITLRegistry:      h.hitlReg,
+			LocalTaintCache:   h.localTaintCache,
+			IsKilled:          h.isDaemonKilled,
+			StrictDaemon:      h.strictDaemon,
+			Standalone:        h.standalone,
+			RequestID:         env.ID,
+			StartTime:         startTime,
+			RawParams:         env.Params,
+			PromptPinStatusFn: sess.catalogState.PromptStatus,
+			RevalidatePromptFn: func(rctx context.Context) error {
+				return h.revalidatePromptsHTTP(rctx, serverID, srv, sess, redactor, maxFrame, maxDepth)
+			},
+			RecheckPromptPinsFn: func(rctx context.Context) error {
+				return sess.catalogState.RecheckPromptPins(rctx, serverID, h.cfg, srv, h.pinStore)
+			},
 		})
 		if perr != nil {
 			code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
@@ -1631,11 +1664,7 @@ func (h *HTTPProxyHandler) revalidateCatalogHTTP(
 		if verr != nil {
 			return verr
 		}
-		sess.catalogMu.Lock()
-		sess.cachedPins = vres.pins
-		sess.toolPinStatuses = vres.pinStatuses
-		sess.toolAnnotations = vres.toolAnnotations
-		sess.catalogMu.Unlock()
+		sess.catalogState.SetTools(vres.pins, vres.pinStatuses, vres.toolAnnotations)
 
 		if sess.sm.ToolCatalogState() != protocol.ToolCatalogStaleRevalidating {
 			return nil
@@ -1651,6 +1680,177 @@ func (h *HTTPProxyHandler) revalidateCatalogHTTP(
 	return nil
 }
 
+func (h *HTTPProxyHandler) fetchInternalCatalogHTTP(
+	ctx context.Context,
+	serverID string,
+	srv config.ServerConfig,
+	sess *httpSession,
+	redactor *policy.Redactor,
+	method string,
+	maxFrame int,
+	maxDepth int,
+) (protocol.JSONRPCEnvelope, error) {
+	timeoutMs := srv.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = config.DefaultServerTimeoutMs
+	}
+	revalCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	revalID := fmt.Sprintf("%s%d", reservedRevalIDPrefix, h.revalSeq.Add(1))
+	reqBytes, err := json.Marshal(struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      string `json:"id"`
+		Method  string `json:"method"`
+	}{
+		JSONRPC: "2.0",
+		ID:      revalID,
+		Method:  method,
+	})
+	if err != nil {
+		return protocol.JSONRPCEnvelope{}, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("failed to construct %s revalidation", method)}
+	}
+
+	resp, err := h.forwardUpstreamStream(revalCtx, serverID, srv, sess, sess.sm.NegotiatedVersion(), "", reqBytes)
+	if err != nil {
+		if IsSSRFError(err) {
+			return protocol.JSONRPCEnvelope{}, err
+		}
+		return protocol.JSONRPCEnvelope{}, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("%s revalidation failed: %v", method, err)}
+	}
+
+	var upEnv protocol.JSONRPCEnvelope
+	if isSSEContentType(resp.Header) {
+		collected, _, _, cerr := h.collectSSEResponse(revalCtx, resp.Body, serverID, srv, sess, redactor, "", maxFrame, maxDepth)
+		_ = resp.Body.Close()
+		if cerr != nil {
+			return protocol.JSONRPCEnvelope{}, cerr
+		}
+		if collected == nil {
+			return protocol.JSONRPCEnvelope{}, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("empty SSE response during %s revalidation", method)}
+		}
+		upEnv = *collected
+	} else {
+		upBody, rerr := readBoundedBody(resp.Body, maxFrame)
+		statusCode := resp.StatusCode
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return protocol.JSONRPCEnvelope{}, rerr
+		}
+		if statusCode >= 400 && len(bytes.TrimSpace(upBody)) == 0 {
+			return protocol.JSONRPCEnvelope{}, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("%s revalidation status %d", method, statusCode)}
+		}
+		if err := protocol.ValidateJSON(upBody, maxDepth); err != nil {
+			return protocol.JSONRPCEnvelope{}, err
+		}
+		if err := json.Unmarshal(upBody, &upEnv); err != nil {
+			return protocol.JSONRPCEnvelope{}, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: fmt.Sprintf("invalid %s revalidation response", method)}
+		}
+	}
+
+	if len(bytes.TrimSpace(upEnv.Error)) > 0 || len(bytes.TrimSpace(upEnv.Result)) == 0 {
+		return protocol.JSONRPCEnvelope{}, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("upstream returned error during %s revalidation", method)}
+	}
+	return upEnv, nil
+}
+
+func (h *HTTPProxyHandler) revalidateResourcesHTTP(
+	ctx context.Context,
+	serverID string,
+	srv config.ServerConfig,
+	sess *httpSession,
+	redactor *policy.Redactor,
+	maxFrame int,
+	maxDepth int,
+) error {
+	sess.resRevalMu.Lock()
+	defer sess.resRevalMu.Unlock()
+
+	const maxRevalAttempts = 5
+	for attempt := 0; attempt < maxRevalAttempts; attempt++ {
+		if sess.catalogState.IsResourceDriftBlocked() {
+			return &protocol.ProtocolError{Code: protocol.ErrRugPullDetected, Message: "resource catalog drift detected"}
+		}
+		if !sess.catalogState.IsResourceStale() {
+			return nil
+		}
+		expectedEpoch := sess.catalogState.ResourceEpoch()
+		for _, method := range sess.catalogState.ResourceCatalogMethods() {
+			if !sess.catalogState.IsResourceMethodStale(method) {
+				continue
+			}
+			upEnv, err := h.fetchInternalCatalogHTTP(ctx, serverID, srv, sess, redactor, method, maxFrame, maxDepth)
+			if err != nil {
+				return err
+			}
+			pins, statuses, verr := validateAndProcessResourceCatalog(ctx, serverID, serverID, upEnv.Result, h.cfg, srv, h.pinStore)
+			if verr != nil {
+				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
+					sess.catalogState.ApplyResourcesCatalog(method, pins, statuses, true, true, expectedEpoch, false)
+				}
+				return verr
+			}
+			sess.catalogState.ApplyResourcesCatalog(method, pins, statuses, false, true, expectedEpoch, false)
+		}
+		if !sess.catalogState.IsResourceStale() {
+			return nil
+		}
+	}
+	if sess.catalogState.IsResourceStale() {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrPolicyDenied,
+			Message: "resources/list revalidation exceeded max attempts due to concurrent list_changed",
+		}
+	}
+	return nil
+}
+
+func (h *HTTPProxyHandler) revalidatePromptsHTTP(
+	ctx context.Context,
+	serverID string,
+	srv config.ServerConfig,
+	sess *httpSession,
+	redactor *policy.Redactor,
+	maxFrame int,
+	maxDepth int,
+) error {
+	sess.promptRevalMu.Lock()
+	defer sess.promptRevalMu.Unlock()
+
+	const maxRevalAttempts = 5
+	for attempt := 0; attempt < maxRevalAttempts; attempt++ {
+		if sess.catalogState.IsPromptDriftBlocked() {
+			return &protocol.ProtocolError{Code: protocol.ErrRugPullDetected, Message: "prompt catalog drift detected"}
+		}
+		if !sess.catalogState.IsPromptStale() {
+			return nil
+		}
+		expectedEpoch := sess.catalogState.PromptEpoch()
+		upEnv, err := h.fetchInternalCatalogHTTP(ctx, serverID, srv, sess, redactor, "prompts/list", maxFrame, maxDepth)
+		if err != nil {
+			return err
+		}
+		pins, statuses, verr := validateAndProcessPromptCatalog(ctx, serverID, serverID, upEnv.Result, h.cfg, srv, h.pinStore)
+		if verr != nil {
+			if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
+				sess.catalogState.ApplyPromptsList(pins, statuses, true, true, expectedEpoch, false)
+			}
+			return verr
+		}
+		sess.catalogState.ApplyPromptsList(pins, statuses, false, true, expectedEpoch, false)
+		if !sess.catalogState.IsPromptStale() {
+			return nil
+		}
+	}
+	if sess.catalogState.IsPromptStale() {
+		return &protocol.ProtocolError{
+			Code:    protocol.ErrPolicyDenied,
+			Message: "prompts/list revalidation exceeded max attempts due to concurrent list_changed",
+		}
+	}
+	return nil
+}
+
 func (h *HTTPProxyHandler) processUpstreamEnvelope(
 	ctx context.Context,
 	serverID string,
@@ -1660,7 +1860,7 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 	meta outboundCallMeta,
 	upEnv *protocol.JSONRPCEnvelope,
 	checkEpoch bool,
-	expectedEpoch uint64,
+	reqEpochs catalogEpochs,
 ) error {
 	if len(bytes.TrimSpace(upEnv.Error)) == 0 && len(bytes.TrimSpace(upEnv.Result)) > 0 {
 		switch meta.method {
@@ -1669,24 +1869,40 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 			vres, verr := validateAndProcessToolsListFull(
 				ctx, serverID, serverID, upEnv.Result,
 				h.cfg, srv, h.pinStore, h.policyEngine, sess.nsMapper, sess.sm, h.validator,
-				isMultiServer, checkEpoch, expectedEpoch, true,
+				isMultiServer, checkEpoch, reqEpochs.tool, true,
 			)
 			if verr != nil {
 				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 				recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, meta.startTime)
 				return verr
 			}
-			sess.catalogMu.Lock()
-			sess.cachedPins = vres.pins
-			sess.toolPinStatuses = vres.pinStatuses
-			sess.toolAnnotations = vres.toolAnnotations
-			sess.catalogMu.Unlock()
+			sess.catalogState.SetTools(vres.pins, vres.pinStatuses, vres.toolAnnotations)
 			upEnv.Result = vres.rewritten
-		case "resources/list", "prompts/list":
-			if verr := validateListScanResult(serverID, meta.method, upEnv.Result); verr != nil {
+		case "resources/list", "resources/templates/list":
+			pins, statuses, verr := validateAndProcessResourceCatalog(ctx, serverID, serverID, upEnv.Result, h.cfg, srv, h.pinStore)
+			if verr != nil {
+				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected && sess.catalogState != nil {
+					sess.catalogState.ApplyResourcesCatalog(meta.method, pins, statuses, true, checkEpoch, reqEpochs.resource, true)
+				}
 				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 				recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, meta.startTime)
 				return verr
+			}
+			if sess.catalogState != nil {
+				sess.catalogState.ApplyResourcesCatalog(meta.method, pins, statuses, false, checkEpoch, reqEpochs.resource, true)
+			}
+		case "prompts/list":
+			pins, statuses, verr := validateAndProcessPromptCatalog(ctx, serverID, serverID, upEnv.Result, h.cfg, srv, h.pinStore)
+			if verr != nil {
+				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected && sess.catalogState != nil {
+					sess.catalogState.ApplyPromptsList(pins, statuses, true, checkEpoch, reqEpochs.prompt, true)
+				}
+				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+				recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, meta.startTime)
+				return verr
+			}
+			if sess.catalogState != nil {
+				sess.catalogState.ApplyPromptsList(pins, statuses, false, checkEpoch, reqEpochs.prompt, true)
 			}
 		}
 	}
@@ -1718,7 +1934,7 @@ func (h *HTTPProxyHandler) streamSSE(
 	redactor *policy.Redactor,
 	meta outboundCallMeta,
 	reqID json.RawMessage,
-	reqEpoch uint64,
+	reqEpochs catalogEpochs,
 	maxFrame int,
 	maxDepth int,
 	headersAlreadySent bool,
@@ -1796,9 +2012,7 @@ func (h *HTTPProxyHandler) streamSSE(
 				sid = sess.sessionID
 			}
 			if evEnv.IsNotification() {
-				if sess != nil && evEnv.Method == "notifications/tools/list_changed" {
-					sess.sm.OnToolsListChanged()
-				}
+				sess.handleUpstreamNotification(evEnv.Method)
 				if _, rerr := redactor.RedactEnvelope(serverID, sid, evEnv.Method, &evEnv); rerr != nil {
 					continue
 				}
@@ -1862,7 +2076,8 @@ func (h *HTTPProxyHandler) streamSSE(
 		}
 
 		// JSON-RPC response on SSE stream.
-		if verr := h.processUpstreamEnvelope(ctx, serverID, srv, sess, redactor, meta, &evEnv, meta.method == "tools/list", reqEpoch); verr != nil {
+		isCatalogList := meta.method == "tools/list" || meta.method == "resources/list" || meta.method == "resources/templates/list" || meta.method == "prompts/list"
+		if verr := h.processUpstreamEnvelope(ctx, serverID, srv, sess, redactor, meta, &evEnv, isCatalogList, reqEpochs); verr != nil {
 			code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 			if errPayload, merr := protocol.MarshalErrorResponse(evEnv.ID, code, msg); merr == nil {
 				emitFrame(ev.event, ev.id, errPayload)
@@ -1940,9 +2155,7 @@ func (h *HTTPProxyHandler) collectSSEResponse(
 		}
 		if evEnv.Method != "" {
 			if evEnv.IsNotification() {
-				if sess != nil && evEnv.Method == "notifications/tools/list_changed" {
-					sess.sm.OnToolsListChanged()
-				}
+				sess.handleUpstreamNotification(evEnv.Method)
 				continue
 			}
 			if evEnv.IsRequest() {
@@ -2523,7 +2736,22 @@ func (h *HTTPProxyHandler) httpClientForServer(serverID string, srv config.Serve
 	if timeout <= 0 {
 		timeout = time.Duration(config.DefaultServerTimeoutMs) * time.Millisecond
 	}
-	c = NewSSRFHTTPClient(srv.AllowPrivateUpstream, timeout)
+	stripHeaders := []string{"X-Api-Key", "X-Auth-Token"}
+	if len(srv.UpstreamHeaders) > 0 {
+		for k := range srv.UpstreamHeaders {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				stripHeaders = append(stripHeaders, trimmed)
+			}
+		}
+		sort.Strings(stripHeaders)
+	}
+	c = NewSSRFHTTPClientWithOptions(SSRFClientOptions{
+		AllowPrivate:                    srv.AllowPrivateUpstream,
+		AllowRedirects:                  srv.AllowRedirects,
+		MaxRedirects:                    srv.MaxRedirects,
+		Timeout:                         timeout,
+		StripHeadersOnCrossHostRedirect: stripHeaders,
+	})
 
 	h.clientsMu.Lock()
 	if existing, exists := h.clients[serverID]; exists {

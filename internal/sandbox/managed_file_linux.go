@@ -320,6 +320,9 @@ func managedReadFileOS(allowedRoots []string, rawPath string, maxBytes int) ([]b
 	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
 		return nil, pathErr("target is not a regular file")
 	}
+	if st.Nlink > 1 {
+		return nil, pathErr("hardlink rejected (nlink > 1)")
+	}
 
 	if maxBytes > 0 {
 		data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
@@ -389,7 +392,7 @@ func managedWriteFileOS(allowedRoots []string, rawPath string, data []byte, perm
 	}
 
 	leaf := segments[len(segments)-1]
-	leafFD, err := unix.Openat(curFD, leaf, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm.Perm()))
+	leafFD, err := unix.Openat(curFD, leaf, unix.O_CREAT|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm.Perm()))
 	if err != nil {
 		if isSymlinkOrEscapeErrno(err) || errors.Is(err, unix.EISDIR) {
 			return pathErr("symlink or directory target rejected on write")
@@ -406,6 +409,14 @@ func managedWriteFileOS(allowedRoots []string, rawPath string, data []byte, perm
 	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
 		_ = f.Close()
 		return pathErr("target is not a regular file")
+	}
+	if st.Nlink > 1 {
+		_ = f.Close()
+		return pathErr("hardlink rejected (nlink > 1)")
+	}
+	if terr := unix.Ftruncate(leafFD, 0); terr != nil {
+		_ = f.Close()
+		return terr
 	}
 
 	for len(data) > 0 {

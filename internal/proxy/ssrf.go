@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strings"
 	"syscall"
 	"time"
 
@@ -114,10 +115,35 @@ func ValidateToolArgURL(ctx context.Context, rawURL string, allowPrivate bool) e
 	return nil
 }
 
+const (
+	defaultSSRFMaxRedirects = 3
+	maxSSRFMaxRedirects     = 5
+)
+
+// SSRFClientOptions configures anti-SSRF HTTP client construction.
+type SSRFClientOptions struct {
+	AllowPrivate                    bool
+	AllowRedirects                  bool
+	MaxRedirects                    int
+	Timeout                         time.Duration
+	Resolver                        protocol.HostResolver
+	StripHeadersOnCrossHostRedirect []string
+}
+
 // NewSSRFHTTPClient constructs an *http.Client that enforces post-DNS, pre-connect
 // IP validation via net.Dialer.Control (stripping IPv4-mapped IPv6 via Unmap)
-// and validates redirect targets when allowPrivate is false.
+// and rejects HTTP redirects by default when allowPrivate is false.
 func NewSSRFHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
+	return NewSSRFHTTPClientWithOptions(SSRFClientOptions{
+		AllowPrivate: allowPrivate,
+		Timeout:      timeout,
+	})
+}
+
+// NewSSRFHTTPClientWithOptions constructs an *http.Client enforcing post-DNS,
+// pre-connect IP validation and SSRF redirect policy configured by opts.
+func NewSSRFHTTPClientWithOptions(opts SSRFClientOptions) *http.Client {
+	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -126,7 +152,7 @@ func NewSSRFHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
 		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
 	}
-	if !allowPrivate {
+	if !opts.AllowPrivate {
 		dialer.Control = func(network, address string, c syscall.RawConn) error {
 			host, _, err := net.SplitHostPort(address)
 			if err != nil {
@@ -161,16 +187,76 @@ func NewSSRFHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
+	maxRedir := opts.MaxRedirects
+	if maxRedir <= 0 {
+		maxRedir = defaultSSRFMaxRedirects
+	} else if maxRedir > maxSSRFMaxRedirects {
+		maxRedir = maxSSRFMaxRedirects
+	}
+
+	stripCrossHostHeaders := func(req *http.Request, via []*http.Request) {
+		if len(via) == 0 || via[0] == nil || via[0].URL == nil || req == nil || req.URL == nil {
+			return
+		}
+		if strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+			return
+		}
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+		for _, hdr := range opts.StripHeadersOnCrossHostRedirect {
+			if trimmed := strings.TrimSpace(hdr); trimmed != "" {
+				req.Header.Del(trimmed)
+			}
+		}
+	}
+
 	return &http.Client{
 		Transport: transport,
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
+			if opts.AllowPrivate {
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				if _, err := ValidateUpstreamURL(req.URL.String(), true); err != nil {
+					return err
+				}
+				stripCrossHostHeaders(req, via)
+				return nil
 			}
-			if _, err := ValidateUpstreamURL(req.URL.String(), allowPrivate); err != nil {
-				return err
+
+			if !opts.AllowRedirects {
+				if len(via) >= 1 {
+					return &SSRFBlockedError{
+						Target: req.URL.String(),
+						Reason: "http redirects are disabled by SSRF policy",
+					}
+				}
+				return nil
 			}
+
+			if len(via) > maxRedir {
+				return &SSRFBlockedError{
+					Target: req.URL.String(),
+					Reason: fmt.Sprintf("http redirects exceeded max_redirects (%d)", maxRedir),
+				}
+			}
+
+			if strings.EqualFold(req.URL.Scheme, "http") {
+				for _, prev := range via {
+					if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") {
+						return &SSRFBlockedError{
+							Target: req.URL.String(),
+							Reason: "http redirect downgrade from https to http is forbidden",
+						}
+					}
+				}
+			}
+
+			if _, err := protocol.ValidateSSRFURL(req.Context(), req.URL.String(), false, opts.Resolver); err != nil {
+				return wrapProtocolSSRFError(req.URL.String(), err)
+			}
+			stripCrossHostHeaders(req, via)
 			return nil
 		},
 	}

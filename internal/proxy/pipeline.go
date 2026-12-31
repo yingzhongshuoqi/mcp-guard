@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -593,6 +594,7 @@ func ipcTaintToPolicy(st ipc.TaintState) policy.TaintState {
 		ActiveTaints: active,
 		TaintEpoch:   st.TaintEpoch,
 		TaintReason:  st.TaintReason,
+		ExpiresAtMs:  st.ExpiresAtMs,
 	}
 }
 
@@ -659,6 +661,7 @@ type toolsCallPipelineInput struct {
 	SM                  *protocol.SessionStateMachine
 	NSMapper            *scanner.NamespaceMapper
 	PolicyEngine        *policy.Engine
+	Redactor            *policy.Redactor
 	Clients             pipelineClients
 	HITLApprover        policy.HITLApprover
 	HITLRegistry        *hitlCancelRegistry
@@ -1253,6 +1256,67 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		}
 	}
 
+	// Post-Step-4 / Pre-HITL & Pre-Step-7 Inbound Secret Guard (SEC-07).
+	forwardRaw := in.RawItem
+	if in.Config != nil && (in.Config.Security.BlockInboundSecrets || in.Config.Security.RedactInboundSecrets) && len(bytes.TrimSpace(callParams.Arguments)) > 0 {
+		redactor := in.Redactor
+		if redactor == nil {
+			redactor = policy.NewRedactor(nil, nil)
+		}
+		redactedArgs, changed, rerr := redactor.RedactJSONAtPath(in.ServerID, in.SessionID, "tools/call", "$.params.arguments", callParams.Arguments)
+		if rerr != nil {
+			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrInvalidRequest,
+				Message: fmt.Sprintf("failed to scan inbound arguments: %v", rerr),
+			})
+		}
+		if changed {
+			if in.Config.Security.BlockInboundSecrets {
+				_ = emitAuditRecord(ctx, in.Clients.audit, in.Standalone, ipc.AuditRecord{
+					SessionID:         in.SessionID,
+					ServerID:          in.ServerID,
+					ToolName:          rawToolName,
+					ArgsSHA256:        sha256Hex(callParams.Arguments),
+					Decision:          "SECRET_LEAK_ATTEMPT",
+					ErrorCode:         protocol.ErrPolicyDenied,
+					RiskLevel:         resolvedRiskLevel,
+					TaintFlags:        taintState.TaintFlags,
+					LatencyUs:         time.Since(startTime).Microseconds(),
+					ClassifierTimeout: classifierTimedOut,
+					OperationName:     "execute_tool",
+					ToolCallID:        canonicalIDKey(in.RequestID),
+				}, true)
+				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
+					Code:    protocol.ErrPolicyDenied,
+					Message: fmt.Sprintf("policy denied: inbound secret detected in arguments for tool %q", rawToolName),
+				}
+			}
+			_ = emitAuditRecord(ctx, in.Clients.audit, in.Standalone, ipc.AuditRecord{
+				SessionID:         in.SessionID,
+				ServerID:          in.ServerID,
+				ToolName:          rawToolName,
+				ArgsSHA256:        sha256Hex(callParams.Arguments),
+				Decision:          "SECRET_LEAK_ATTEMPT",
+				ErrorCode:         0,
+				RiskLevel:         resolvedRiskLevel,
+				TaintFlags:        taintState.TaintFlags,
+				LatencyUs:         time.Since(startTime).Microseconds(),
+				ClassifierTimeout: classifierTimedOut,
+				OperationName:     "execute_tool",
+				ToolCallID:        canonicalIDKey(in.RequestID),
+			}, true)
+			if len(bytes.TrimSpace(forwardRaw)) > 0 {
+				rewrittenArgs, werr := rewriteToolCallParamsArguments(forwardRaw, redactedArgs)
+				if werr != nil {
+					return toolsCallPipelineOutput{}, auditFail(werr)
+				}
+				forwardRaw = rewrittenArgs
+			}
+			callParams.Arguments = redactedArgs
+			rawArgsForAudit = redactedArgs
+		}
+	}
+
 	// Step 5: Scoped Lease Atomic Consumption.
 	needsHITL := evalRes.RequireHITL ||
 		strings.EqualFold(evalRes.RiskLevel, "high") ||
@@ -1512,9 +1576,8 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		}
 	}
 
-	forwardRaw := in.RawItem
 	if rawToolName != callParams.Name {
-		rewritten, rerr := rewriteToolCallParamsName(in.RawItem, rawToolName)
+		rewritten, rerr := rewriteToolCallParamsName(forwardRaw, rawToolName)
 		if rerr != nil {
 			if !preAudited {
 				_ = auditFail(rerr)
@@ -1825,16 +1888,21 @@ func buildDockerExecRequestIfCommand(rawToolName string, rawArgs json.RawMessage
 		}
 	}
 
+	effectiveDockerRoots := allowedRoots
+	if len(srv.Sandbox.DockerOptions.AllowedRoots) > 0 {
+		effectiveDockerRoots = srv.Sandbox.DockerOptions.AllowedRoots
+	}
+
 	workDir := ""
 	for _, k := range []string{"work_dir", "workdir", "cwd"} {
 		if s, ok := argsMap[k].(string); ok && strings.TrimSpace(s) != "" {
-			if len(allowedRoots) == 0 {
+			if len(effectiveDockerRoots) == 0 {
 				return ipc.DockerExecRequest{}, true, &protocol.ProtocolError{
 					Code:    protocol.ErrPathTraversalOrSymlink,
 					Message: "no allowed_workspace_roots configured for docker work_dir",
 				}
 			}
-			cleanWD, _, verr := sandbox.ValidateLocalPath(allowedRoots, s)
+			cleanWD, _, verr := sandbox.ValidateLocalPath(effectiveDockerRoots, s)
 			if verr != nil {
 				code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
 				return ipc.DockerExecRequest{}, true, &protocol.ProtocolError{Code: code, Message: msg}
@@ -1866,16 +1934,24 @@ func buildDockerExecRequestIfCommand(rawToolName string, rawArgs json.RawMessage
 		timeoutMs = config.DefaultServerTimeoutMs
 	}
 
+	nanoCPUs := srv.Sandbox.DockerOptions.NanoCPUs
+	if nanoCPUs == 0 && srv.Sandbox.DockerOptions.CPUs > 0 {
+		nanoCPUs = int64(math.Round(srv.Sandbox.DockerOptions.CPUs * 1_000_000_000))
+	}
+
 	req := ipc.DockerExecRequest{
 		Image:        image,
 		Command:      cmdSlice,
 		WorkDir:      workDir,
-		AllowedRoots: append([]string(nil), allowedRoots...),
+		AllowedRoots: append([]string(nil), effectiveDockerRoots...),
 		TimeoutMs:    timeoutMs,
 		Network:      srv.Sandbox.DockerOptions.Network,
 		MemoryMB:     srv.Sandbox.DockerOptions.MemoryMB,
 		Memory:       srv.Sandbox.DockerOptions.Memory,
 		PidsLimit:    srv.Sandbox.DockerOptions.PidsLimit,
+		NanoCPUs:     nanoCPUs,
+		MemorySwap:   srv.Sandbox.DockerOptions.MemorySwap,
+		NofileLimit:  srv.Sandbox.DockerOptions.NofileLimit,
 	}
 	if srv.Sandbox.DockerOptions.ReadOnlyRoot || srv.Sandbox.DockerOptions.ReadOnly {
 		ro := true
@@ -1934,21 +2010,26 @@ func marshalDockerToolResult(res *ipc.DockerExecResult) (json.RawMessage, error)
 }
 
 type resourcesReadPipelineInput struct {
-	ServerID        string
-	SessionID       string
-	Config          *config.Config
-	Server          config.ServerConfig
-	SM              *protocol.SessionStateMachine
-	Clients         pipelineClients
-	HITLApprover    policy.HITLApprover
-	HITLRegistry    *hitlCancelRegistry
-	LocalTaintCache *taint.LocalTaintCache
-	IsKilled        func() bool
-	StrictDaemon    bool
-	Standalone      bool
-	RequestID       json.RawMessage
-	StartTime       time.Time
-	RawParams       json.RawMessage
+	ServerID              string
+	SessionID             string
+	Config                *config.Config
+	Server                config.ServerConfig
+	SM                    *protocol.SessionStateMachine
+	Clients               pipelineClients
+	HITLApprover          policy.HITLApprover
+	HITLRegistry          *hitlCancelRegistry
+	LocalTaintCache       *taint.LocalTaintCache
+	IsKilled              func() bool
+	StrictDaemon          bool
+	Standalone            bool
+	RequestID             json.RawMessage
+	StartTime             time.Time
+	RawParams             json.RawMessage
+	ResourceDriftBlocked  bool
+	ResourceStale         bool
+	ResourcePinStatusFn   func(uri string) (status string, driftBlocked bool, stale bool)
+	RevalidateResourceFn  func(context.Context) error
+	RecheckResourcePinsFn func(context.Context) error
 }
 
 type resourcesReadPipelineOutput struct {
@@ -1961,21 +2042,26 @@ type resourcesReadPipelineOutput struct {
 }
 
 type promptsGetPipelineInput struct {
-	ServerID        string
-	SessionID       string
-	Config          *config.Config
-	Server          config.ServerConfig
-	SM              *protocol.SessionStateMachine
-	Clients         pipelineClients
-	HITLApprover    policy.HITLApprover
-	HITLRegistry    *hitlCancelRegistry
-	LocalTaintCache *taint.LocalTaintCache
-	IsKilled        func() bool
-	StrictDaemon    bool
-	Standalone      bool
-	RequestID       json.RawMessage
-	StartTime       time.Time
-	RawParams       json.RawMessage
+	ServerID            string
+	SessionID           string
+	Config              *config.Config
+	Server              config.ServerConfig
+	SM                  *protocol.SessionStateMachine
+	Clients             pipelineClients
+	HITLApprover        policy.HITLApprover
+	HITLRegistry        *hitlCancelRegistry
+	LocalTaintCache     *taint.LocalTaintCache
+	IsKilled            func() bool
+	StrictDaemon        bool
+	Standalone          bool
+	RequestID           json.RawMessage
+	StartTime           time.Time
+	RawParams           json.RawMessage
+	PromptDriftBlocked  bool
+	PromptStale         bool
+	PromptPinStatusFn   func(name string) (status string, driftBlocked bool, stale bool)
+	RevalidatePromptFn  func(context.Context) error
+	RecheckPromptPinsFn func(context.Context) error
 }
 
 type promptsGetPipelineOutput struct {
@@ -2060,6 +2146,40 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 		}
 	}
 
+	checkResourceCatalogState := func() (driftBlocked bool, stale bool) {
+		if in.ResourcePinStatusFn != nil {
+			_, d, st := in.ResourcePinStatusFn("")
+			return d || in.ResourceDriftBlocked, st || in.ResourceStale
+		}
+		return in.ResourceDriftBlocked, in.ResourceStale
+	}
+	resDriftBlocked, resStale := checkResourceCatalogState()
+	if resDriftBlocked {
+		return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrRugPullDetected,
+			Message: "resource catalog drift detected",
+		})
+	}
+	if resStale {
+		if in.RevalidateResourceFn != nil {
+			if err := in.RevalidateResourceFn(ctx); err != nil {
+				return resourcesReadPipelineOutput{}, auditFail(err)
+			}
+		} else {
+			return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: "resource catalog is stale; call resources/list to revalidate",
+			})
+		}
+		resDriftBlocked, _ = checkResourceCatalogState()
+		if resDriftBlocked {
+			return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrRugPullDetected,
+				Message: "resource catalog drift detected",
+			})
+		}
+	}
+
 	// 2. Parse & validate non-empty params.uri (-32600).
 	if len(bytes.TrimSpace(in.RawParams)) == 0 {
 		return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
@@ -2078,6 +2198,34 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 	}
 
 	uri := params.URI
+	if in.ResourcePinStatusFn != nil {
+		pinStatus, _, _ := in.ResourcePinStatusFn(uri)
+		if pinStatus == scanner.PinStatusPendingTrust && in.RecheckResourcePinsFn != nil {
+			if rerr := in.RecheckResourcePinsFn(ctx); rerr != nil {
+				return resourcesReadPipelineOutput{}, auditFail(rerr)
+			}
+			var driftNow bool
+			pinStatus, driftNow, _ = in.ResourcePinStatusFn(uri)
+			if driftNow {
+				return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+					Code:    protocol.ErrRugPullDetected,
+					Message: "resource catalog drift detected",
+				})
+			}
+		}
+		switch pinStatus {
+		case scanner.PinStatusDriftBlocked:
+			return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrRugPullDetected,
+				Message: fmt.Sprintf("resource %q on server %q is DRIFT_BLOCKED; run 'wardcage trust --server-id %s --tool %s --force' after reviewing diff", uri, in.ServerID, in.ServerID, "resource:"+uri),
+			})
+		case scanner.PinStatusPendingTrust:
+			return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: fmt.Sprintf("resource %q on server %q is PENDING_TRUST; run 'wardcage trust --server-id %s --tool %s' to approve", uri, in.ServerID, in.ServerID, "resource:"+uri),
+			})
+		}
+	}
 	var allowedRoots []string
 	if in.Config != nil {
 		allowedRoots = in.Config.Security.AllowedWorkspaceRoots
@@ -2273,6 +2421,40 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 		}
 	}
 
+	checkPromptCatalogState := func() (driftBlocked bool, stale bool) {
+		if in.PromptPinStatusFn != nil {
+			_, d, st := in.PromptPinStatusFn("")
+			return d || in.PromptDriftBlocked, st || in.PromptStale
+		}
+		return in.PromptDriftBlocked, in.PromptStale
+	}
+	promptDriftBlocked, promptStale := checkPromptCatalogState()
+	if promptDriftBlocked {
+		return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrRugPullDetected,
+			Message: "prompt catalog drift detected",
+		})
+	}
+	if promptStale {
+		if in.RevalidatePromptFn != nil {
+			if err := in.RevalidatePromptFn(ctx); err != nil {
+				return promptsGetPipelineOutput{}, auditFail(err)
+			}
+		} else {
+			return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: "prompt catalog is stale; call prompts/list to revalidate",
+			})
+		}
+		promptDriftBlocked, _ = checkPromptCatalogState()
+		if promptDriftBlocked {
+			return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrRugPullDetected,
+				Message: "prompt catalog drift detected",
+			})
+		}
+	}
+
 	// 2. Parse & validate non-empty params.name (-32600).
 	if len(bytes.TrimSpace(in.RawParams)) == 0 {
 		return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
@@ -2290,6 +2472,35 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 		})
 	}
 	promptName := params.Name
+
+	if in.PromptPinStatusFn != nil {
+		pinStatus, _, _ := in.PromptPinStatusFn(promptName)
+		if pinStatus == scanner.PinStatusPendingTrust && in.RecheckPromptPinsFn != nil {
+			if rerr := in.RecheckPromptPinsFn(ctx); rerr != nil {
+				return promptsGetPipelineOutput{}, auditFail(rerr)
+			}
+			var driftNow bool
+			pinStatus, driftNow, _ = in.PromptPinStatusFn(promptName)
+			if driftNow {
+				return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+					Code:    protocol.ErrRugPullDetected,
+					Message: "prompt catalog drift detected",
+				})
+			}
+		}
+		switch pinStatus {
+		case scanner.PinStatusDriftBlocked:
+			return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrRugPullDetected,
+				Message: fmt.Sprintf("prompt %q on server %q is DRIFT_BLOCKED; run 'wardcage trust --server-id %s --tool %s --force' after reviewing diff", promptName, in.ServerID, in.ServerID, "prompt:"+promptName),
+			})
+		case scanner.PinStatusPendingTrust:
+			return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: fmt.Sprintf("prompt %q on server %q is PENDING_TRUST; run 'wardcage trust --server-id %s --tool %s' to approve", promptName, in.ServerID, in.ServerID, "prompt:"+promptName),
+			})
+		}
+	}
 
 	// 4. Backward compatibility when allow_prompts is unconfigured.
 	if len(in.Server.AllowPrompts) == 0 {
@@ -2736,4 +2947,565 @@ func effectiveHTTPPort(u *url.URL) string {
 		return "443"
 	}
 	return "80"
+}
+
+func rewriteToolCallParamsArguments(rawItem []byte, redactedArgs json.RawMessage) ([]byte, error) {
+	var topObj map[string]json.RawMessage
+	if err := json.Unmarshal(rawItem, &topObj); err != nil || topObj == nil {
+		return nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "invalid json-rpc request object"}
+	}
+	var paramsObj map[string]json.RawMessage
+	if err := json.Unmarshal(topObj["params"], &paramsObj); err != nil || paramsObj == nil {
+		return nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "tools/call params must be an object"}
+	}
+	trimmedArgs := bytes.TrimSpace(redactedArgs)
+	if len(trimmedArgs) == 0 {
+		trimmedArgs = []byte("null")
+	}
+	paramsObj["arguments"] = trimmedArgs
+
+	var paramsBuf bytes.Buffer
+	pEnc := json.NewEncoder(&paramsBuf)
+	pEnc.SetEscapeHTML(false)
+	if err := pEnc.Encode(paramsObj); err != nil {
+		return nil, err
+	}
+	topObj["params"] = bytes.TrimSuffix(paramsBuf.Bytes(), []byte("\n"))
+
+	var outBuf bytes.Buffer
+	tEnc := json.NewEncoder(&outBuf)
+	tEnc.SetEscapeHTML(false)
+	if err := tEnc.Encode(topObj); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(outBuf.Bytes(), []byte("\n")), nil
+}
+
+type catalogPinState struct {
+	mu sync.Mutex
+
+	toolPins        []scanner.PinVerifyInput
+	toolStatuses    map[string]string
+	toolAnnotations map[string]string
+
+	resVerified          bool
+	resListVerified      bool
+	resTemplatesVerified bool
+	resListStale         bool
+	resTemplatesStale    bool
+	resDriftBlocked      bool
+	resEpoch             uint64
+	resPins              []scanner.PinVerifyInput
+	resStatuses          map[string]string
+
+	promptVerified     bool
+	promptStale        bool
+	promptDriftBlocked bool
+	promptEpoch        uint64
+	promptPins         []scanner.PinVerifyInput
+	promptStatuses     map[string]string
+}
+
+func newCatalogPinState() *catalogPinState {
+	return &catalogPinState{
+		toolStatuses:    make(map[string]string),
+		toolAnnotations: make(map[string]string),
+		resStatuses:     make(map[string]string),
+		promptStatuses:  make(map[string]string),
+	}
+}
+
+func (s *catalogPinState) SetTools(pins []scanner.PinVerifyInput, statuses map[string]string, annotations map[string]string) {
+	s.mu.Lock()
+	s.toolPins = pins
+	s.toolStatuses = statuses
+	s.toolAnnotations = annotations
+	s.mu.Unlock()
+}
+
+func (s *catalogPinState) ToolPinsCopy() []scanner.PinVerifyInput {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]scanner.PinVerifyInput(nil), s.toolPins...)
+}
+
+func (s *catalogPinState) SetToolStatuses(statuses map[string]string) {
+	s.mu.Lock()
+	s.toolStatuses = statuses
+	s.mu.Unlock()
+}
+
+func (s *catalogPinState) ToolStatus(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.toolStatuses[name]
+}
+
+func (s *catalogPinState) ToolAnnotation(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.toolAnnotations[name]
+}
+
+func (s *catalogPinState) ResourceEpoch() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resEpoch
+}
+
+func (s *catalogPinState) PromptEpoch() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.promptEpoch
+}
+
+func (s *catalogPinState) IsResourceStale() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resListStale || s.resTemplatesStale
+}
+
+func (s *catalogPinState) IsResourceMethodStale(method string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if method == "resources/templates/list" {
+		return s.resTemplatesStale
+	}
+	return s.resListStale
+}
+
+func (s *catalogPinState) IsResourceDriftBlocked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resDriftBlocked
+}
+
+func (s *catalogPinState) IsPromptStale() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.promptStale
+}
+
+func (s *catalogPinState) IsPromptDriftBlocked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.promptDriftBlocked
+}
+
+func (s *catalogPinState) OnResourcesListChanged() {
+	s.mu.Lock()
+	if !s.resDriftBlocked {
+		s.resEpoch++
+		if s.resListVerified {
+			s.resListStale = true
+		}
+		if s.resTemplatesVerified {
+			s.resTemplatesStale = true
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *catalogPinState) OnPromptsListChanged() {
+	s.mu.Lock()
+	if !s.promptDriftBlocked {
+		s.promptEpoch++
+		if s.promptVerified {
+			s.promptStale = true
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *catalogPinState) ResourceCatalogMethods() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var methods []string
+	if s.resListVerified || s.resListStale || !s.resTemplatesVerified {
+		methods = append(methods, "resources/list")
+	}
+	if s.resTemplatesVerified || s.resTemplatesStale {
+		methods = append(methods, "resources/templates/list")
+	}
+	if len(methods) == 0 {
+		return []string{"resources/list"}
+	}
+	return methods
+}
+
+func (s *catalogPinState) ApplyResourcesList(pins []scanner.PinVerifyInput, statuses map[string]string, drifted, checkEpoch bool, expectedEpoch uint64, allowClearDrift bool) {
+	s.ApplyResourcesCatalog("resources/list", pins, statuses, drifted, checkEpoch, expectedEpoch, allowClearDrift)
+}
+
+func (s *catalogPinState) ApplyResourcesCatalog(method string, pins []scanner.PinVerifyInput, statuses map[string]string, drifted, checkEpoch bool, expectedEpoch uint64, allowClearDrift bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	isTemplatesMethod := method == "resources/templates/list"
+	if isTemplatesMethod {
+		s.resTemplatesVerified = true
+	} else {
+		s.resListVerified = true
+	}
+
+	mergePinsAndStatuses := func() {
+		hasTemplatePin := false
+		for _, p := range pins {
+			if strings.HasPrefix(p.ToolName, "resourceTemplate:") {
+				hasTemplatePin = true
+				break
+			}
+		}
+		keepPrefix := ""
+		if isTemplatesMethod {
+			keepPrefix = "resource:"
+		} else if !hasTemplatePin {
+			keepPrefix = "resourceTemplate:"
+		}
+
+		mergedPins := make([]scanner.PinVerifyInput, 0, len(s.resPins)+len(pins))
+		mergedStatuses := make(map[string]string, len(s.resStatuses)+len(statuses))
+		if keepPrefix != "" {
+			for _, p := range s.resPins {
+				if strings.HasPrefix(p.ToolName, keepPrefix) {
+					mergedPins = append(mergedPins, p)
+				}
+			}
+			for k, v := range s.resStatuses {
+				if strings.HasPrefix(k, keepPrefix) {
+					mergedStatuses[k] = v
+				}
+			}
+		}
+		mergedPins = append(mergedPins, pins...)
+		for k, v := range statuses {
+			mergedStatuses[k] = v
+		}
+		s.resPins = mergedPins
+		s.resStatuses = mergedStatuses
+	}
+
+	if drifted {
+		s.resDriftBlocked = true
+		s.resVerified = true
+		if isTemplatesMethod {
+			s.resTemplatesStale = false
+		} else {
+			s.resListStale = false
+		}
+		if len(pins) > 0 || len(statuses) > 0 {
+			mergePinsAndStatuses()
+		}
+		return
+	}
+	if s.resDriftBlocked && !allowClearDrift {
+		return
+	}
+	s.resDriftBlocked = false
+	s.resVerified = true
+	mergePinsAndStatuses()
+	stale := checkEpoch && s.resEpoch != expectedEpoch
+	if isTemplatesMethod {
+		s.resTemplatesStale = stale
+	} else {
+		s.resListStale = stale
+	}
+}
+
+func (s *catalogPinState) ApplyPromptsList(pins []scanner.PinVerifyInput, statuses map[string]string, drifted, checkEpoch bool, expectedEpoch uint64, allowClearDrift bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if drifted {
+		s.promptDriftBlocked = true
+		s.promptVerified = true
+		s.promptStale = false
+		if len(pins) > 0 {
+			s.promptPins = pins
+		}
+		if len(statuses) > 0 {
+			s.promptStatuses = statuses
+		}
+		return
+	}
+	if s.promptDriftBlocked && !allowClearDrift {
+		return
+	}
+	s.promptDriftBlocked = false
+	s.promptVerified = true
+	s.promptPins = pins
+	s.promptStatuses = statuses
+	if checkEpoch && s.promptEpoch != expectedEpoch {
+		s.promptStale = true
+	} else {
+		s.promptStale = false
+	}
+}
+
+func (s *catalogPinState) ResourceStatus(uri string) (status string, driftBlocked bool, stale bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return lookupResourcePinStatusLocked(s.resStatuses, uri), s.resDriftBlocked, s.resListStale || s.resTemplatesStale
+}
+
+func (s *catalogPinState) PromptStatus(name string) (status string, driftBlocked bool, stale bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if name == "" {
+		return "", s.promptDriftBlocked, s.promptStale
+	}
+	return s.promptStatuses["prompt:"+name], s.promptDriftBlocked, s.promptStale
+}
+
+func (s *catalogPinState) RecheckResourcePins(ctx context.Context, pinServerID string, cfg *config.Config, srv config.ServerConfig, pinStore scanner.PinStore) error {
+	s.mu.Lock()
+	pinsCopy := append([]scanner.PinVerifyInput(nil), s.resPins...)
+	s.mu.Unlock()
+	if pinStore == nil || len(pinsCopy) == 0 {
+		return nil
+	}
+	statuses, anyDrifted, err := verifyCatalogPinsWithMode(ctx, pinServerID, cfg, srv, pinStore, pinsCopy)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.resStatuses = statuses
+	if anyDrifted {
+		s.resDriftBlocked = true
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *catalogPinState) RecheckPromptPins(ctx context.Context, pinServerID string, cfg *config.Config, srv config.ServerConfig, pinStore scanner.PinStore) error {
+	s.mu.Lock()
+	pinsCopy := append([]scanner.PinVerifyInput(nil), s.promptPins...)
+	s.mu.Unlock()
+	if pinStore == nil || len(pinsCopy) == 0 {
+		return nil
+	}
+	statuses, anyDrifted, err := verifyCatalogPinsWithMode(ctx, pinServerID, cfg, srv, pinStore, pinsCopy)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.promptStatuses = statuses
+	if anyDrifted {
+		s.promptDriftBlocked = true
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func lookupResourcePinStatusLocked(statuses map[string]string, uri string) string {
+	if uri == "" || len(statuses) == 0 {
+		return ""
+	}
+	if st, ok := statuses["resource:"+uri]; ok {
+		return st
+	}
+	var keys []string
+	for k := range statuses {
+		if strings.HasPrefix(k, "resourceTemplate:") {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	best := ""
+	for _, k := range keys {
+		tmpl := strings.TrimPrefix(k, "resourceTemplate:")
+		if !matchURITemplate(tmpl, uri) {
+			continue
+		}
+		st := statuses[k]
+		if st == scanner.PinStatusDriftBlocked {
+			return st
+		}
+		if st == scanner.PinStatusPendingTrust {
+			best = st
+		} else if best == "" {
+			best = st
+		}
+	}
+	return best
+}
+
+func matchURITemplate(tmpl, uri string) bool {
+	if tmpl == "" || uri == "" {
+		return false
+	}
+	if !strings.Contains(tmpl, "{") {
+		return tmpl == uri
+	}
+	var literals []string
+	rest := tmpl
+	hasNonEmptyLiteral := false
+	for {
+		openIdx := strings.IndexByte(rest, '{')
+		if openIdx < 0 {
+			literals = append(literals, rest)
+			if rest != "" {
+				hasNonEmptyLiteral = true
+			}
+			break
+		}
+		lit := rest[:openIdx]
+		literals = append(literals, lit)
+		if lit != "" {
+			hasNonEmptyLiteral = true
+		}
+		afterOpen := rest[openIdx+1:]
+		closeIdx := strings.IndexByte(afterOpen, '}')
+		if closeIdx <= 0 || strings.ContainsRune(afterOpen[:closeIdx], '{') {
+			return false
+		}
+		rest = afterOpen[closeIdx+1:]
+	}
+	if !hasNonEmptyLiteral || len(literals) < 2 {
+		return false
+	}
+	cur := uri
+	first := literals[0]
+	if !strings.HasPrefix(cur, first) {
+		return false
+	}
+	cur = cur[len(first):]
+	last := literals[len(literals)-1]
+	if !strings.HasSuffix(cur, last) {
+		return false
+	}
+	cur = cur[:len(cur)-len(last)]
+	for i := 1; i < len(literals)-1; i++ {
+		mid := literals[i]
+		if mid == "" {
+			continue
+		}
+		idx := strings.Index(cur, mid)
+		if idx < 0 {
+			return false
+		}
+		cur = cur[idx+len(mid):]
+	}
+	return true
+}
+
+func verifyCatalogPinsWithMode(
+	ctx context.Context,
+	pinServerID string,
+	cfg *config.Config,
+	srv config.ServerConfig,
+	pinStore scanner.PinStore,
+	pins []scanner.PinVerifyInput,
+) (map[string]string, bool, error) {
+	if pinStore == nil || len(pins) == 0 {
+		return map[string]string{}, false, nil
+	}
+	profile := "strict"
+	tofu := srv.TrustOnFirstUse
+	if cfg != nil {
+		profile = cfg.EffectiveProfile()
+		tofu = cfg.EffectiveTrustOnFirstUse(srv)
+	}
+	var (
+		results []scanner.PinVerifyResult
+		err     error
+	)
+	if pStore, ok := pinStore.(scanner.ProfilePinStore); ok {
+		results, err = pStore.VerifyBatchWithMode(ctx, pinServerID, tofu, profile, pins)
+	} else {
+		results, err = pinStore.VerifyBatch(ctx, pinServerID, tofu, pins)
+	}
+	if err != nil {
+		return nil, false, &protocol.ProtocolError{
+			Code:    protocol.ErrControlPlaneUnavailable,
+			Message: fmt.Sprintf("pin store verify failed: %v", err),
+		}
+	}
+	statuses := make(map[string]string, len(results))
+	anyDrifted := false
+	for _, rec := range results {
+		statuses[rec.ToolName] = rec.Status
+		if rec.Drifted || rec.Status == scanner.PinStatusDriftBlocked {
+			anyDrifted = true
+		}
+	}
+	return statuses, anyDrifted, nil
+}
+
+func validateAndProcessResourceCatalog(
+	ctx context.Context,
+	serverID string,
+	pinServerID string,
+	rawResult json.RawMessage,
+	cfg *config.Config,
+	srv config.ServerConfig,
+	pinStore scanner.PinStore,
+) ([]scanner.PinVerifyInput, map[string]string, error) {
+	if err := validateListScanResult(serverID, "resources/list", rawResult); err != nil {
+		return nil, nil, err
+	}
+	pins, err := scanner.ExtractResourcesListPins(pinServerID, rawResult)
+	if err != nil {
+		return nil, nil, &protocol.ProtocolError{
+			Code:    protocol.ErrInvalidRequest,
+			Message: err.Error(),
+		}
+	}
+	statuses, anyDrifted, verr := verifyCatalogPinsWithMode(ctx, pinServerID, cfg, srv, pinStore, pins)
+	if verr != nil {
+		return nil, nil, verr
+	}
+	if anyDrifted {
+		var drifted []string
+		for _, p := range pins {
+			if statuses[p.ToolName] == scanner.PinStatusDriftBlocked {
+				drifted = append(drifted, p.ToolName)
+			}
+		}
+		return pins, statuses, &protocol.ProtocolError{
+			Code:    protocol.ErrRugPullDetected,
+			Message: fmt.Sprintf("resource catalog drift detected (DRIFT_BLOCKED): %s", strings.Join(drifted, ", ")),
+		}
+	}
+	return pins, statuses, nil
+}
+
+func validateAndProcessPromptCatalog(
+	ctx context.Context,
+	serverID string,
+	pinServerID string,
+	rawResult json.RawMessage,
+	cfg *config.Config,
+	srv config.ServerConfig,
+	pinStore scanner.PinStore,
+) ([]scanner.PinVerifyInput, map[string]string, error) {
+	if err := validateListScanResult(serverID, "prompts/list", rawResult); err != nil {
+		return nil, nil, err
+	}
+	pins, err := scanner.ExtractPromptsListPins(pinServerID, rawResult)
+	if err != nil {
+		return nil, nil, &protocol.ProtocolError{
+			Code:    protocol.ErrInvalidRequest,
+			Message: err.Error(),
+		}
+	}
+	statuses, anyDrifted, verr := verifyCatalogPinsWithMode(ctx, pinServerID, cfg, srv, pinStore, pins)
+	if verr != nil {
+		return nil, nil, verr
+	}
+	if anyDrifted {
+		var drifted []string
+		for _, p := range pins {
+			if statuses[p.ToolName] == scanner.PinStatusDriftBlocked {
+				drifted = append(drifted, p.ToolName)
+			}
+		}
+		return pins, statuses, &protocol.ProtocolError{
+			Code:    protocol.ErrRugPullDetected,
+			Message: fmt.Sprintf("prompt catalog drift detected (DRIFT_BLOCKED): %s", strings.Join(drifted, ", ")),
+		}
+	}
+	return pins, statuses, nil
 }

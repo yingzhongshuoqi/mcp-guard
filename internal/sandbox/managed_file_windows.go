@@ -156,6 +156,15 @@ func verifyHandleInsidePhysicalRootsPhase2(h windows.Handle, physRoots []string,
 	if requireFile && (info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
 		return pathErr("target is a directory, not a regular file")
 	}
+	if requireFile {
+		var bhInfo windows.ByHandleFileInformation
+		if berr := windows.GetFileInformationByHandle(h, &bhInfo); berr != nil {
+			return pathErr(fmt.Sprintf("Phase 2 GetFileInformationByHandle failed: %v", berr))
+		}
+		if bhInfo.NumberOfLinks > 1 {
+			return pathErr("hardlink rejected (nlink > 1)")
+		}
+	}
 
 	finalPath, err := getFinalDOSPath(h)
 	if err != nil {

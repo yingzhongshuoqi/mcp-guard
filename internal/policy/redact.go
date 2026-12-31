@@ -2,6 +2,7 @@ package policy
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,8 +31,9 @@ type SecretLeakEvent struct {
 }
 
 type secretPatternRule struct {
-	ruleID string
-	re     *regexp.Regexp
+	ruleID       string
+	re           *regexp.Regexp
+	captureGroup int
 }
 
 var standardSecretPatterns = []secretPatternRule{
@@ -55,7 +57,40 @@ var standardSecretPatterns = []secretPatternRule{
 		ruleID: "SECRET_PATTERN_ONEPASSWORD_SA",
 		re:     regexp.MustCompile(`ops_eyJ[A-Za-z0-9_-]{24,}`),
 	},
+	{
+		ruleID: "SECRET_PATTERN_SLACK_TOKEN",
+		re:     regexp.MustCompile(`xox[baprs]-[0-9A-Za-z-]{10,}`),
+	},
+	{
+		ruleID: "SECRET_PATTERN_GCP_API_KEY",
+		re:     regexp.MustCompile(`AIza[0-9A-Za-z_-]{33,}`),
+	},
+	{
+		ruleID: "SECRET_PATTERN_PEM_PRIVATE_KEY",
+		re:     regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:(?:(?:(?:\\r)?\\n|\r?\n|[ \t])+(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*|[A-Za-z0-9+/=]+))*(?:(?:\\r)?\\n|\r?\n|[ \t])*-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----|(?:(?:\\r)?\\n|\r?\n)[A-Za-z0-9+/=]{24,}(?:(?:(?:\\r)?\\n|\r?\n)[A-Za-z0-9+/=]+)*)`),
+	},
+	{
+		ruleID: "SECRET_PATTERN_JWT",
+		re:     regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{16,}\b`),
+	},
+	{
+		ruleID:       "SECRET_PATTERN_DB_URI",
+		re:           regexp.MustCompile(`(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^/\s:@]+:([^@\s]{6,})@[^\s/"']+`),
+		captureGroup: 1,
+	},
+	{
+		ruleID:       "SECRET_PATTERN_HIGH_ENTROPY_SECRET",
+		re:           regexp.MustCompile(`(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_-]{32,})["']?`),
+		captureGroup: 1,
+	},
 }
+
+var (
+	pemBeginHeaderRe = regexp.MustCompile(`^-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----`)
+	pemEndFooterRe   = regexp.MustCompile(`-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----$`)
+	pemHeaderLineRe  = regexp.MustCompile(`^(?:Proc-Type|DEK-Info):[^\n]*`)
+	highEntropyKeyRe = regexp.MustCompile(`(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password)$`)
+)
 
 var benignPlaceholderSubstrings = []string{
 	"your_api_key",
@@ -74,20 +109,35 @@ var benignPlaceholderSubstrings = []string{
 }
 
 func isBenignSecretMatch(ruleID, matched string) bool {
-	if ruleID == "SECRET_PATTERN_AWS_AKIA" {
+	switch ruleID {
+	case "SECRET_PATTERN_AWS_AKIA":
 		upper := strings.ToUpper(matched)
 		if upper == "AKIAIOSFODNN7EXAMPLE" ||
 			upper == "AKIAI44QH8DHBEXAMPLE" ||
 			(strings.HasPrefix(upper, "AKIA") && strings.HasSuffix(upper, "EXAMPLE")) {
 			return true
 		}
+	case "SECRET_PATTERN_PEM_PRIVATE_KEY":
+		return isBenignPEMMatch(matched)
+	case "SECRET_PATTERN_JWT":
+		return isBenignJWTMatch(matched)
+	case "SECRET_PATTERN_DB_URI":
+		return isBenignDBURIPassword(matched)
+	case "SECRET_PATTERN_HIGH_ENTROPY_SECRET":
+		return !isValidHighEntropySecretValue(matched)
 	}
 
 	body := extractSecretBody(ruleID, matched)
 	if body == "" {
 		return true
 	}
+	if hasBenignPlaceholder(body) {
+		return true
+	}
+	return isLowEntropyOrRepetitive(body)
+}
 
+func hasBenignPlaceholder(body string) bool {
 	lowerBody := strings.ToLower(body)
 	for _, sub := range benignPlaceholderSubstrings {
 		if idx := strings.Index(lowerBody, sub); idx >= 0 {
@@ -98,8 +148,463 @@ func isBenignSecretMatch(ruleID, matched string) bool {
 			return true
 		}
 	}
+	return false
+}
 
-	return isLowEntropyOrRepetitive(body)
+func isBenignPEMMatch(matched string) bool {
+	body := pemBeginHeaderRe.ReplaceAllString(matched, "")
+	body = pemEndFooterRe.ReplaceAllString(body, "")
+	body = strings.ReplaceAll(body, `\r`, "")
+	body = strings.ReplaceAll(body, `\n`, "\n")
+	body = strings.ReplaceAll(body, "\r", "")
+	if hasBenignPlaceholder(body) {
+		return true
+	}
+
+	var b64 strings.Builder
+	b64.Grow(len(body))
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || pemHeaderLineRe.MatchString(trimmed) {
+			continue
+		}
+		for i := 0; i < len(trimmed); i++ {
+			c := trimmed[i]
+			if c == ' ' || c == '\t' {
+				continue
+			}
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=') {
+				return true
+			}
+			b64.WriteByte(c)
+		}
+	}
+
+	cleanBody := b64.String()
+	if len(cleanBody) < 24 {
+		return true
+	}
+	return isLowEntropyOrRepetitive(cleanBody)
+}
+
+func isBenignJWTMatch(matched string) bool {
+	parts := strings.Split(matched, ".")
+	if len(parts) != 3 {
+		return true
+	}
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return true
+	}
+	payBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return true
+	}
+	trimmedHdr := bytes.TrimSpace(hdrBytes)
+	trimmedPay := bytes.TrimSpace(payBytes)
+	if !bytes.HasPrefix(trimmedHdr, []byte("{")) || !bytes.HasPrefix(trimmedPay, []byte("{")) {
+		return true
+	}
+	if !json.Valid(trimmedHdr) || !json.Valid(trimmedPay) {
+		return true
+	}
+
+	sig := parts[2]
+	if len(sig) < 16 || hasBenignPlaceholder(sig) {
+		return true
+	}
+	return isLowEntropyOrRepetitive(sig)
+}
+
+func isBenignDBURIPassword(pw string) bool {
+	if len(pw) < 6 {
+		return true
+	}
+	if strings.Contains(pw, "${") || strings.Contains(pw, "{{") || strings.HasPrefix(pw, "$") {
+		return true
+	}
+	if strings.HasPrefix(pw, "<") && strings.HasSuffix(pw, ">") {
+		return true
+	}
+	lower := strings.ToLower(pw)
+	switch lower {
+	case "password", "passwd", "secret", "password123", "your_password", "your-password":
+		return true
+	}
+	if hasBenignPlaceholder(pw) {
+		return true
+	}
+	return isLowEntropyOrRepetitive(pw)
+}
+
+func isValidHighEntropySecretValue(val string) bool {
+	if len(val) < 32 {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		if !isHighEntropyTokenByte(val[i]) {
+			return false
+		}
+	}
+	if !hasMixedSecretClasses(val) {
+		return false
+	}
+	if hasBenignPlaceholder(val) || isHexString(val) || isUUID(val) || looksLikeFilePath(val) {
+		return false
+	}
+	if shannonEntropy(val) < 3.8 || isLowEntropyOrRepetitive(val) {
+		return false
+	}
+	return true
+}
+
+func isHexString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func looksLikeFilePath(s string) bool {
+	if !strings.Contains(s, "/") {
+		return false
+	}
+	if strings.HasPrefix(s, "/") && !strings.ContainsAny(s, "+=") && strings.Count(s, "/") >= 2 {
+		lowerDirs := 0
+		for _, seg := range strings.Split(s[1:], "/") {
+			if seg == "" {
+				continue
+			}
+			isLowerSeg := seg[0] >= 'a' && seg[0] <= 'z'
+			for i := 0; isLowerSeg && i < len(seg); i++ {
+				c := seg[i]
+				if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+					isLowerSeg = false
+				}
+			}
+			if isLowerSeg {
+				lowerDirs++
+			}
+		}
+		if lowerDirs >= 2 {
+			return true
+		}
+	}
+	if !strings.HasPrefix(s, "/") && !strings.ContainsAny(s, "+=") && strings.Count(s, "/") >= 2 {
+		if strings.ContainsAny(s, "_-") {
+			return true
+		}
+		allLower := true
+		for _, seg := range strings.Split(s, "/") {
+			if seg == "" {
+				continue
+			}
+			for i := 0; i < len(seg); i++ {
+				c := seg[i]
+				if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+					allLower = false
+					break
+				}
+			}
+			if !allLower {
+				break
+			}
+		}
+		if allLower {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMixedSecretClasses(s string) bool {
+	var hasLower, hasUpper, hasDigit, hasPlusSlashEq, hasUnderscoreDash bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '+' || c == '/' || c == '=':
+			hasPlusSlashEq = true
+		case c == '_' || c == '-':
+			hasUnderscoreDash = true
+		}
+		if hasLower && hasUpper && (hasDigit || hasPlusSlashEq) {
+			return true
+		}
+	}
+	if (hasLower != hasUpper) && hasDigit && !hasUnderscoreDash {
+		return true
+	}
+	return false
+}
+
+func shannonEntropy(s string) float64 {
+	n := len(s)
+	if n == 0 {
+		return 0
+	}
+	var freq [256]int
+	for i := 0; i < n; i++ {
+		freq[s[i]]++
+	}
+	entropy := 0.0
+	fn := float64(n)
+	for _, count := range freq {
+		if count == 0 {
+			continue
+		}
+		p := float64(count) / fn
+		entropy -= p * math.Log2(p)
+	}
+	return entropy
+}
+
+func isHighEntropyTokenByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '_' || c == '-'
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func hasSuffixFold(s, lowerSuffix string) bool {
+	if len(s) < len(lowerSuffix) {
+		return false
+	}
+	off := len(s) - len(lowerSuffix)
+	for i := 0; i < len(lowerSuffix); i++ {
+		c := s[off+i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isPaginationCursorKey(k string) bool {
+	lower := strings.ToLower(strings.TrimSpace(k))
+	if lower == "" {
+		return false
+	}
+	return strings.HasSuffix(lower, "page_token") ||
+		strings.HasSuffix(lower, "pagetoken") ||
+		strings.HasSuffix(lower, "continuation_token") ||
+		strings.HasSuffix(lower, "continuationtoken") ||
+		strings.HasSuffix(lower, "sync_token") ||
+		strings.HasSuffix(lower, "synctoken") ||
+		strings.HasSuffix(lower, "next_token") ||
+		strings.HasSuffix(lower, "nexttoken") ||
+		strings.HasSuffix(lower, "cursor_token") ||
+		strings.HasSuffix(lower, "cursortoken")
+}
+
+func isHighEntropySecretKey(k string) bool {
+	lower := strings.ToLower(strings.TrimSpace(k))
+	if lower == "" || isPaginationCursorKey(lower) {
+		return false
+	}
+	return highEntropyKeyRe.MatchString(lower)
+}
+
+func extractMatchedAssignmentKey(input string, fullStart, valStart int) string {
+	keyStart := fullStart
+	for keyStart > 0 && isIdentKeyByte(input[keyStart-1]) {
+		keyStart--
+	}
+	prefix := input[keyStart:valStart]
+	if sep := strings.LastIndexAny(prefix, ":="); sep >= 0 {
+		prefix = prefix[:sep]
+	}
+	return strings.TrimRight(prefix, " \t\r\n\"'")
+}
+
+func isIdentKeyByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func shouldScanSecretRule(ruleID, input string) bool {
+	switch ruleID {
+	case "SECRET_PATTERN_AWS_AKIA":
+		return strings.Contains(input, "AKIA")
+	case "SECRET_PATTERN_GITHUB_TOKEN":
+		return strings.Contains(input, "gh") && strings.Contains(input, "_")
+	case "SECRET_PATTERN_GITHUB_PAT":
+		return strings.Contains(input, "github_pat_")
+	case "SECRET_PATTERN_API_SK":
+		return strings.Contains(input, "sk-")
+	case "SECRET_PATTERN_ONEPASSWORD_SA":
+		return strings.Contains(input, "ops_eyJ")
+	case "SECRET_PATTERN_SLACK_TOKEN":
+		return strings.Contains(input, "xox")
+	case "SECRET_PATTERN_GCP_API_KEY":
+		return strings.Contains(input, "AIza")
+	case "SECRET_PATTERN_PEM_PRIVATE_KEY":
+		return strings.Contains(input, "-----BEGIN ") && strings.Contains(input, "PRIVATE KEY-----")
+	case "SECRET_PATTERN_JWT":
+		return strings.Contains(input, "eyJ")
+	case "SECRET_PATTERN_DB_URI":
+		if !strings.Contains(input, "://") {
+			return false
+		}
+		return strings.Contains(input, "postgres") ||
+			strings.Contains(input, "mysql://") ||
+			strings.Contains(input, "mariadb://") ||
+			strings.Contains(input, "mongodb") ||
+			strings.Contains(input, "redis") ||
+			strings.Contains(input, "amqp://")
+	case "SECRET_PATTERN_HIGH_ENTROPY_SECRET":
+		return strings.ContainsAny(input, ":=")
+	default:
+		return true
+	}
+}
+
+func hasSecretKeySuffixBefore(input string, sepIdx int) bool {
+	p := sepIdx
+	for p > 0 && isASCIIWhitespace(input[p-1]) {
+		p--
+	}
+	if p > 0 && (input[p-1] == '"' || input[p-1] == '\'') {
+		p--
+	}
+	head := input[:p]
+	return hasSuffixFold(head, "key") ||
+		hasSuffixFold(head, "token") ||
+		hasSuffixFold(head, "secret") ||
+		hasSuffixFold(head, "password")
+}
+
+func scanHighEntropyValueAfter(input string, afterSep int) (int, int, bool) {
+	p := afterSep
+	n := len(input)
+	for p < n && isASCIIWhitespace(input[p]) {
+		p++
+	}
+	if p < n && (input[p] == '"' || input[p] == '\'') {
+		p++
+	}
+	valStart := p
+	var hasLower, hasUpper, hasDigit, hasPlusSlashEq, hasUnderscoreDash bool
+	for p < n {
+		c := input[p]
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '+' || c == '/' || c == '=':
+			hasPlusSlashEq = true
+		case c == '_' || c == '-':
+			hasUnderscoreDash = true
+		default:
+			goto done
+		}
+		p++
+	}
+done:
+	if p-valStart < 32 {
+		return valStart, p, false
+	}
+	mixed := (hasLower && hasUpper && (hasDigit || hasPlusSlashEq)) ||
+		((hasLower != hasUpper) && hasDigit && !hasUnderscoreDash)
+	return valStart, p, mixed
+}
+
+func findHighEntropySecretLocs(re *regexp.Regexp, input string) [][]int {
+	if len(input) <= 4096 {
+		return re.FindAllStringSubmatchIndex(input, -1)
+	}
+	type winRange struct {
+		start int
+		end   int
+	}
+	var windows []winRange
+	n := len(input)
+	for i := 0; i < n; i++ {
+		if input[i] != ':' && input[i] != '=' {
+			continue
+		}
+		if !hasSecretKeySuffixBefore(input, i) {
+			continue
+		}
+		sepIdx := i
+		_, valEnd, ok := scanHighEntropyValueAfter(input, sepIdx+1)
+		if valEnd-1 > i {
+			i = valEnd - 1
+		}
+		if !ok {
+			continue
+		}
+		wStart := sepIdx - 128
+		if wStart < 0 {
+			wStart = 0
+		}
+		wEnd := valEnd
+		if wEnd < n && (input[wEnd] == '"' || input[wEnd] == '\'') {
+			wEnd++
+		}
+		if len(windows) > 0 && wStart <= windows[len(windows)-1].end {
+			if wEnd > windows[len(windows)-1].end {
+				windows[len(windows)-1].end = wEnd
+			}
+		} else {
+			windows = append(windows, winRange{start: wStart, end: wEnd})
+		}
+	}
+	if len(windows) == 0 {
+		return nil
+	}
+	var allLocs [][]int
+	for _, w := range windows {
+		subLocs := re.FindAllStringSubmatchIndex(input[w.start:w.end], -1)
+		for _, loc := range subLocs {
+			adj := make([]int, len(loc))
+			for j, idx := range loc {
+				if idx >= 0 {
+					adj[j] = idx + w.start
+				} else {
+					adj[j] = -1
+				}
+			}
+			allLocs = append(allLocs, adj)
+		}
+	}
+	return allLocs
 }
 
 func extractSecretBody(ruleID, matched string) string {
@@ -127,6 +632,13 @@ func extractSecretBody(ruleID, matched string) string {
 		return strings.TrimPrefix(matched, "sk-")
 	case "SECRET_PATTERN_ONEPASSWORD_SA":
 		return strings.TrimPrefix(matched, "ops_")
+	case "SECRET_PATTERN_SLACK_TOKEN":
+		if len(matched) > 5 {
+			return matched[5:]
+		}
+		return ""
+	case "SECRET_PATTERN_GCP_API_KEY":
+		return strings.TrimPrefix(matched, "AIza")
 	default:
 		return matched
 	}
@@ -215,6 +727,15 @@ type redactionSpan struct {
 	ruleID string
 }
 
+func spanOverlapsAny(spans []redactionSpan, start, end int) bool {
+	for _, sp := range spans {
+		if start < sp.end && end > sp.start {
+			return true
+		}
+	}
+	return false
+}
+
 // RedactString scans input and replaces any matched secret substrings with RedactedPlaceholder.
 // It emits SecretLeakEvent entries (without plaintext secrets) via onLeak if configured.
 func (r *Redactor) RedactString(serverID, sessionID, method, jsonPath, input string) (string, bool) {
@@ -234,14 +755,50 @@ func (r *Redactor) RedactString(serverID, sessionID, method, jsonPath, input str
 	}
 
 	for _, pat := range standardSecretPatterns {
-		locs := pat.re.FindAllStringIndex(input, -1)
-		for _, loc := range locs {
-			if isBenignSecretMatch(pat.ruleID, input[loc[0]:loc[1]]) {
+		if !shouldScanSecretRule(pat.ruleID, input) {
+			continue
+		}
+		if pat.captureGroup == 0 {
+			locs := pat.re.FindAllStringIndex(input, -1)
+			for _, loc := range locs {
+				if isBenignSecretMatch(pat.ruleID, input[loc[0]:loc[1]]) {
+					continue
+				}
+				spans = append(spans, redactionSpan{
+					start:  loc[0],
+					end:    loc[1],
+					ruleID: pat.ruleID,
+				})
+			}
+			continue
+		}
+		var subLocs [][]int
+		if pat.ruleID == "SECRET_PATTERN_HIGH_ENTROPY_SECRET" {
+			subLocs = findHighEntropySecretLocs(pat.re, input)
+		} else {
+			subLocs = pat.re.FindAllStringSubmatchIndex(input, -1)
+		}
+		idxStart := pat.captureGroup * 2
+		idxEnd := idxStart + 1
+		for _, loc := range subLocs {
+			if len(loc) <= idxEnd || loc[idxStart] < 0 || loc[idxEnd] <= loc[idxStart] {
+				continue
+			}
+			start, end := loc[idxStart], loc[idxEnd]
+			if pat.ruleID == "SECRET_PATTERN_HIGH_ENTROPY_SECRET" {
+				if spanOverlapsAny(spans, start, end) {
+					continue
+				}
+				if isPaginationCursorKey(extractMatchedAssignmentKey(input, loc[0], start)) {
+					continue
+				}
+			}
+			if isBenignSecretMatch(pat.ruleID, input[start:end]) {
 				continue
 			}
 			spans = append(spans, redactionSpan{
-				start:  loc[0],
-				end:    loc[1],
+				start:  start,
+				end:    end,
 				ruleID: pat.ruleID,
 			})
 		}
@@ -435,15 +992,57 @@ func (r *Redactor) redactValue(serverID, sessionID, method, path string, val any
 		}
 		sort.Strings(keys)
 
+		type redactedEntry struct {
+			key string
+			val any
+		}
+		entries := make([]redactedEntry, 0, len(keys))
 		changed := false
 		for _, k := range keys {
-			child, c := r.redactValue(serverID, sessionID, method, appendJSONPathField(path, k), v[k])
-			if c {
-				v[k] = child
+			fieldPath := appendJSONPathField(path, k)
+			newK, kChanged := r.RedactString(serverID, sessionID, method, fieldPath+"#key", k)
+			newV, vChanged := r.redactValue(serverID, sessionID, method, fieldPath, v[k])
+			if !vChanged {
+				if strVal, ok := newV.(string); ok && isHighEntropySecretKey(k) && isValidHighEntropySecretValue(strVal) {
+					if r.onLeak != nil {
+						r.onLeak(SecretLeakEvent{
+							ServerID:  serverID,
+							SessionID: sessionID,
+							Method:    method,
+							RuleID:    "SECRET_PATTERN_HIGH_ENTROPY_SECRET",
+							JSONPath:  fieldPath,
+						})
+					}
+					newV = RedactedPlaceholder
+					vChanged = true
+				}
+			}
+			if kChanged || vChanged {
 				changed = true
 			}
+			entries = append(entries, redactedEntry{key: newK, val: newV})
 		}
-		return v, changed
+		if !changed {
+			return v, false
+		}
+
+		out := make(map[string]any, len(entries))
+		for _, e := range entries {
+			key := e.key
+			if _, exists := out[key]; exists {
+				suffix := 2
+				for {
+					candidate := e.key + "#" + strconv.Itoa(suffix)
+					if _, taken := out[candidate]; !taken {
+						key = candidate
+						break
+					}
+					suffix++
+				}
+			}
+			out[key] = e.val
+		}
+		return out, true
 	case []any:
 		if len(v) == 0 {
 			return v, false

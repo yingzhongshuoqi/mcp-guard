@@ -61,10 +61,12 @@ type StdioOptions struct {
 }
 
 type inflightEntry struct {
-	meta    outboundCallMeta
-	epoch   uint64
-	batch   *batchTracker
-	slotIdx int
+	meta        outboundCallMeta
+	epoch       uint64
+	resEpoch    uint64
+	promptEpoch uint64
+	batch       *batchTracker
+	slotIdx     int
 }
 
 type batchTracker struct {
@@ -265,12 +267,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	redactor := policy.NewRedactor(secretValues, opts.OnSecretLeak)
 
 	// Spawn child MCP server in Layer 2 OS lightweight isolation with stripped env.
-	layer2Cfg := sandbox.Layer2Config{
-		Mode:           srv.Sandbox.Mode,
-		WriteTokenFile: cfg.Daemon.WriteTokenFile,
-		AllowedRoots:   cfg.Security.AllowedWorkspaceRoots,
-		StateDir:       stateDir,
-	}
+	layer2Cfg := buildLayer2Config(cfg, srv, stateDir)
 	procHandle, err := sandbox.StartProcess(ctx, sandbox.ProcessOptions{
 		Command: opts.Command,
 		Args:    opts.Args,
@@ -289,11 +286,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	sm := protocol.NewSessionStateMachine()
 	nsMapper := scanner.NewNamespaceMapper()
 	hitlReg := newHITLCancelRegistry()
-	var catalogMu sync.Mutex
-	var cachedPins []scanner.PinVerifyInput
-	toolPinStatuses := make(map[string]string)
-	toolAnnotations := make(map[string]string)
+	catalogState := newCatalogPinState()
 	var revalMu sync.Mutex
+	var resRevalMu sync.Mutex
+	var promptRevalMu sync.Mutex
 	var revalSeq atomic.Uint64
 	var postCatalogFreed atomic.Bool
 
@@ -448,6 +444,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							ActiveTaints: append([]string(nil), ev.TaintState.ActiveTaints...),
 							TaintEpoch:   ev.TaintState.TaintEpoch,
 							TaintReason:  ev.TaintState.TaintReason,
+							ExpiresAtMs:  ev.TaintState.ExpiresAtMs,
 						})
 					}
 				}
@@ -478,8 +475,13 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		// MUST NEVER touch internalInflight or inflight.
 		if env.Method != "" {
 			if !env.IsRequest() {
-				if env.Method == "notifications/tools/list_changed" {
+				switch env.Method {
+				case "notifications/tools/list_changed":
 					sm.OnToolsListChanged()
+				case "notifications/resources/list_changed":
+					catalogState.OnResourcesListChanged()
+				case "notifications/prompts/list_changed":
+					catalogState.OnPromptsListChanged()
 				}
 				if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
 					return nil, false
@@ -632,19 +634,19 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 								return errResp, true
 							}
 						} else {
-							catalogMu.Lock()
-							cachedPins = vres.pins
-							toolPinStatuses = vres.pinStatuses
-							toolAnnotations = vres.toolAnnotations
-							catalogMu.Unlock()
+							catalogState.SetTools(vres.pins, vres.pinStatuses, vres.toolAnnotations)
 							env.Result = vres.rewritten
 							if postCatalogFreed.CompareAndSwap(false, true) {
 								runtime.GC()
 								debug.FreeOSMemory()
 							}
 						}
-					case "resources/list", "prompts/list":
-						if verr := validateListScanResult(opts.ServerID, entry.meta.method, env.Result); verr != nil {
+					case "resources/list", "resources/templates/list":
+						pins, statuses, verr := validateAndProcessResourceCatalog(ctx, opts.ServerID, pinServerID, env.Result, cfg, srv, pinStore)
+						if verr != nil {
+							if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
+								catalogState.ApplyResourcesCatalog(entry.meta.method, pins, statuses, true, true, entry.resEpoch, true)
+							}
 							code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
 							recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, entry.meta.startTime)
 							errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
@@ -657,6 +659,29 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 								}
 								return errResp, true
 							}
+						} else {
+							catalogState.ApplyResourcesCatalog(entry.meta.method, pins, statuses, false, true, entry.resEpoch, true)
+						}
+					case "prompts/list":
+						pins, statuses, verr := validateAndProcessPromptCatalog(ctx, opts.ServerID, pinServerID, env.Result, cfg, srv, pinStore)
+						if verr != nil {
+							if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
+								catalogState.ApplyPromptsList(pins, statuses, true, true, entry.promptEpoch, true)
+							}
+							code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+							recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, entry.meta.startTime)
+							errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
+							if merr == nil {
+								if entry.batch != nil {
+									if out, ready := completeBatchSlot(entry.batch, entry.slotIdx, errResp); ready {
+										return out, true
+									}
+									return nil, false
+								}
+								return errResp, true
+							}
+						} else {
+							catalogState.ApplyPromptsList(pins, statuses, false, true, entry.promptEpoch, true)
 						}
 					}
 				}
@@ -868,11 +893,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			if verr != nil {
 				return verr
 			}
-			catalogMu.Lock()
-			cachedPins = vres.pins
-			toolPinStatuses = vres.pinStatuses
-			toolAnnotations = vres.toolAnnotations
-			catalogMu.Unlock()
+			catalogState.SetTools(vres.pins, vres.pinStatuses, vres.toolAnnotations)
 			if postCatalogFreed.CompareAndSwap(false, true) {
 				runtime.GC()
 				debug.FreeOSMemory()
@@ -887,6 +908,155 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			return &protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: "tools/list revalidation exceeded max attempts due to concurrent list_changed",
+			}
+		}
+		return nil
+	}
+
+	sendInternalListRequest := func(callCtx context.Context, method string) (*protocol.JSONRPCEnvelope, error) {
+		revalIDStr := fmt.Sprintf("%s%d", reservedRevalIDPrefix, revalSeq.Add(1))
+		revalIDRaw, _ := json.Marshal(revalIDStr)
+		idKey := canonicalIDKey(revalIDRaw)
+
+		respCh := make(chan *protocol.JSONRPCEnvelope, 1)
+		internalMu.Lock()
+		internalInflight[idKey] = respCh
+		internalMu.Unlock()
+
+		cleanupInternal := func() {
+			internalMu.Lock()
+			delete(internalInflight, idKey)
+			internalMu.Unlock()
+		}
+
+		reqBytes, err := json.Marshal(struct {
+			JSONRPC string `json:"jsonrpc"`
+			ID      string `json:"id"`
+			Method  string `json:"method"`
+		}{
+			JSONRPC: "2.0",
+			ID:      revalIDStr,
+			Method:  method,
+		})
+		if err != nil {
+			cleanupInternal()
+			return nil, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "failed to construct revalidation request"}
+		}
+
+		if werr := writeChild(reqBytes); werr != nil {
+			cleanupInternal()
+			return nil, &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: fmt.Sprintf("failed to send %s revalidation", method)}
+		}
+
+		timeoutMs := srv.TimeoutMs
+		if timeoutMs <= 0 {
+			timeoutMs = config.DefaultServerTimeoutMs
+		}
+		timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
+
+		var respEnv *protocol.JSONRPCEnvelope
+		select {
+		case env, ok := <-respCh:
+			timer.Stop()
+			if !ok || env == nil {
+				return nil, &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: fmt.Sprintf("%s revalidation aborted", method)}
+			}
+			respEnv = env
+		case <-childOutDone:
+			timer.Stop()
+			cleanupInternal()
+			return nil, &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: fmt.Sprintf("child exited during %s revalidation", method)}
+		case <-timer.C:
+			cleanupInternal()
+			return nil, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("%s revalidation timed out", method)}
+		case <-callCtx.Done():
+			timer.Stop()
+			cleanupInternal()
+			return nil, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("%s revalidation canceled", method)}
+		}
+
+		if len(bytes.TrimSpace(respEnv.Error)) > 0 || len(bytes.TrimSpace(respEnv.Result)) == 0 {
+			return nil, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("upstream returned error during %s revalidation", method)}
+		}
+		return respEnv, nil
+	}
+
+	revalidateResourcesStdio := func(callCtx context.Context) error {
+		resRevalMu.Lock()
+		defer resRevalMu.Unlock()
+
+		const maxRevalAttempts = 5
+		for attempt := 0; attempt < maxRevalAttempts; attempt++ {
+			if catalogState.IsResourceDriftBlocked() {
+				return &protocol.ProtocolError{Code: protocol.ErrRugPullDetected, Message: "resource catalog drift detected"}
+			}
+			if !catalogState.IsResourceStale() {
+				return nil
+			}
+			expectedEpoch := catalogState.ResourceEpoch()
+			for _, method := range catalogState.ResourceCatalogMethods() {
+				if !catalogState.IsResourceMethodStale(method) {
+					continue
+				}
+				respEnv, rerr := sendInternalListRequest(callCtx, method)
+				if rerr != nil {
+					return rerr
+				}
+				pins, statuses, verr := validateAndProcessResourceCatalog(callCtx, opts.ServerID, pinServerID, respEnv.Result, cfg, srv, pinStore)
+				if verr != nil {
+					if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
+						catalogState.ApplyResourcesCatalog(method, pins, statuses, true, true, expectedEpoch, false)
+					}
+					return verr
+				}
+				catalogState.ApplyResourcesCatalog(method, pins, statuses, false, true, expectedEpoch, false)
+			}
+			if !catalogState.IsResourceStale() {
+				return nil
+			}
+		}
+		if catalogState.IsResourceStale() {
+			return &protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: "resources/list revalidation exceeded max attempts due to concurrent list_changed",
+			}
+		}
+		return nil
+	}
+
+	revalidatePromptsStdio := func(callCtx context.Context) error {
+		promptRevalMu.Lock()
+		defer promptRevalMu.Unlock()
+
+		const maxRevalAttempts = 5
+		for attempt := 0; attempt < maxRevalAttempts; attempt++ {
+			if catalogState.IsPromptDriftBlocked() {
+				return &protocol.ProtocolError{Code: protocol.ErrRugPullDetected, Message: "prompt catalog drift detected"}
+			}
+			if !catalogState.IsPromptStale() {
+				return nil
+			}
+			expectedEpoch := catalogState.PromptEpoch()
+			respEnv, rerr := sendInternalListRequest(callCtx, "prompts/list")
+			if rerr != nil {
+				return rerr
+			}
+			pins, statuses, verr := validateAndProcessPromptCatalog(callCtx, opts.ServerID, pinServerID, respEnv.Result, cfg, srv, pinStore)
+			if verr != nil {
+				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
+					catalogState.ApplyPromptsList(pins, statuses, true, true, expectedEpoch, false)
+				}
+				return verr
+			}
+			catalogState.ApplyPromptsList(pins, statuses, false, true, expectedEpoch, false)
+			if !catalogState.IsPromptStale() {
+				return nil
+			}
+		}
+		if catalogState.IsPromptStale() {
+			return &protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: "prompts/list revalidation exceeded max attempts due to concurrent list_changed",
 			}
 		}
 		return nil
@@ -1010,9 +1180,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		switch env.Method {
 		case "tools/call":
 			recheckFn := func(cctx context.Context) error {
-				catalogMu.Lock()
-				pinsCopy := append([]scanner.PinVerifyInput(nil), cachedPins...)
-				catalogMu.Unlock()
+				pinsCopy := catalogState.ToolPinsCopy()
 				if len(pinsCopy) == 0 {
 					return nil
 				}
@@ -1021,21 +1189,9 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 					return rerr
 				}
 				if updatedStatuses != nil {
-					catalogMu.Lock()
-					toolPinStatuses = updatedStatuses
-					catalogMu.Unlock()
+					catalogState.SetToolStatuses(updatedStatuses)
 				}
 				return nil
-			}
-			pinStatusFn := func(name string) string {
-				catalogMu.Lock()
-				defer catalogMu.Unlock()
-				return toolPinStatuses[name]
-			}
-			annFn := func(name string) string {
-				catalogMu.Lock()
-				defer catalogMu.Unlock()
-				return toolAnnotations[name]
 			}
 			res, perr := executeToolsCallPipeline(ctx, toolsCallPipelineInput{
 				ServerID:          opts.ServerID,
@@ -1045,11 +1201,12 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				IsMultiServer:     false,
 				WorkspaceRoot:     opts.WorkspaceRoot,
 				ServerArgs:        opts.Args,
-				ToolPinStatusFn:   pinStatusFn,
-				ToolAnnotationsFn: annFn,
+				ToolPinStatusFn:   catalogState.ToolStatus,
+				ToolAnnotationsFn: catalogState.ToolAnnotation,
 				SM:                sm,
 				NSMapper:          nsMapper,
 				PolicyEngine:      policyEngine,
+				Redactor:          redactor,
 				Clients:           clients,
 				HITLApprover:      opts.HITLApprover,
 				HITLRegistry:      hitlReg,
@@ -1157,20 +1314,25 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 		case "resources/read":
 			rres, rerr := evaluateResourcesReadPipeline(ctx, resourcesReadPipelineInput{
-				ServerID:        opts.ServerID,
-				SessionID:       sessionID,
-				Config:          cfg,
-				Server:          srv,
-				SM:              sm,
-				Clients:         clients,
-				HITLApprover:    opts.HITLApprover,
-				HITLRegistry:    hitlReg,
-				LocalTaintCache: localTaintCache,
-				StrictDaemon:    strictDaemon,
-				Standalone:      opts.Standalone,
-				RequestID:       env.ID,
-				StartTime:       startTime,
-				RawParams:       env.Params,
+				ServerID:             opts.ServerID,
+				SessionID:            sessionID,
+				Config:               cfg,
+				Server:               srv,
+				SM:                   sm,
+				Clients:              clients,
+				HITLApprover:         opts.HITLApprover,
+				HITLRegistry:         hitlReg,
+				LocalTaintCache:      localTaintCache,
+				StrictDaemon:         strictDaemon,
+				Standalone:           opts.Standalone,
+				RequestID:            env.ID,
+				StartTime:            startTime,
+				RawParams:            env.Params,
+				ResourcePinStatusFn:  catalogState.ResourceStatus,
+				RevalidateResourceFn: revalidateResourcesStdio,
+				RecheckResourcePinsFn: func(cctx context.Context) error {
+					return catalogState.RecheckResourcePins(cctx, pinServerID, cfg, srv, pinStore)
+				},
 			})
 			if rerr != nil {
 				if !env.IsNotification() {
@@ -1189,20 +1351,25 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 		case "prompts/get":
 			pres, perr := evaluatePromptsGetPipeline(ctx, promptsGetPipelineInput{
-				ServerID:        opts.ServerID,
-				SessionID:       sessionID,
-				Config:          cfg,
-				Server:          srv,
-				SM:              sm,
-				Clients:         clients,
-				HITLApprover:    opts.HITLApprover,
-				HITLRegistry:    hitlReg,
-				LocalTaintCache: localTaintCache,
-				StrictDaemon:    strictDaemon,
-				Standalone:      opts.Standalone,
-				RequestID:       env.ID,
-				StartTime:       startTime,
-				RawParams:       env.Params,
+				ServerID:           opts.ServerID,
+				SessionID:          sessionID,
+				Config:             cfg,
+				Server:             srv,
+				SM:                 sm,
+				Clients:            clients,
+				HITLApprover:       opts.HITLApprover,
+				HITLRegistry:       hitlReg,
+				LocalTaintCache:    localTaintCache,
+				StrictDaemon:       strictDaemon,
+				Standalone:         opts.Standalone,
+				RequestID:          env.ID,
+				StartTime:          startTime,
+				RawParams:          env.Params,
+				PromptPinStatusFn:  catalogState.PromptStatus,
+				RevalidatePromptFn: revalidatePromptsStdio,
+				RecheckPromptPinsFn: func(cctx context.Context) error {
+					return catalogState.RecheckPromptPins(cctx, pinServerID, cfg, srv, pinStore)
+				},
 			})
 			if perr != nil {
 				if !env.IsNotification() {
@@ -1289,8 +1456,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			if idKey != "" {
 				inflightMu.Lock()
 				inflight[idKey] = inflightEntry{
-					meta:  meta,
-					epoch: sm.CatalogEpoch(),
+					meta:        meta,
+					epoch:       sm.CatalogEpoch(),
+					resEpoch:    catalogState.ResourceEpoch(),
+					promptEpoch: catalogState.PromptEpoch(),
 				}
 				inflightMu.Unlock()
 			}
@@ -1371,10 +1540,12 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				if idKey != "" {
 					inflightMu.Lock()
 					inflight[idKey] = inflightEntry{
-						meta:    fw.meta,
-						epoch:   sm.CatalogEpoch(),
-						batch:   tracker,
-						slotIdx: fw.slotIdx,
+						meta:        fw.meta,
+						epoch:       sm.CatalogEpoch(),
+						resEpoch:    catalogState.ResourceEpoch(),
+						promptEpoch: catalogState.PromptEpoch(),
+						batch:       tracker,
+						slotIdx:     fw.slotIdx,
 					}
 					inflightMu.Unlock()
 				}
@@ -2052,7 +2223,7 @@ func validateAndProcessToolsListFull(
 func validateListScanResult(serverID, method string, rawResult json.RawMessage) error {
 	var findings []scanner.ScanFinding
 	switch method {
-	case "resources/list":
+	case "resources/list", "resources/templates/list":
 		findings = scanner.ScanResourcesList(serverID, rawResult)
 	case "prompts/list":
 		findings = scanner.ScanPromptsList(serverID, rawResult)
@@ -2221,4 +2392,34 @@ func isSingleConnPipe(c *ipc.Client) bool {
 	}
 	addr := c.Conn().LocalAddr()
 	return addr != nil && addr.Network() == "pipe" && addr.String() == "pipe"
+}
+
+func buildLayer2Config(cfg *config.Config, srv config.ServerConfig, stateDir string) sandbox.Layer2Config {
+	var writeToken bool
+	var allowedRoots []string
+	if cfg != nil {
+		writeToken = cfg.Daemon.WriteTokenFile
+		allowedRoots = append([]string(nil), cfg.Security.AllowedWorkspaceRoots...)
+	}
+	enableSeatbelt := srv.Sandbox.RequireDirIsolation
+	if srv.Sandbox.EnableSeatbelt != nil {
+		enableSeatbelt = *srv.Sandbox.EnableSeatbelt
+	}
+	restrictNetwork := srv.Sandbox.RequireDirIsolation
+	if srv.Sandbox.RestrictNetwork != nil {
+		restrictNetwork = *srv.Sandbox.RestrictNetwork
+	}
+	requireNetIsolation := srv.Sandbox.RequireDirIsolation && restrictNetwork
+	return sandbox.Layer2Config{
+		Mode:                srv.Sandbox.Mode,
+		WriteTokenFile:      writeToken,
+		RequireDirIsolation: srv.Sandbox.RequireDirIsolation,
+		AllowedRoots:        allowedRoots,
+		StateDir:            stateDir,
+		EnableSeatbelt:      enableSeatbelt,
+		RestrictNetwork:     restrictNetwork,
+		RequireNetIsolation: requireNetIsolation,
+		AllowedNetPorts:     append([]uint16(nil), srv.Sandbox.AllowedNetPorts...),
+		CPULimitSec:         srv.Sandbox.CPULimitSec,
+	}
 }
