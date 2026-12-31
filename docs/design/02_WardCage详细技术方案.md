@@ -1,6 +1,4 @@
-> **历史归档声明 / Historical Archive Notice**：本文档为项目初期（原名 `MCP-Guard` `v0.1`–`v0.2` 阶段）撰写的架构设计方案。自 **`v0.3.0` 起项目已正式更名为 `WardCage`（当前最新演进至 `v0.4.0`）**，CLI 命令、配置目录及 Go 模块分别迁移至 `wardcage`、`~/.wardcage` 与 `github.com/yingzhongshuoqi/wardcage`（同时保留 2 个次版本的兼容回退层）。为保持历史引用链接稳定，保留本文件原始名称与归档正文；最新功能与实测基准请参阅根目录 [`README.md`](../../README.md) 与 [`README_EN.md`](../../README_EN.md)。
-
-# `MCP-Guard` 详细技术方案（Build-Ready 架构与工程规格书）
+# `WardCage` 详细技术方案（Build-Ready 架构与工程规格书）
 
 > **文档角色**：R2 详细技术方案（与 `SPEC.md` 契约 100% 对齐，已完成 Gate 2 对抗挑战全量修订）  
 > **交付边界声明**：本文档为面向工程施工与 2027 校招技术终面审查的完整架构与规格蓝图，仅包含架构图、配置示例、SQL DDL、接口契约与关键结构伪代码，**不包含任何可运行业务实现代码**。  
@@ -12,21 +10,21 @@
 
 ### 1.1 目标岗位锚定与工程价值主张
 
-结合信息安全专业背景（计算机类工程底座 + 系统安全/密码学/协议分析训练）与 2026–2027 校招人才需求结构，`MCP-Guard` 精准锚定以下两档高匹配岗位梯队：
+结合信息安全专业背景（计算机类工程底座 + 系统安全/密码学/协议分析训练）与 2026–2027 校招人才需求结构，`WardCage` 精准锚定以下两档高匹配岗位梯队：
 
 1. **第一主力梯队（差异化壁垒最高）**：**AI 安全工程 / 智能体安全研发 / 安全平台研发（Go）**。核心回应 OWASP MCP Top 10（`MCP01–MCP10`）与 OWASP Top 10 for Agentic Applications（`ASI01–ASI10`）暴露的真实生产痛点：工具投毒（Tool Poisoning）、动态定义篡改（Rug Pull）、跨服务工具劫持（Tool Shadowing）、宿主凭证泄漏、路径穿越/TOCTOU 逃逸与有毒代理流（Toxic Agent Flow）。
 2. **第二兼顾梯队（拓宽投递盘面）**：**AI Agent 工程 / Go 后端研发 / AI 测试开发（AI QE）**。通过 STDIO/Streamable HTTP 无损流式代理、高并发原子租约扣减、SQLite WAL 单源防篡改账本、OpenTelemetry GenAI 观测闭环与可复现对抗评测集，直接证明系统编程、协议解析与工程可靠性能力。
 
 ### 1.2 核心产品形态论证：轻量包装器 CLI + 常驻中心 Control Daemon
 
-在产品形态选型上，本文档对比了四种可行路径并最终拍板为 **轻量级单二进制包装/CLI（`mcp-guard`） + 常驻中心控制守护进程（`mcp-guard daemon`）**：
+在产品形态选型上，本文档对比了四种可行路径并最终拍板为 **轻量级单二进制包装/CLI（`wardcage`） + 常驻中心控制守护进程（`wardcage daemon`）**：
 
 | 候选形态 | 部署与接入摩擦 | 多进程状态协同（污点/Kill Switch） | 本地延迟与内存足迹 | 决策结论 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Agent 内部嵌入式 SDK** | 极高：需侵入 Claude Code / Cursor / Hermes 源码，跨 TS/Python/Go 多语言维护 | 仅限单 Agent 进程内，无法守护第三方闭源客户端 | 进程内调用极快，但无法作为统一安全边界 | **否决** |
 | **纯无状态单次 `wrap` 进程** | 极低：直接替换启动命令 | **致命缺陷**：Coding Agent 会同时拉起 3–8 个独立 MCP Server 子进程，各 `wrap` 进程孤立运行，无法跨 Server 同步污点状态（如 `github` 读脏数据后 `filesystem` 写盘或 `bash` 外发），也无法共享 `127.0.0.1:8787` HITL 审批端口 | 每次冷启动独立拉起且各自持有重依赖 | **否决** |
 | **纯中心化远端 SaaS 网关** | 高：本地 STDIO MCP Server 无法直接暴露到公网/远端集群 | 全局集中 | 无法零延迟托管本机工作区路径检查与本地 OS 进程沙箱 | **否决** |
-| **轻量 `mcp-guard` CLI/wrap + 常驻 `Control Daemon`（选定）** | **零侵入**：宿主配置文件仅修改 `command` 或 URL 即可接入 | **天然协同**：全部 `wrap`/`proxy` 实例通过本机 IPC 共享 `session_id` 污点（两阶段同步 + `taint_epoch`）、Scoped Lease 与实时 `KILL` 广播；`daemon` 独占 `127.0.0.1:8787` 与 SQLite 写入 | 轻重分离：`wrap` 保持极轻量（`<= 20 MB`），低危只读就地缓存放行（`P50 <= 1.5 ms`），高危与污点置位执行确定性两阶段同步校验 | **采纳** |
+| **轻量 `wardcage` CLI/wrap + 常驻 `Control Daemon`（选定）** | **零侵入**：宿主配置文件仅修改 `command` 或 URL 即可接入 | **天然协同**：全部 `wrap`/`proxy` 实例通过本机 IPC 共享 `session_id` 污点（两阶段同步 + `taint_epoch`）、Scoped Lease 与实时 `KILL` 广播；`daemon` 独占 `127.0.0.1:8787` 与 SQLite 写入 | 轻重分离：`wrap` 保持极轻量（`<= 20 MB`），低危只读就地缓存放行（`P50 <= 1.5 ms`），高危与污点置位执行确定性两阶段同步校验 | **采纳** |
 
 ### 1.3 多 `wrap` 实例协同生命周期、`session_id` 派生与跨传输绑定边界
 
@@ -34,32 +32,32 @@
 
 ```
   Coding Agent (Workspace Root, Session Key / Parent PID)
-     ├──(STDIO)──▶ mcp-guard wrap --server-id fs    ──┐ (轻量数据面: 不链接 SQLite/Docker/UI)
-     ├──(STDIO)──▶ mcp-guard wrap --server-id git   ──┼── UDS / Named Pipe ──▶ mcp-guard daemon (唯一重依赖中心)
+     ├──(STDIO)──▶ wardcage wrap --server-id fs    ──┐ (轻量数据面: 不链接 SQLite/Docker/UI)
+     ├──(STDIO)──▶ wardcage wrap --server-id git   ──┼── UDS / Named Pipe ──▶ wardcage daemon (唯一重依赖中心)
      └──(HTTP)───▶ /mcp/github?session_key=<key>    ──┘   (control.lock)      ├── 127.0.0.1:8787 (Proxy/HITL Web UI)
                                                                               ├── SQLite WAL 单写协程 + group-commit
                                                                               └── docker/client (可选 Layer 3)
 ```
 
 1. **跨平台安全控制面通道（Control Plane IPC）**：
-   - **Linux / macOS**：Unix Domain Socket `~/.mcp-guard/control.sock`。宿主目录强制权限 `0700`，Socket 文件强制 `0600`（连接时校验对端 UID 与文件权限位）。
-   - **Windows**：Named Pipe `\\.\pipe\mcp-guard-control-<user_sid>`，创建时显式绑定 `SECURITY_DESCRIPTOR`（仅授权当前登录用户 SID 与 `LocalSystem` 完全控制，显式拒绝 `Everyone` 与 `NETWORK`）。
+   - **Linux / macOS**：Unix Domain Socket `~/.wardcage/control.sock`。宿主目录强制权限 `0700`，Socket 文件强制 `0600`（连接时校验对端 UID 与文件权限位）。
+   - **Windows**：Named Pipe `\\.\pipe\wardcage-control-<user_sid>`，创建时显式绑定 `SECURITY_DESCRIPTOR`（仅授权当前登录用户 SID 与 `LocalSystem` 完全控制，显式拒绝 `Everyone` 与 `NETWORK`）。
 2. **按需自动拉起与并发防竞态（`control.lock`）**：
-   - 首个 `wrap` 进程启动并连接控制面失败时，以非阻塞排他锁抢占 `~/.mcp-guard/control.lock`（Linux/macOS 使用 `flock(LOCK_EX)`，Windows 使用 `LockFileEx`）。
-   - 抢锁成功的 `wrap` 以分离后台进程拉起 `mcp-guard daemon`（重定向自身 stdio 至日志文件，绝不污染 `wrap` 的 `stdout` JSON-RPC 通道），通过指数退避（总超时 `2000 ms`）等待控制面就绪后释放锁；并发 `wrap` 等待锁释放后直接复用已拉起的唯一 Daemon。
+   - 首个 `wrap` 进程启动并连接控制面失败时，以非阻塞排他锁抢占 `~/.wardcage/control.lock`（Linux/macOS 使用 `flock(LOCK_EX)`，Windows 使用 `LockFileEx`）。
+   - 抢锁成功的 `wrap` 以分离后台进程拉起 `wardcage daemon`（重定向自身 stdio 至日志文件，绝不污染 `wrap` 的 `stdout` JSON-RPC 通道），通过指数退避（总超时 `2000 ms`）等待控制面就绪后释放锁；并发 `wrap` 等待锁释放后直接复用已拉起的唯一 Daemon。
 3. **控制面不可达的降级开关**：
    - **默认模式**：自动拉起 Daemon 并建立双向长连接，实时订阅 **`KILL` 全局熔断广播**与 **`TAINT_UPDATED`（含单调 `taint_epoch`）**。
    - **`--strict-daemon`（强零信任模式）**：禁止自动降级；控制面握手失败或断连无法在心跳容忍窗（`3s`）内恢复时，任何待执行或入站 `tools/call` 立即 **Fail-Closed** 返回 **`-32020` (`ERR_CONTROL_PLANE_UNAVAILABLE`)**。
    - **`--standalone`（显式单进程隔离降级模式）**：仅在用户显式传入时启用，不连接 Daemon，本地加载策略并在启动审计中明确声明“未启用跨进程污点同步与带外 Web HITL”。
 4. **`session_id` 确定性派生、跨传输绑定与操作系统边界声明**：
    - **优先级 1（显式绑定，强推荐用于多工具/跨传输/多窗口隔离）**：
-     - STDIO `wrap` 通过 `--session-key <key>` 或环境变量 `MCP_GUARD_SESSION_KEY` 指定；
-     - Streamable HTTP `proxy` 通过 URL 查询参数 `/mcp/{server_id}?session_key=<key>` 或请求头 `X-MCP-Guard-Session-Key: <key>` 绑定。
+     - STDIO `wrap` 通过 `--session-key <key>` 或环境变量 `WARDCAGE_SESSION_KEY` 指定；
+     - Streamable HTTP `proxy` 通过 URL 查询参数 `/mcp/{server_id}?session_key=<key>` 或请求头 `X-WardCage-Session-Key: <key>` 绑定。
      - 两者统一映射为 `session_id = SHA256("explicit:" || key)`，从而**打通 STDIO `wrap` 与 HTTP `proxy` 之间的实时污点共享与策略联动**。
    - **优先级 2（STDIO 自动派生回退）**：若 `wrap` 未指定 `session_key`，提取工作区规范路径 `workspace_root` 与直接父进程 `(parent_pid, parent_start_time)`，计算：
      `session_id = SHA256(workspace_root || "|" || parent_agent_pid || "|" || parent_agent_pid_start_time)`
      （Linux 读取 `/proc/<ppid>/stat` 第 22 字段 `starttime`，Windows 调用 `GetProcessTimes` 取 `lpCreationTime`，macOS 调用 `proc_pidinfo` 取 `pbi_start_tvsec/usec` 防 PID 回绕复用）。HTTP `proxy` 在未传 `session_key` 时由网关签发独立随机 CSPRNG `Mcp-Session-Id`（与 STDIO 会话天然隔离）。
-   - **已知操作系统边界声明（Subshell 漂移与 IDE 单进程粘连）**：若宿主通过 `sh -c` / `cmd /c` / `npx` 嵌套 Subshell 包装拉起 `mcp-guard wrap`，直接 `ppid` 为短暂存在的 shell 进程而非 Coding Agent，会导致同会话多个 `wrap` 派生出不同 `session_id`；反之，若 Cursor / VSCode Extension Host 常驻单一 PID 托管多个聊天标签页，同一工作区的多个独立对话窗口会共享同一 `session_id` 产生污点粘连。因此，**跨多工具/多窗口生产环境强烈建议由客户端配置显式注入 `--session-key` 或 `MCP_GUARD_SESSION_KEY`**。
+   - **已知操作系统边界声明（Subshell 漂移与 IDE 单进程粘连）**：若宿主通过 `sh -c` / `cmd /c` / `npx` 嵌套 Subshell 包装拉起 `wardcage wrap`，直接 `ppid` 为短暂存在的 shell 进程而非 Coding Agent，会导致同会话多个 `wrap` 派生出不同 `session_id`；反之，若 Cursor / VSCode Extension Host 常驻单一 PID 托管多个聊天标签页，同一工作区的多个独立对话窗口会共享同一 `session_id` 产生污点粘连。因此，**跨多工具/多窗口生产环境强烈建议由客户端配置显式注入 `--session-key` 或 `WARDCAGE_SESSION_KEY`**。
 
 ### 1.4 控制面鉴权、防同 UID 窃取与本地 Web 控制台防 CSRF 机制（`/api/v1/*`）
 
@@ -67,10 +65,10 @@
 
 1. **默认内存独占 256-bit Local Control Token（不默认落盘）**：
    - Daemon 启动时调用 `crypto/rand.Read` 生成 32 字节（256-bit）随机 Token（Base64URL 编码），**默认仅保存在 Daemon 内存中，不写入磁盘文件**。
-   - 用户运行 `mcp-guard ui` 打开控制台时，CLI 经 UDS/Named Pipe 向 Daemon 请求启动 URL；Daemon 通过内核对端凭据校验调用方身份（Linux `SO_PEERCRED`、macOS `LOCAL_PEERPID`、Windows `GetNamedPipeClientProcessId` 获取对端 PID），**确认调用进程不属于任何受管 MCP 子进程树（`managed_pid_tree`）** 后，才返回一次性 URL：`http://127.0.0.1:8787/#token=<local_control_token>`。
+   - 用户运行 `wardcage ui` 打开控制台时，CLI 经 UDS/Named Pipe 向 Daemon 请求启动 URL；Daemon 通过内核对端凭据校验调用方身份（Linux `SO_PEERCRED`、macOS `LOCAL_PEERPID`、Windows `GetNamedPipeClientProcessId` 获取对端 PID），**确认调用进程不属于任何受管 MCP 子进程树（`managed_pid_tree`）** 后，才返回一次性 URL：`http://127.0.0.1:8787/#token=<local_control_token>`。
 2. **可选落盘模式与同 UID 物理边界声明**：
-   - 仅当无头/自动化环境显式传入 `--write-token-file` 时，Daemon 才将 Token 以 `0600`（Windows 仅当前用户 ACL）写入 `~/.mcp-guard/control.token`。
-   - 落盘模式下，Linux Layer 2 **必须叠加 Landlock LSM** 拒斥受管子进程读写 `~/.mcp-guard/` 目录，Windows Layer 2 **必须叠加 Restricted Token / Low Integrity**（或显式拒绝访问 `.mcp-guard` 目录 ACL）。
+   - 仅当无头/自动化环境显式传入 `--write-token-file` 时，Daemon 才将 Token 以 `0600`（Windows 仅当前用户 ACL）写入 `~/.wardcage/control.token`。
+   - 落盘模式下，Linux Layer 2 **必须叠加 Landlock LSM** 拒斥受管子进程读写 `~/.wardcage/` 目录，Windows Layer 2 **必须叠加 Restricted Token / Low Integrity**（或显式拒绝访问 `.wardcage` 目录 ACL）。
    - **明确安全边界声明**：在未启用目录隔离（如旧内核/macOS）且未开启 Layer 3 Docker 时，Layer 2 **不防同 UID 恶意子进程直连本地控制面 Socket 或读写同用户配置文件；不可信第三方 MCP 插件必须启用 Layer 3 Docker**。
 3. **Fragment 传递与内存驻留**：`#token=...` 严禁走 Query String `?token=`；前端 SPA 加载后立即提取 `location.hash` 至 JS 内存并执行 `history.replaceState(null, "", "/")` 抹除地址栏片段。
 4. **Bearer Token 与流式鉴权**：除静态首页 `GET /` 外，所有 `/api/v1/*` 接口强制校验 `Authorization: Bearer <token>`（`subtle.ConstantTimeCompare` 防时序侧信道）；SSE 流 `GET /api/v1/hitl/stream` 由前端通过 `fetch()` 读取 `ReadableStream` 携带 `Authorization` Header（彻底放弃原生 `EventSource` URL 传参）。
@@ -78,20 +76,20 @@
 
 ### 1.5 三种无感集成配置示例（Claude Code / Cursor / Codex / Hermes Agent）
 
-#### 模式一：STDIO 零信任包装器（`mcp-guard wrap`）
-宿主 Agent 将启动命令替换为 `mcp-guard wrap`。网关严禁向 `stdout` 写入任何非 MCP JSON-RPC 2.0 帧（日志走 `stderr`/文件，审批走带外控制台）。
+#### 模式一：STDIO 零信任包装器（`wardcage wrap`）
+宿主 Agent 将启动命令替换为 `wardcage wrap`。网关严禁向 `stdout` 写入任何非 MCP JSON-RPC 2.0 帧（日志走 `stderr`/文件，审批走带外控制台）。
 
 * **Claude Code / Cursor（`.mcp.json` 或 `mcpServers` JSON）**：
 ```json
 {
   "mcpServers": {
     "filesystem": {
-      "command": "mcp-guard",
+      "command": "wardcage",
       "args": [
         "wrap",
         "--server-id", "filesystem",
         "--session-key", "workspace-proj-01",
-        "--config", "/home/dev/.mcp-guard/mcp-guard.yaml",
+        "--config", "/home/dev/.wardcage/wardcage.yaml",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace/project"
       ]
@@ -102,21 +100,21 @@
 * **OpenAI Codex CLI（`~/.codex/config.toml`）**：
 ```toml
 [mcp_servers.git]
-command = "mcp-guard"
+command = "wardcage"
 args = [
   "wrap",
   "--server-id", "git",
   "--session-key", "workspace-proj-01",
-  "--config", "C:\\Users\\dev\\.mcp-guard\\mcp-guard.yaml",
+  "--config", "C:\\Users\\dev\\.wardcage\\wardcage.yaml",
   "--",
   "uvx", "mcp-server-git", "--repository", "D:\\workspace\\project"
 ]
 ```
 
-#### 模式二：Streamable HTTP / SSE 反向代理（`mcp-guard proxy`）
-由 `daemon` 统一提供 `/mcp/{server_id}` 端点，支持通过 `?session_key=` 或 `X-MCP-Guard-Session-Key` 与本地 STDIO `wrap` 共享跨传输污点上下文：
+#### 模式二：Streamable HTTP / SSE 反向代理（`wardcage proxy`）
+由 `daemon` 统一提供 `/mcp/{server_id}` 端点，支持通过 `?session_key=` 或 `X-WardCage-Session-Key` 与本地 STDIO `wrap` 共享跨传输污点上下文：
 ```bash
-mcp-guard proxy --listen 127.0.0.1:8787 --config ~/.mcp-guard/mcp-guard.yaml
+wardcage proxy --listen 127.0.0.1:8787 --config ~/.wardcage/wardcage.yaml
 ```
 ```json
 {
@@ -131,10 +129,10 @@ mcp-guard proxy --listen 127.0.0.1:8787 --config ~/.mcp-guard/mcp-guard.yaml
 
 #### 模式三：只读本机配置体检与显式工具信任命令
 ```bash
-mcp-guard scan --format terminal   # Weeks 1-4 MVP：彩色终端体检报告 + 加固命令建议
-mcp-guard scan --format json       # Weeks 1-4 MVP：供脚本/CI 解析的结构化报告
-mcp-guard scan --format sarif      # Weeks 5+ Stretch：对接 GitHub Code Scanning / IDE 安全面板
-mcp-guard trust <server_id>        # 人工确认并激活 PENDING_TRUST 工具至 TRUSTED
+wardcage scan --format terminal   # Weeks 1-4 MVP：彩色终端体检报告 + 加固命令建议
+wardcage scan --format json       # Weeks 1-4 MVP：供脚本/CI 解析的结构化报告
+wardcage scan --format sarif      # Weeks 5+ Stretch：对接 GitHub Code Scanning / IDE 安全面板
+wardcage trust <server_id>        # 人工确认并激活 PENDING_TRUST 工具至 TRUSTED
 ```
 
 ---
@@ -179,12 +177,12 @@ mcp-guard trust <server_id>        # 人工确认并激活 PENDING_TRUST 工具�
 | **FR-02** | **全协议面方法双向管控与 SSRF 防护** | M1 | 管控 `tools/*`、`resources/read`、`resources/list`、`prompts/list`、`prompts/get`、`tasks/*` 与反向请求 `list_changed`/`sampling/createMessage`/`elicitation/create`；HTTP 校验 `Origin`、CSPRNG `Mcp-Session-Id`、`?session_key=` 跨传输绑定及 DNS 解析后拦截内网 SSRF（`-32017`）。 |
 | **FR-03** | **工具定义 RFC 8785 哈希钉扎与防篡改** | M2 | 对 `CanonicalToolPayload`（含 `title`/`outputSchema`/`execution`/`_meta`）按 RFC 8785 §3.2.3 UTF-16 代码单元序计算 `pin_hash` 落盘 `tool_pins`；漂移置 `DRIFT_BLOCKED` 返回 `-32010`；`ToolCatalogState != PIN_VERIFIED` 拒绝 `tools/call`。 |
 | **FR-04** | **静态投毒扫描与跨服务命名空间隔离** | M2 | 扫描 `tools/list`/`resources/list`/`prompts/list`，检出 Unicode `Cf` / Variation Selectors / 隐形字符（`-32011`）、敏感路径诱捕与劫持指令；支持 `<server_id>__<tool_name>` 双向重写、ASCII 白名单/同形字拒斥与小写归一化冲突阻断（`-32018`）。 |
-| **FR-05** | **网关侧凭证剥离托管与出站脱敏** | M3 | 启动 STDIO 子进程清空宿主环境变量，仅按 `injected_secrets` 映射最小注入；出站响应（含 `tasks/*`）与报错执行 Aho-Corasick 脱敏 `[REDACTED_BY_MCP_GUARD]` 并写 `SECRET_LEAK_ATTEMPT`。 |
+| **FR-05** | **网关侧凭证剥离托管与出站脱敏** | M3 | 启动 STDIO 子进程清空宿主环境变量，仅按 `injected_secrets` 映射最小注入；出站响应（含 `tasks/*`）与报错执行 Aho-Corasick 脱敏 `[REDACTED_BY_WARDCAGE]` 并写 `SECRET_LEAK_ATTEMPT`。 |
 | **FR-06** | **默认拒绝策略与 Scoped HITL 审批** | M3 | 落地 `default_action: deny`、Schema 与 CEL 约束（`-32012`）；支持 `path_arg_fields[]` 多路径段边界哈希 `arg_scope_hash` 与 SQLite 原子扣减 `scoped_leases`；挂起推送防 ASI09 带外卡片至 `POST /api/v1/hitl/{id}/decision`（超时 `-32013`）。 |
 | **FR-07** | **跨进程两阶段同步污点隔离与清除** | M5 / M3 | Daemon 维护 `session_id` 级 `TaintFlags` 与单调 `taint_epoch`；`wrap-A` 写 `stdout` 前收 `TAINT_SET` ACK，`wrap-B` 高危/外发调用同步核验；污点态跳过通用租约且禁止签发多期租约（`-32016` 或单次 HITL）；支持带外 `clear-taint`。 |
 | **FR-08** | **三层弹性沙箱与跨平台防 TOCTOU** | M4 | Layer 1 内置受管处理器实现 Linux `openat2`/`O_NOFOLLOW` 与 Win32 `FileAttributeTagInfo`/`GetFinalPathNameByHandleW` 物理防逃逸（`-32015`）；Layer 2 OS 隔离（Linux cgroups v2/Landlock，Windows `CREATE_SUSPENDED` + Job Object/Restricted Token）；Layer 3 可选 Docker（标明无 Layer 3 时外部黑盒物理边界）。 |
 | **FR-09** | **单一真源防篡改审计与 OTel 闭环** | M5 | Daemon 独占 SQLite WAL `audit_ledger`（`latency_us INTEGER`）维护 SHA-256 哈希链与共享 group-commit，支持 `audit export --jsonl` 与 `audit verify [--db | --jsonl]`；OTel Collector 断连 `4–8 MiB` 环形队列 Fail-Safe；本地账本异常高危 Fail-Closed `-32019`。 |
-| **FR-10** | **全局 Kill Switch 与配置体检/信任命令** | M3 / CLI | `mcp-guard kill` / `POST /api/v1/kill` 控制面收到指令起 `<= 50 ms` 强杀全进程树（`-32014`）；`mcp-guard scan [--format terminal|json|sarif]` 只读体检；`mcp-guard trust` / `POST /api/v1/pins/{server_id}/{tool_name}/trust` 人工确认工具。 |
+| **FR-10** | **全局 Kill Switch 与配置体检/信任命令** | M3 / CLI | `wardcage kill` / `POST /api/v1/kill` 控制面收到指令起 `<= 50 ms` 强杀全进程树（`-32014`）；`wardcage scan [--format terminal|json|sarif]` 只读体检；`wardcage trust` / `POST /api/v1/pins/{server_id}/{tool_name}/trust` 人工确认工具。 |
 
 ### 3.2 非功能需求规格（NFR-01 ~ NFR-07，对齐 `SPEC.md` §4.4）
 
@@ -195,8 +193,8 @@ mcp-guard trust <server_id>        # 人工确认并激活 PENDING_TRUST 工具�
 | **NFR-03** | **CLI 冷启动与 OS 沙箱开销** | CLI 冷启动 `<= 50 ms`<br>Layer 2 OS 沙箱 `<= 5 ms` | 热页缓存环境下排除杀软首次扫描的进程拉起耗时；对比 Layer 3 Docker 单次冷启动 `300–1500 ms`。 |
 | **NFR-04** | **安全拦截与误报门禁** | 确定性防线拦截率 **`100%`**<br>全量对抗集综合 **`>= 98%`**<br>正常链路误报率 **`<= 2%`** | 基于 40–50 例基准对抗评测集；确定性防线包含 Rug Pull、隐形/变体字符投毒、路径穿越、受管文件 TOCTOU、环境变量隔离、Origin/Control Token 校验、SSRF、Batch 与重复 Key 拒绝。 |
 | **NFR-05** | **一致性与高并发竞态门禁** | 确定性模块 `pass^5 = 100%`<br>100 并发零竞态 | 连续 5 轮重复运行确定性拦截测试结果 100% 一致；100 并发下 Scoped Lease 无超扣、污点同步零竞态，实现通过 `go test -race ./...` 零告警。 |
-| **NFR-06** | **全局紧急熔断时效** | `<= 50 ms` | **计时口径**：从 Control Daemon 收到 `KILL` 指令（`mcp-guard kill` 经 IPC 送达或 `POST /api/v1/kill` 鉴权通过）起，内存优先置位并发广播至全部受管派生子进程树退出确认的端到端延迟（审计落盘并行执行，与 CLI 冷启动分开度量）。 |
-| **NFR-07** | **账本完整性与防篡改** | 100% 单行篡改检出 | 任意修改、删除或调换 SQLite `audit_ledger` 或导出 JSONL 中的单行字段，`mcp-guard audit verify` 100% 检出并精确定位首个受损 `seq`。 |
+| **NFR-06** | **全局紧急熔断时效** | `<= 50 ms` | **计时口径**：从 Control Daemon 收到 `KILL` 指令（`wardcage kill` 经 IPC 送达或 `POST /api/v1/kill` 鉴权通过）起，内存优先置位并发广播至全部受管派生子进程树退出确认的端到端延迟（审计落盘并行执行，与 CLI 冷启动分开度量）。 |
+| **NFR-07** | **账本完整性与防篡改** | 100% 单行篡改检出 | 任意修改、删除或调换 SQLite `audit_ledger` 或导出 JSONL 中的单行字段，`wardcage audit verify` 100% 检出并精确定位首个受损 `seq`。 |
 
 ---
 
@@ -211,7 +209,7 @@ mcp-guard trust <server_id>        # 人工确认并激活 PENDING_TRUST 工具�
                 │ STDIO (JSON-RPC 2.0/Line)                │ Streamable HTTP / SSE (127.0.0.1)
                 ▼                                          ▼
 ┌───────────────────────────────┐          ┌───────────────────────────────────────────────┐
-│  mcp-guard wrap (Lightweight) │          │    mcp-guard daemon (Heavy Control & Ledger)  │
+│  wardcage wrap (Lightweight) │          │    wardcage daemon (Heavy Control & Ledger)  │
 │  [RSS <= 20MB, 无SQLite/Docker]│          │    [GOMEMLIMIT=32MiB, RSS <= 40MB]            │
 │  ┌─────────────────────────┐  │          │  ┌──────────────────┐   ┌──────────────────┐  │
 │  │ M1: STDIO Proxy & States│  │◄═UDS/═══►│  │ UDS / Named Pipe │   │ HTTP Server :8787│  │
@@ -284,7 +282,7 @@ mcp-guard trust <server_id>        # 人工确认并激活 PENDING_TRUST 工具�
 | **HTTP `401`** | `Unauthorized` | Control API | `/api/v1/*` 缺少或携带无效 Local Control Token（`Authorization: Bearer` 校验失败）。 |
 | **HTTP `403`** | `Forbidden` | M1 / Control API | 非法 `Host`、跨站 `Origin` 校验失败（防 DNS Rebinding & CSRF），或状态变更接口缺少 `Content-Type: application/json`。 |
 
-#### 核心配置模型示例（`mcp-guard.yaml`，与 `SPEC.md` 及 `03` 测试蓝图 100% 统一 Schema）
+#### 核心配置模型示例（`wardcage.yaml`，与 `SPEC.md` 及 `03` 测试蓝图 100% 统一 Schema）
 
 ```yaml
 version: 1
@@ -310,7 +308,7 @@ security:
     require_hitl_tags_when_tainted: ["network_egress", "write_fs"]
 
 observability:
-  sqlite_path: "~/.mcp-guard/ledger.db"
+  sqlite_path: "~/.wardcage/ledger.db"
   sqlite_synchronous: "NORMAL"   # 可选 NORMAL (默认性能优) 或 FULL (高敏防掉电尾部丢失)
   audit_low_risk_flush_ms: 10
   otel_endpoint: "http://127.0.0.1:4318/v1/traces"
@@ -319,7 +317,7 @@ observability:
 servers:
   filesystem:
     transport: stdio
-    trust_on_first_use: false    # 安全默认 false；自动化测试夹具可显式设 true 或先执行 mcp-guard trust
+    trust_on_first_use: false    # 安全默认 false；自动化测试夹具可显式设 true 或先执行 wardcage trust
     timeout_ms: 5000             # 工具执行/沙箱容器硬超时阈值
     reverse_requests:
       sampling: deny             # deny | hitl
@@ -419,9 +417,9 @@ type JSONRPCEnvelope struct {
 | **Server → Client** | `sampling/createMessage`<br>`elicitation/create` | 依据 `servers.<id>.reverse_requests` 配置执行：默认 `deny`（返回 `-32012`）；若配为 `hitl`，则挂起并推送带外 HITL 审批卡（明示请求方 Server 与完整内容）。 |
 
 #### 3. Streamable HTTP 安全契约与跨传输绑定
-1. **严格回环绑定与 `Origin` 校验**：`mcp-guard proxy` 默认仅监听 `127.0.0.1:8787`；存在 `Origin` 头时严格匹配 `allowed_origins`（防 DNS 重绑定），违者返回 HTTP `403`。
+1. **严格回环绑定与 `Origin` 校验**：`wardcage proxy` 默认仅监听 `127.0.0.1:8787`；存在 `Origin` 头时严格匹配 `allowed_origins`（防 DNS 重绑定），违者返回 HTTP `403`。
 2. **CSPRNG `Mcp-Session-Id` 与跨传输 `session_key` 绑定**：
-   - 客户端请求 `/mcp/{server_id}?session_key=<key>` 或携带 `X-MCP-Guard-Session-Key` 时，网关计算 `session_id = SHA256("explicit:" || key)` 与同 `key` 的 STDIO `wrap` 共享污点与租约，同时仍签发 128/256-bit `crypto/rand` `Mcp-Session-Id` 作为 HTTP 传输令牌绑定该 `session_id`；
+   - 客户端请求 `/mcp/{server_id}?session_key=<key>` 或携带 `X-WardCage-Session-Key` 时，网关计算 `session_id = SHA256("explicit:" || key)` 与同 `key` 的 STDIO `wrap` 共享污点与租约，同时仍签发 128/256-bit `crypto/rand` `Mcp-Session-Id` 作为 HTTP 传输令牌绑定该 `session_id`；
    - 未传 `session_key` 时，签发独立随机 `Mcp-Session-Id` 并映射隔离的匿名 `session_id`；未知或伪造 `Mcp-Session-Id` 一律返回 HTTP `400`/`404`。
 3. **DNS 解析后抗重绑定 SSRF 防护（`-32017`）**：对远程 `upstream_url` 与外网工具 URL，通过 `net.Dialer.Control` 在 `connect` 前核查所有已解析真实 IP（借助 `net/netip.Addr.Unmap()` 剥离 `::ffff:127.0.0.1` 等映射壳，阻断 RFC 1918、`127.0.0.0/8`、`169.254.0.0/16`、`0.0.0.0/8`、`::1`、`fc00::/7`、`fe80::/10`），仅显式 `allow_private_upstream: true` 放行，否则返回 **`-32017`**，并禁用 HTTP 重定向至私网。
 
@@ -475,7 +473,7 @@ CREATE TABLE IF NOT EXISTS tool_pins (
 );
 ```
 * **首次信任与激活契约**：
-  - `trust_on_first_use: false`（默认安全配置）：首次发现工具经静态扫描无异常后落盘为 `PENDING_TRUST`（`ToolCatalogState` 维持 `UNVERIFIED`，拒绝 `tools/call` 返回 `-32012`），需管理员通过 CLI `mcp-guard trust <server_id>` 或带外 API `POST /api/v1/pins/{server_id}/{tool_name}/trust`（需 Bearer Token + CSRF 校验）显式晋升为 `TRUSTED`；
+  - `trust_on_first_use: false`（默认安全配置）：首次发现工具经静态扫描无异常后落盘为 `PENDING_TRUST`（`ToolCatalogState` 维持 `UNVERIFIED`，拒绝 `tools/call` 返回 `-32012`），需管理员通过 CLI `wardcage trust <server_id>` 或带外 API `POST /api/v1/pins/{server_id}/{tool_name}/trust`（需 Bearer Token + CSRF 校验）显式晋升为 `TRUSTED`；
   - `trust_on_first_use: true`（如受控自动化测试夹具显式启用）：通过静态扫描即自动置为 `TRUSTED` 并迁入 `PIN_VERIFIED`。
 * **漂移阻断**：`tools/list`、`list_changed` 重拉或调用前重验发现 `pin_hash` 变化，Daemon 事务内立即更新 `status = 'DRIFT_BLOCKED'`，`ToolCatalogState -> DRIFT_BLOCKED`，拦截并返回 **`-32010` (`ERR_RUG_PULL_DETECTED`)**。
 
@@ -518,7 +516,7 @@ type ScanFinding struct {
 
 #### 2. 网关侧凭证剥离托管与双向防泄漏
 1. **入站全量剥离与按需注入**：拉起 STDIO MCP 子进程时清空继承环境变量，仅注入收敛后的 `PATH`、沙箱 `HOME`/`USERPROFILE`、`LANG` 及策略 `injected_secrets`（`map[string]string`）映射解析出的密钥。
-2. **出站脱敏兜底**：对工具返回文本、`error` 帧及 `tasks/result` 负载运行 **Aho-Corasick** 多模式自动机 + 标准密钥前缀正则，命中即替换为 `[REDACTED_BY_MCP_GUARD]`，并向 Daemon 写入 `decision = 'SECRET_LEAK_ATTEMPT'` 高危审计事件。
+2. **出站脱敏兜底**：对工具返回文本、`error` 帧及 `tasks/result` 负载运行 **Aho-Corasick** 多模式自动机 + 标准密钥前缀正则，命中即替换为 `[REDACTED_BY_WARDCAGE]`，并向 Daemon 写入 `decision = 'SECRET_LEAK_ATTEMPT'` 高危审计事件。
 
 #### 3. 多路径段边界哈希（`arg_scope_hash`）与 SQLite 原子扣减
 为防止多路径参数工具（如 `copy_file(src, dst)`）中仅绑定单个路径导致另一个越权参数逃逸：
@@ -572,7 +570,7 @@ CREATE INDEX IF NOT EXISTS idx_leases_lookup ON scoped_leases(session_id, server
 }
 ```
   **防 ASI09 铁律**：卡片 UI **禁止渲染工具自带的 `description` 或参数中的安抚性自述文本**，且仅在 `active_taints` 为空且 `allow_multi_call_lease: true` 时才附带 `suggested_lease_scope`。
-* **Kill Switch（控制面收到指令起 `<= 50 ms` 强杀全树）**：`POST /api/v1/kill` 或 `mcp-guard kill` 到达 Daemon 后，Daemon **优先原子置位内存全局熔断标记并立即沿 IPC 并发向全部活跃 `wrap` 及本地代理子进程广播 `KILL` 指令**（Linux `syscall.Kill(-pgid, SIGKILL)`，Windows `TerminateJobObject(hJob, 1)`），同时在独立协程同步写审计账本；后续调用全部返回 **`-32014`**。
+* **Kill Switch（控制面收到指令起 `<= 50 ms` 强杀全树）**：`POST /api/v1/kill` 或 `wardcage kill` 到达 Daemon 后，Daemon **优先原子置位内存全局熔断标记并立即沿 IPC 并发向全部活跃 `wrap` 及本地代理子进程广播 `KILL` 指令**（Linux `syscall.Kill(-pgid, SIGKILL)`，Windows `TerminateJobObject(hJob, 1)`），同时在独立协程同步写审计账本；后续调用全部返回 **`-32014`**。
 
 ---
 
@@ -598,7 +596,7 @@ CREATE INDEX IF NOT EXISTS idx_leases_lookup ON scoped_leases(session_id, server
 #### 3. Layer 2 跨平台 OS 轻量进程隔离契约
 | 平台 | 进程组、权限收敛与同 UID 防窃取 | 资源配额与关键防误杀设计 |
 | :--- | :--- | :--- |
-| **Linux** | `SysProcAttr{Setpgid: true}` + `prctl(PR_SET_NO_NEW_PRIVS, 1)`；<br>**Landlock LSM（`--write-token-file` 或高敏模式）**：在子进程 `exec` 前施加仅允许读写 `allowed_workspace_roots` 与 `/tmp`、显式排除 `~/.mcp-guard/` 的 Landlock 规则集（旧内核不支持时输出明确安全降级告警）。 | 优先挂载 **cgroups v2**（`memory.max = 512 MiB`、`pids.max = 64`）；回退方案仅设 `RLIMIT_NOFILE`（1024）、`RLIMIT_NPROC`（64）与非 V8 进程 `RLIMIT_DATA`。<br>**严禁默认设置 `RLIMIT_AS`**：防止误杀需要预留数 GB 虚拟地址空间的 Node.js/V8 MCP Server。 |
+| **Linux** | `SysProcAttr{Setpgid: true}` + `prctl(PR_SET_NO_NEW_PRIVS, 1)`；<br>**Landlock LSM（`--write-token-file` 或高敏模式）**：在子进程 `exec` 前施加仅允许读写 `allowed_workspace_roots` 与 `/tmp`、显式排除 `~/.wardcage/` 的 Landlock 规则集（旧内核不支持时输出明确安全降级告警）。 | 优先挂载 **cgroups v2**（`memory.max = 512 MiB`、`pids.max = 64`）；回退方案仅设 `RLIMIT_NOFILE`（1024）、`RLIMIT_NPROC`（64）与非 V8 进程 `RLIMIT_DATA`。<br>**严禁默认设置 `RLIMIT_AS`**：防止误杀需要预留数 GB 虚拟地址空间的 Node.js/V8 MCP Server。 |
 | **macOS** | `SysProcAttr{Setpgid: true}`。 | `RLIMIT_NOFILE` / `RLIMIT_NPROC`；**明确声明**：macOS 无 `PR_SET_NO_NEW_PRIVS` 与 Landlock 等价接口，不可信插件须依赖 Layer 3 Docker。 |
 | **Windows** | **无竞态建树序列**：`CreateProcessW(CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW)` → 绑定 **Job Object**（`KILL_ON_JOB_CLOSE`、`ACTIVE_PROCESS = 64`、`PROCESS_MEMORY = 512 MiB`） → 在需要目录隔离时附加 **Restricted Token / Low Integrity SID** → `ResumeThread`。 | 彻底封堵 Job 绑定前的孙进程逃逸竞态；物理提交内存限制不伤及 V8 虚拟地址预留；`hJob` 随网关退出自动清空全树。 |
 
@@ -610,7 +608,7 @@ CREATE INDEX IF NOT EXISTS idx_leases_lookup ON scoped_leases(session_id, server
 ### 4.8 模块 M5：间接提示注入防御与 OpenTelemetry GenAI 审计闭环
 
 #### 1. 四层确定性纵深防御与两阶段同步污点契约
-1. **响应体净化与截断**：剥离不可见与 Bidi 字符；超过 `max_response_bytes`（`1 MiB`）截断并追加 `[TRUNCATED_BY_MCP_GUARD]`。
+1. **响应体净化与截断**：剥离不可见与 Bidi 字符；超过 `max_response_bytes`（`1 MiB`）截断并追加 `[TRUNCATED_BY_WARDCAGE]`。
 2. **结构化数据边界围栏**：包裹 `[MCP_UNTRUSTED_DATA server="<id>" tool="<name>"]\n<escaped_body>\n[/MCP_UNTRUSTED_DATA]`，并将正文中闭合标签变体转义为 `[\u002fMCP_UNTRUSTED_DATA]` 防逃逸。
 3. **跨进程两阶段同步污点隔离（防跨 `wrap` 竞态 + `taint_epoch` 防乱序）**：
    - Control Daemon 在内存中为每个 `session_id` 维护位掩码 `TaintFlags`（`0x01: TAINT_UNTRUSTED_EXTERNAL`、`0x02: TAINT_SENSITIVE_READ`）与 **64 位单调递增纪元 `taint_epoch`**。
@@ -622,7 +620,7 @@ CREATE INDEX IF NOT EXISTS idx_leases_lookup ON scoped_leases(session_id, server
 4. **可选二次语义分类器超时降级**：当配置 `security.classifier_hook.enabled: true` 且 `timeout_ms: 150` 时，超时或故障按工具风险等级退避（高危升级 HITL，低危写入 `decision = 'CLASSIFIER_TIMEOUT'` 审计记录后放行）。
 
 #### 2. 单一真源 SQLite WAL `audit_ledger` 哈希链（Daemon 独占）
-系统彻底取消双写文件，由 **`daemon` 独占 `modernc.org/sqlite` WAL `audit_ledger` 作为唯一本地真源**，提供 `mcp-guard audit export --jsonl <path>` 与 **`mcp-guard audit verify [--db <path> | --jsonl <path>]`**。
+系统彻底取消双写文件，由 **`daemon` 独占 `modernc.org/sqlite` WAL `audit_ledger` 作为唯一本地真源**，提供 `wardcage audit export --jsonl <path>` 与 **`wardcage audit verify [--db <path> | --jsonl <path>]`**。
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -660,7 +658,7 @@ CREATE TABLE IF NOT EXISTS audit_ledger (
   - **已知局限与演进声明**：(a) `PRAGMA synchronous = NORMAL` 在 OS 突然掉电时可能丢失最后尚未 checkpoint 的事务，高敏场景通过配置 `sqlite_synchronous: "FULL"` 切换；(b) 本地 SQLite 哈希链能 100% 检出中间删改调序，但无法仅凭本地数据识别链尾 N 条记录的完整物理截断（Tail Truncation），**后续演进通过 OTel Span 属性定期向远端不可变存储锚定最新 `entry_hash`**。
 
 #### 3. OpenTelemetry GenAI 导出与双轨故障边界
-* **OTel 属性**：`gen_ai.operation.name`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `mcp.guard.decision`, `mcp.guard.taint_flags`, `mcp.guard.overhead_ms`。
+* **OTel 属性**：`gen_ai.operation.name`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `wardcage.decision`, `wardcage.taint_flags`, `wardcage.overhead_ms`。
 * **故障分级**：OTel Collector 不可达时 **Fail-Safe 异步降级**（`4–8 MiB` 环形队列满则丢弃计数，不阻塞主链路）；Daemon 本地 SQLite 写入失败时，对 `medium`/`high`/`critical` 操作强制 **Fail-Closed** 返回 **`-32019` (`ERR_AUDIT_LEDGER_UNAVAILABLE`)**。
 
 ---
@@ -672,7 +670,7 @@ CREATE TABLE IF NOT EXISTS audit_ledger (
 | 阶段 | 建议工期 | 分级定位 | 核心交付内容 | 客观退出门禁（Exit Criteria） | 裁剪/缓冲预案 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **M0：轻量 `wrap` + Daemon 控制面与 M1 协议基座** | 第 1 周<br>(~18h) | **MVP Core** | Go 1.23+ (`CGO_ENABLED=0`) 分层骨架；Daemon（UDS/Named Pipe + `control.lock` + 内存独占 Token/CSRF + `SO_PEERCRED`/`GetNamedPipeClientProcessId`）；`wrap`（`--session-key`/回退派生、`json.RawMessage`、重复 Key & Batch `-32600`）与 HTTP POST 代理（`?session_key=` + SSRF `-32017`）。 | 1. 多 `wrap` 自动拉起唯一 Daemon，`wrap` RSS `<= 20 MB`；<br>2. Claude Code / Cursor 实机挂接正常且 `stdout` 零污染；<br>3. 重复 Key / Batch / SSRF 100% 返回 `-32600`/`-32017`。 | HTTP 仅先打通请求-响应 POST 模式，Streamable HTTP 长连接全双工 SSE 推送延至 Weeks 5+ Stretch。 |
-| **M1：M2 钉扎/扫描 + `scan` + M3 凭证/策略** | 第 2 周<br>(~20h) | **MVP Core** | M2（RFC 8785 §3.2.3 UTF-16 JCS `pin_hash`、`tool_pins` 状态与 `trust`、命名空间重写、ASCII/同形字与 `Cf`/Variation Selectors 扫描）、`mcp-guard scan`（`terminal`/`json`）及 M3 环境变量剥离注入/出站脱敏与 Default-Deny + Schema/CEL。<br>**开源 PR 窗口启动**：认领首个目标仓（如 `hermes-agent` / MCP Go 生态）小而清晰的 Issue 并提交 PR 1。 | 1. 元数据（含 `title`/`outputSchema`/`_meta`）篡改 100% 触发 `-32010`；<br>2. 隐形字符 `-32011`、同形字/冲突 `-32018`；<br>3. `scan` 准确识别本地明文密钥。 | `scan` 先覆盖 Claude Code、Cursor 与 Codex 三款主力客户端，`sarif` 输出后置至 Stretch。 |
+| **M1：M2 钉扎/扫描 + `scan` + M3 凭证/策略** | 第 2 周<br>(~20h) | **MVP Core** | M2（RFC 8785 §3.2.3 UTF-16 JCS `pin_hash`、`tool_pins` 状态与 `trust`、命名空间重写、ASCII/同形字与 `Cf`/Variation Selectors 扫描）、`wardcage scan`（`terminal`/`json`）及 M3 环境变量剥离注入/出站脱敏与 Default-Deny + Schema/CEL。<br>**开源 PR 窗口启动**：认领首个目标仓（如 `hermes-agent` / MCP Go 生态）小而清晰的 Issue 并提交 PR 1。 | 1. 元数据（含 `title`/`outputSchema`/`_meta`）篡改 100% 触发 `-32010`；<br>2. 隐形字符 `-32011`、同形字/冲突 `-32018`；<br>3. `scan` 准确识别本地明文密钥。 | `scan` 先覆盖 Claude Code、Cursor 与 Codex 三款主力客户端，`sarif` 输出后置至 Stretch。 |
 | **M2：Scoped HITL 与单主平台 Layer 1/2 沙箱** | 第 3 周<br>(~20h) | **MVP Core** | M3 多路径 `path_arg_fields[]` 租约原子扣减、`POST /api/v1/hitl/{id}/decision` 防 ASI09 控制台与 `<= 50 ms` Kill Switch；M4 主力开发平台（Linux 或 Windows）Layer 1（受管文件防 TOCTOU）与 Layer 2（cgroups v2/Landlock 或 Windows `CREATE_SUSPENDED` JobObject/Restricted Token）+ Layer 3 Docker 基础开关。 | 1. 受管文件 Symlink TOCTOU 竞态 100% `-32015`；<br>2. V8/Node.js MCP Server 无 `RLIMIT_AS` 误杀；<br>3. Kill Switch 收到指令起 `<= 50 ms` 强杀全树（`-32014`）。 | 集中精力先在主力开发 OS 跑通 Layer 1/2 全量系统调用，次平台适配与 Docker 预热池移入 Weeks 5+ Stretch。 |
 | **M3：两阶段污点、单源账本与 OTel 闭环** | 第 4 周<br>(~20h) | **MVP Core** | M5 截断围栏、两阶段同步污点（`TAINT_SET` ACK + 高危同步核验 + `taint_epoch` + 污点禁多期租约 + `clear-taint`）、Daemon 共享 WAL group-commit（`latency_us INTEGER`）、`audit export`/`verify` 与 OTel 环形降级。 | 1. 跨 `wrap`/HTTP 毒流即使有旧租约仍 100% 拦截（`-32016`/单次 HITL）；<br>2. `audit verify` 100% 定位单行篡改 `seq`；<br>3. Collector 断连不阻塞，账本故障返回 `-32019`。 | 可选 `150ms` 二次语义分类器保留契约与超时降级桩（`CLASSIFIER_TIMEOUT`），不引入重型推理进程。 |
 | **M4：Stretch 加固、对抗评测集与社区闭环** | 第 5–8 周 | **Stretch & Validation** | **Week 5–6**：补齐 `Stretch`（Streamable HTTP SSE、次平台 Layer 1/2、SARIF `scan`、Docker 容器复用池）；构建 40–50 例本地 Mock 对抗评测集；跑通 `go test -race ./...` 100 并发压测与 `GOMEMLIMIT=32MiB` 内存调优。<br>**Week 5–7 开源 PR**：跟进 PR 1 合入（Merged）并视余量推进第 2 个高质量 PR，同步发布实测长文与 15–20 位开发者外联体验。 | 1. 满足 NFR 全部硬门槛（`daemon <= 40 MB`、`wrap <= 20 MB`、`P50 <= 1.5 ms`、`pass^5 = 100%`）；<br>2. 通过 GitHub 六维防伪自检；<br>3. 简历填充真实实测数据并启动投递。 | **止损原则**：若第 5 周进度偏紧，果断裁剪容器预热池与 macOS 专项调优，全力确保 40–50 例对抗评测、压测报告与开源 PR 1 合入。 |
@@ -686,16 +684,16 @@ CREATE TABLE IF NOT EXISTS audit_ledger (
 > **强制使用纪律**：以下所有 `[X]`、`[N]`、`[Y]`、`[Z]` 占位符**必须在 M4 实测基准跑完后替换为真实可复现数据**，严禁提前编造或估算填写。
 
 **主投版本（AI 安全工程 / 安全平台研发 Go / 智能体安全）**：
-* **MCP-Guard — 面向 AI 编程智能体的开源零信任 MCP 安全代理网关**（独立作者｜Go 1.23+｜GitHub 仓库链接）
+* **WardCage — 面向 AI 编程智能体的开源零信任 MCP 安全代理网关**（独立作者｜Go 1.23+｜GitHub 仓库链接）
   * **轻重分离架构与跨传输零信任**：针对 OWASP MCP Top 10 暴露的工具投毒与跨进程污点盲区，基于 Go（无 CGO）设计“轻量 `wrap` 包装器 + 常驻 Control Daemon”分离架构，兼容 STDIO 与 Streamable HTTP（`2024-11-05` 至 `2025-11-25`）；采用 `json.RawMessage` 增量解码无损透传扩展字段，强制拒绝 `2025-06-18+` Batch 请求、重复 JSON Key 与 DNS 重绑定 SSRF，通过 Daemon 内存独占 256-bit Token（`SO_PEERCRED`/PID 树鉴权）与五重 CSRF 防护消除本地控制面窃取风险。
   * **工具防篡改、凭证托管与 Scoped HITL**：基于 RFC 8785 (JCS) UTF-16 键序规范化计算全元数据 `SHA-256` 哈希钉扎并结合 Unicode `Cf`/变体选择符扫描与 ASCII 同形字校验阻断 Rug Pull 与 Shadowing；落地环境变量全量剥离、Aho-Corasick 出站脱敏、Default-Deny + CEL 策略、`path_arg_fields[]` 多路径段边界原子租约（`taint_epoch_at_issue` 绑定）及 `[Kill_ms]ms` 级全局 Kill Switch。
   * **跨平台三层沙箱与两阶段污点审计闭环**：构建“Layer 1 原子路径校验（Linux `openat2`/`O_NOFOLLOW`、Win32 `FileAttributeTagInfo`/`GetFinalPathNameByHandleW`）+ Layer 2 OS 隔离（Landlock/cgroups v2、Windows `CREATE_SUSPENDED` JobObject/Restricted Token）+ Layer 3 可选 Docker”沙箱；设计两阶段同步 `taint_epoch` 污点机制阻断 Toxic Agent Flow，并以 Daemon 独占 SQLite WAL 共享 group-commit（`latency_us` 哈希链）及 OTel GenAI 环形降级实现审计可观测闭环。
-  * **可复现评测与社区影响力**：构建覆盖 `[X]` 类攻击面的 `[N]` 例自动化对抗评测集（实测确定性防线拦截率 `[X]%`、综合拦截率 `[X]%`、正常链路误报率 `< [Y]%`、`pass^5` 一致性 `[X]%`），100 并发压测下网关附加延迟 `P50 [Z1]ms / P99 [Z2]ms`、稳态 `daemon [M1]MB / wrap [M2]MB`；通过 `mcp-guard scan` 一键体检工具获得 `[S]` GitHub Stars 与 `[K]` 条真实 Issue 迭代闭环。
+  * **可复现评测与社区影响力**：构建覆盖 `[X]` 类攻击面的 `[N]` 例自动化对抗评测集（实测确定性防线拦截率 `[X]%`、综合拦截率 `[X]%`、正常链路误报率 `< [Y]%`、`pass^5` 一致性 `[X]%`），100 并发压测下网关附加延迟 `P50 [Z1]ms / P99 [Z2]ms`、稳态 `daemon [M1]MB / wrap [M2]MB`；通过 `wardcage scan` 一键体检工具获得 `[S]` GitHub Stars 与 `[K]` 条真实 Issue 迭代闭环。
 
 ### 6.2 应对面试官“GitHub 六维防伪起底”的工程纪律清单
 
 1. **Commit 节奏自然演进**：按 Weeks 1–4 MVP 与 Weeks 5–7 Stretch 节奏小步提交（如 `feat(taint): enforce two-phase sync ACK and monotonic taint_epoch`、`fix(jcs): sort keys by UTF-16 code units per RFC 8785`），严禁单次提交灌入大量无历史演进代码。
-2. **清晰分层目录映射**：`cmd/mcp-guard/`（CLI 入口）、`internal/daemon/`（Daemon IPC/Token/SQLite 单写/Docker 调度）、`internal/proxy/`（M1 帧与 HTTP）、`internal/scanner/`（M2 JCS/扫描）、`internal/policy/`（M3 CEL/Lease/Secrets）、`internal/sandbox/`（M4 `_linux.go`/`_windows.go`/`_darwin.go`）、`internal/taint/` & `internal/audit/`（M5 污点与单源账本），保证 `wrap` 二进制路径不引入 `sqlite`/`docker`/`embed.FS`。
+2. **清晰分层目录映射**：`cmd/wardcage/`（CLI 入口）、`internal/daemon/`（Daemon IPC/Token/SQLite 单写/Docker 调度）、`internal/proxy/`（M1 帧与 HTTP）、`internal/scanner/`（M2 JCS/扫描）、`internal/policy/`（M3 CEL/Lease/Secrets）、`internal/sandbox/`（M4 `_linux.go`/`_windows.go`/`_darwin.go`）、`internal/taint/` & `internal/audit/`（M5 污点与单源账本），保证 `wrap` 二进制路径不引入 `sqlite`/`docker`/`embed.FS`。
 3. **异常与降级无空洞**：全仓禁止空 `if err != nil {}`；严格区分 OTel Fail-Safe（`4–8 MiB` 环形队列）与高危 SQLite 账本 Fail-Closed（`-32019`）及严格控制面断连（`-32020`）。
 4. **依赖锁定与零冗余**：默认 `CGO_ENABLED=0`，`go.mod`/`go.sum` 精简锁定，无前端 `node_modules`。
 5. **README 与实测 100% 一致**：架构图、错误码、YAML Schema 与压测数据全部对应真实可一键复现脚本。
