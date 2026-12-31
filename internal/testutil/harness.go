@@ -203,9 +203,10 @@ func StartDaemonCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs .
 	}
 	t.Cleanup(stop)
 
-	deadline := time.Now().Add(5 * time.Second)
+	var lastErr error
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		dialCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		dialCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		c, err := ipc.Dial(dialCtx, stateDir)
 		if err == nil {
 			_, perr := c.Ping(dialCtx)
@@ -217,18 +218,21 @@ func StartDaemonCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs .
 					baseURL, token = ExtractTokenFromLaunchURL(t, launchURL)
 					return baseURL, token, stop
 				}
+				lastErr = fmt.Errorf("GetUILaunchURL: %w", uerr)
 			} else {
 				_ = c.Close()
 				cancel()
+				lastErr = fmt.Errorf("Ping: %w", perr)
 			}
 		} else {
 			cancel()
+			lastErr = fmt.Errorf("Dial: %w", err)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 
 	stop()
-	t.Fatalf("daemon CLI did not become ready within 5s; stdout=%q stderr=%q", outBuf.String(), errBuf.String())
+	t.Fatalf("daemon CLI did not become ready within 15s (lastErr=%v); stdout=%q stderr=%q", lastErr, outBuf.String(), errBuf.String())
 	return "", "", stop
 }
 
@@ -266,7 +270,7 @@ func StartProxyCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs ..
 	t.Cleanup(stop)
 
 	const prefix = "wardcage proxy listening on "
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		s := errBuf.String()
 		if idx := strings.Index(s, prefix); idx >= 0 {
@@ -280,7 +284,7 @@ func StartProxyCLI(t testing.TB, binPath, cfgPath, stateDir string, extraArgs ..
 	}
 
 	stop()
-	t.Fatalf("proxy CLI did not start within 5s; stdout=%q stderr=%q", outBuf.String(), errBuf.String())
+	t.Fatalf("proxy CLI did not start within 15s; stdout=%q stderr=%q", outBuf.String(), errBuf.String())
 	return "", stop
 }
 

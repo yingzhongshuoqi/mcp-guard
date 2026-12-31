@@ -118,3 +118,60 @@ func TestWindows_PipeServerSecurity_NegativeMismatchSID(t *testing.T) {
 		t.Fatalf("expected ErrPermissionDenied on invalid pipe handle, got: %v", err)
 	}
 }
+
+func TestWindows_PipeListener_SurvivesEarlyClientDisconnectBeforeAccept(t *testing.T) {
+	stateDir := t.TempDir()
+	ln, err := Listen(stateDir)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+
+	pipeName, err := PipeName(stateDir)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("PipeName: %v", err)
+	}
+	nameUTF16, err := windows.UTF16PtrFromString(pipeName)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("UTF16PtrFromString: %v", err)
+	}
+
+	// Simulate a startup polling client connecting to the first pipe instance and
+	// disconnecting (e.g. timing out) BEFORE serveIPC calls Accept().
+	h, err := windows.CreateFile(
+		nameUTF16,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION,
+		0,
+	)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("CreateFile(%q): %v", pipeName, err)
+	}
+	_ = windows.CloseHandle(h)
+
+	srv := newMockIPCServer(ln)
+	go srv.serve()
+	defer srv.close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("Dial after early client disconnect: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	resp, err := client.Ping(ctx)
+	if err != nil {
+		t.Fatalf("Ping after early client disconnect: %v", err)
+	}
+	if !resp.OK || resp.DaemonPID != os.Getpid() {
+		t.Fatalf("unexpected Ping response: %+v", resp)
+	}
+}

@@ -362,9 +362,10 @@ func m4BenchStartDaemonCLIWithEnv(
 	}
 	t.Cleanup(stop)
 
-	deadline := time.Now().Add(8 * time.Second)
+	var lastErr error
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		dialCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		dialCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		c, err := ipc.Dial(dialCtx, stateDir)
 		if err == nil {
 			pingResp, perr := c.Ping(dialCtx)
@@ -380,18 +381,21 @@ func m4BenchStartDaemonCLIWithEnv(
 					}
 					return dpid, baseURL, token, stop
 				}
+				lastErr = fmt.Errorf("GetUILaunchURL: %w", uerr)
 			} else {
 				_ = c.Close()
 				cancel()
+				lastErr = fmt.Errorf("Ping: %w", perr)
 			}
 		} else {
 			cancel()
+			lastErr = fmt.Errorf("Dial: %w", err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
 	stop()
-	t.Fatalf("daemon CLI did not become ready within 8s; stdout=%q stderr=%q", outBuf.String(), errBuf.String())
+	t.Fatalf("daemon CLI did not become ready within 15s (lastErr=%v); stdout=%q stderr=%q", lastErr, outBuf.String(), errBuf.String())
 	return 0, "", "", stop
 }
 

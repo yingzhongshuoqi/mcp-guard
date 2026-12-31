@@ -1001,7 +1001,24 @@ func (d *Daemon) serveIPC(ln ipc.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			d.mu.Lock()
+			closed := d.closed
+			d.mu.Unlock()
+			if closed {
+				return
+			}
+			if errors.Is(err, ipc.ErrPermissionDenied) {
+				continue
+			}
+			select {
+			case <-d.shutdownCh:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
 		}
 
 		d.mu.Lock()

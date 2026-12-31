@@ -245,45 +245,15 @@ func Listen(stateDir string) (Listener, error) {
 	}, nil
 }
 
-func (l *pipeListener) Accept() (Conn, error) {
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	l.opsWg.Add(1)
-	l.mu.Unlock()
-	defer l.opsWg.Done()
+func isAbortedPipeClientErr(err error) bool {
+	return errors.Is(err, windows.ERROR_NO_DATA) ||
+		errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) ||
+		errors.Is(err, windows.ERROR_BROKEN_PIPE)
+}
 
-	l.acceptMu.Lock()
-	defer l.acceptMu.Unlock()
-
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	pipe := l.nextPipe
-	l.nextPipe = windows.InvalidHandle
-	l.mu.Unlock()
-
-	if pipe == windows.InvalidHandle {
-		var err error
-		pipe, err = createPipeInstance(l.pipeNameUTF16, l.sa, false)
-		if err != nil {
-			l.mu.Lock()
-			closed := l.closed
-			l.mu.Unlock()
-			if closed {
-				return nil, net.ErrClosed
-			}
-			return nil, fmt.Errorf("CreateNamedPipe instance: %w", err)
-		}
-	}
-
+func (l *pipeListener) connectPipeOverlapped(pipe windows.Handle) error {
 	if err := windows.ResetEvent(l.acceptEvent); err != nil {
-		_ = windows.CloseHandle(pipe)
-		return nil, fmt.Errorf("ResetEvent accept: %w", err)
+		return fmt.Errorf("ResetEvent accept: %w", err)
 	}
 
 	ov := l.acceptOv
@@ -299,67 +269,117 @@ func (l *pipeListener) Accept() (Conn, error) {
 	err := windows.ConnectNamedPipe(pipe, ov)
 	switch {
 	case err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED):
+		return nil
 	case errors.Is(err, windows.ERROR_IO_PENDING):
 		waitRes, werr := windows.WaitForMultipleObjects([]windows.Handle{l.acceptEvent, l.closeEvent}, false, windows.INFINITE)
 		if werr != nil {
 			_ = windows.CancelIoEx(pipe, ov)
 			_ = windows.GetOverlappedResult(pipe, ov, dummy, true)
-			_ = windows.CloseHandle(pipe)
-			return nil, fmt.Errorf("WaitForMultipleObjects accept: %w", werr)
+			return fmt.Errorf("WaitForMultipleObjects accept: %w", werr)
 		}
 		if waitRes != windows.WAIT_OBJECT_0 {
 			_ = windows.CancelIoEx(pipe, ov)
 			_ = windows.GetOverlappedResult(pipe, ov, dummy, true)
-			_ = windows.CloseHandle(pipe)
-			return nil, net.ErrClosed
+			return net.ErrClosed
 		}
 		if gerr := windows.GetOverlappedResult(pipe, ov, dummy, true); gerr != nil {
-			_ = windows.CloseHandle(pipe)
-			l.mu.Lock()
-			closed := l.closed
-			l.mu.Unlock()
-			if closed || errors.Is(gerr, windows.ERROR_OPERATION_ABORTED) {
-				return nil, net.ErrClosed
+			if errors.Is(gerr, windows.ERROR_OPERATION_ABORTED) {
+				return net.ErrClosed
 			}
-			return nil, fmt.Errorf("GetOverlappedResult accept: %w", gerr)
+			return gerr
 		}
+		return nil
 	default:
-		_ = windows.CloseHandle(pipe)
-		l.mu.Lock()
-		closed := l.closed
-		l.mu.Unlock()
-		if closed {
-			return nil, net.ErrClosed
-		}
-		return nil, fmt.Errorf("ConnectNamedPipe: %w", err)
+		return err
 	}
+}
 
-	// Pre-create next listening instance so concurrent dials do not observe a gap.
+func (l *pipeListener) Accept() (Conn, error) {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
-		_ = windows.CloseHandle(pipe)
 		return nil, net.ErrClosed
 	}
-	if l.nextPipe == windows.InvalidHandle {
-		if next, nerr := createPipeInstance(l.pipeNameUTF16, l.sa, false); nerr == nil {
-			l.nextPipe = next
-		}
-	}
+	l.opsWg.Add(1)
 	l.mu.Unlock()
+	defer l.opsWg.Done()
 
-	pid, pidErr := getNamedPipeClientPID(pipe)
-	if pidErr != nil {
-		_ = windows.CloseHandle(pipe)
-		return nil, fmt.Errorf("%w: %v", ErrPermissionDenied, pidErr)
-	}
+	l.acceptMu.Lock()
+	defer l.acceptMu.Unlock()
 
-	conn, cerr := newPipeConn(pipe, l.pipeName, PeerCred{PID: pid})
-	if cerr != nil {
-		_ = windows.CloseHandle(pipe)
-		return nil, cerr
+	for {
+		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		pipe := l.nextPipe
+		l.nextPipe = windows.InvalidHandle
+		l.mu.Unlock()
+
+		if pipe == windows.InvalidHandle {
+			var err error
+			pipe, err = createPipeInstance(l.pipeNameUTF16, l.sa, false)
+			if err != nil {
+				l.mu.Lock()
+				closed := l.closed
+				l.mu.Unlock()
+				if closed {
+					return nil, net.ErrClosed
+				}
+				return nil, fmt.Errorf("CreateNamedPipe instance: %w", err)
+			}
+		}
+
+		connectErr := l.connectPipeOverlapped(pipe)
+
+		// Pre-create the next listening instance BEFORE closing a dead pipe or returning,
+		// so concurrent dials never observe a zero-instance gap (ERROR_FILE_NOT_FOUND).
+		l.mu.Lock()
+		closed := l.closed
+		if !closed && l.nextPipe == windows.InvalidHandle {
+			if next, nerr := createPipeInstance(l.pipeNameUTF16, l.sa, false); nerr == nil {
+				l.nextPipe = next
+			}
+		}
+		l.mu.Unlock()
+
+		if closed {
+			_ = windows.CloseHandle(pipe)
+			return nil, net.ErrClosed
+		}
+
+		if connectErr != nil {
+			_ = windows.CloseHandle(pipe)
+			if errors.Is(connectErr, net.ErrClosed) {
+				return nil, net.ErrClosed
+			}
+			// A client that connected before Accept() ran and already closed its handle
+			// causes ConnectNamedPipe / GetOverlappedResult to return ERROR_NO_DATA,
+			// ERROR_PIPE_NOT_CONNECTED, or ERROR_BROKEN_PIPE. Discard that aborted
+			// instance and continue accepting on the freshly pre-created nextPipe.
+			if isAbortedPipeClientErr(connectErr) {
+				continue
+			}
+			return nil, fmt.Errorf("ConnectNamedPipe: %w", connectErr)
+		}
+
+		pid, pidErr := getNamedPipeClientPID(pipe)
+		if pidErr != nil {
+			_ = windows.CloseHandle(pipe)
+			if isAbortedPipeClientErr(pidErr) {
+				continue
+			}
+			return nil, fmt.Errorf("%w: %v", ErrPermissionDenied, pidErr)
+		}
+
+		conn, cerr := newPipeConn(pipe, l.pipeName, PeerCred{PID: pid})
+		if cerr != nil {
+			_ = windows.CloseHandle(pipe)
+			return nil, cerr
+		}
+		return conn, nil
 	}
-	return conn, nil
 }
 
 func (l *pipeListener) Close() error {
