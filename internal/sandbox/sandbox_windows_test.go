@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +55,25 @@ func TestHelperSandboxWindowsProcess(t *testing.T) {
 		}
 		_, _ = os.Stdout.WriteString("GRANDCHILD_PID=" + strconv.Itoa(cmd.Process.Pid) + "\n")
 		_ = cmd.Wait()
+	case "check_low_il":
+		var tok windows.Token
+		if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
+			t.Fatalf("OpenProcessToken: %v", err)
+		}
+		defer func() { _ = tok.Close() }()
+		buf := make([]uintptr, 32)
+		byteLen := uint32(len(buf)) * uint32(unsafe.Sizeof(uintptr(0)))
+		var n uint32
+		if err := windows.GetTokenInformation(tok, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&buf[0])), byteLen, &n); err != nil {
+			t.Fatalf("GetTokenInformation(TokenIntegrityLevel): %v", err)
+		}
+		tml := (*windows.Tokenmandatorylabel)(unsafe.Pointer(&buf[0]))
+		if tml.Label.Sid == nil {
+			t.Fatal("TokenIntegrityLevel returned nil SID")
+		}
+		ilSID := tml.Label.Sid.String()
+		runtime.KeepAlive(buf)
+		_, _ = os.Stdout.WriteString("IL_SID=" + ilSID + "\n")
 	}
 	os.Exit(0)
 }
@@ -593,5 +613,64 @@ func TestWindows_BatchSecurityValidationAndNoInjection(t *testing.T) {
 	}
 	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 		t.Fatalf("command injection marker file exists: err=%v", err)
+	}
+}
+
+func TestWindows_LowILRestrictedTokenAndJobMemoryLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var out, errBuf syncBuf
+	mp, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxWindowsProcess$"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=check_low_il"},
+		Stdout:  &out,
+		Stderr:  &errBuf,
+		Layer2: Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+			MemoryLimitBytes:    256 * 1024 * 1024,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(check_low_il): %v", err)
+	}
+	if err := mp.Wait(); err != nil {
+		t.Fatalf("check_low_il failed: %v (stdout=%q stderr=%q)", err, out.String(), errBuf.String())
+	}
+	_ = mp.Close()
+	if !strings.Contains(out.String(), "IL_SID=S-1-16-4096") {
+		t.Fatalf("expected Low Integrity Level S-1-16-4096, got stdout=%q stderr=%q", out.String(), errBuf.String())
+	}
+
+	// Verify V8 2GiB MEM_RESERVE still succeeds under JOB_OBJECT_LIMIT_JOB_MEMORY + Low IL.
+	var v8Out, v8Err syncBuf
+	v8Proc, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxWindowsProcess$"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=v8_reserve"},
+		Stdout:  &v8Out,
+		Stderr:  &v8Err,
+		Layer2: Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+			MemoryLimitBytes:    256 * 1024 * 1024,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(v8_reserve + require_dir_isolation): %v", err)
+	}
+	if err := v8Proc.Wait(); err != nil {
+		t.Fatalf("v8_reserve under JOB_OBJECT_LIMIT_JOB_MEMORY failed: %v (stdout=%q stderr=%q)", err, v8Out.String(), v8Err.String())
+	}
+	_ = v8Proc.Close()
+	if !strings.Contains(v8Out.String(), "V8_RESERVE_OK") {
+		t.Fatalf("expected V8_RESERVE_OK, got stdout=%q stderr=%q", v8Out.String(), v8Err.String())
+	}
+
+	// Verify setTokenLowIntegrityLevel fails closed on invalid token.
+	if err := setTokenLowIntegrityLevel(0); err == nil {
+		t.Fatal("expected setTokenLowIntegrityLevel(0) to fail")
 	}
 }

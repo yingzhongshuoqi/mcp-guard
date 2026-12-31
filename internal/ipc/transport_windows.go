@@ -357,6 +357,96 @@ func (l *pipeListener) Addr() net.Addr {
 	return pipeAddr(l.pipeName)
 }
 
+type tokenOwnerInfo struct {
+	Owner *windows.SID
+}
+
+func currentProcessUserAndOwnerSIDs() (userSID, ownerSID *windows.SID, err error) {
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
+		return nil, nil, fmt.Errorf("OpenProcessToken: %w", err)
+	}
+	defer func() { _ = token.Close() }()
+
+	tu, err := token.GetTokenUser()
+	if err != nil {
+		return nil, nil, fmt.Errorf("GetTokenUser: %w", err)
+	}
+	if tu == nil || tu.User.Sid == nil {
+		return nil, nil, errors.New("GetTokenUser returned nil SID")
+	}
+
+	const ptrSize = unsafe.Sizeof(uintptr(0))
+	n := uint32(64)
+	for {
+		words := (uintptr(n) + ptrSize - 1) / ptrSize
+		if words == 0 {
+			words = 1
+		}
+		buf := make([]uintptr, words)
+		byteLen := uint32(len(buf)) * uint32(ptrSize)
+		gerr := windows.GetTokenInformation(token, windows.TokenOwner, (*byte)(unsafe.Pointer(&buf[0])), byteLen, &n)
+		if gerr == nil {
+			to := (*tokenOwnerInfo)(unsafe.Pointer(&buf[0]))
+			var ownerCopy *windows.SID
+			if to.Owner != nil {
+				ownerCopy, _ = to.Owner.Copy()
+			}
+			runtime.KeepAlive(buf)
+			return tu.User.Sid, ownerCopy, nil
+		}
+		if !errors.Is(gerr, windows.ERROR_INSUFFICIENT_BUFFER) || n <= byteLen {
+			return tu.User.Sid, nil, nil
+		}
+	}
+}
+
+func verifyPipeServerSecurity(h windows.Handle, expectedUserSID, expectedOwnerSID *windows.SID) error {
+	if h == 0 || h == windows.InvalidHandle || expectedUserSID == nil {
+		return fmt.Errorf("%w: invalid pipe handle or expected SID", ErrPermissionDenied)
+	}
+
+	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("%w: GetSecurityInfo(owner): %v", ErrPermissionDenied, err)
+	}
+	pipeOwnerSID, _, err := sd.Owner()
+	if err != nil || pipeOwnerSID == nil {
+		return fmt.Errorf("%w: pipe security descriptor owner unavailable: %v", ErrPermissionDenied, err)
+	}
+	ownerMatched := windows.EqualSid(pipeOwnerSID, expectedUserSID) ||
+		(expectedOwnerSID != nil && windows.EqualSid(pipeOwnerSID, expectedOwnerSID))
+	if !ownerMatched {
+		return fmt.Errorf("%w: pipe owner SID mismatch", ErrPermissionDenied)
+	}
+
+	pid, pidErr := getNamedPipeServerPID(h)
+	if pidErr != nil || pid <= 0 {
+		return fmt.Errorf("%w: GetNamedPipeServerProcessId failed: %v", ErrPermissionDenied, pidErr)
+	}
+
+	procH, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return fmt.Errorf("%w: OpenProcess(server pid %d): %v", ErrPermissionDenied, pid, err)
+	}
+	defer func() { _ = windows.CloseHandle(procH) }()
+
+	var srvTok windows.Token
+	if err := windows.OpenProcessToken(procH, windows.TOKEN_QUERY, &srvTok); err != nil {
+		return fmt.Errorf("%w: OpenProcessToken(server pid %d): %v", ErrPermissionDenied, pid, err)
+	}
+	defer func() { _ = srvTok.Close() }()
+
+	srvTU, err := srvTok.GetTokenUser()
+	if err != nil || srvTU == nil || srvTU.User.Sid == nil {
+		return fmt.Errorf("%w: GetTokenUser(server pid %d): %v", ErrPermissionDenied, pid, err)
+	}
+	if !windows.EqualSid(srvTU.User.Sid, expectedUserSID) {
+		return fmt.Errorf("%w: pipe server user SID mismatch", ErrPermissionDenied)
+	}
+	return nil
+}
+
 func dialTransport(ctx context.Context, stateDir string) (Conn, error) {
 	pipeName, err := PipeName(stateDir)
 	if err != nil {
@@ -378,11 +468,24 @@ func dialTransport(ctx context.Context, stateDir string) (Conn, error) {
 			0,
 			nil,
 			windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OVERLAPPED,
+			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION,
 			0,
 		)
 		if err == nil {
-			pid, _ := getNamedPipeServerPID(h)
+			curUserSID, curOwnerSID, sidErr := currentProcessUserAndOwnerSIDs()
+			if sidErr != nil {
+				_ = windows.CloseHandle(h)
+				return nil, fmt.Errorf("%w: resolve current user SID: %v", ErrPermissionDenied, sidErr)
+			}
+			if verr := verifyPipeServerSecurity(h, curUserSID, curOwnerSID); verr != nil {
+				_ = windows.CloseHandle(h)
+				return nil, verr
+			}
+			pid, pidErr := getNamedPipeServerPID(h)
+			if pidErr != nil || pid <= 0 {
+				_ = windows.CloseHandle(h)
+				return nil, fmt.Errorf("%w: invalid named pipe server PID: %v", ErrPermissionDenied, pidErr)
+			}
 			conn, cerr := newPipeConn(h, pipeName, PeerCred{PID: pid})
 			if cerr != nil {
 				_ = windows.CloseHandle(h)

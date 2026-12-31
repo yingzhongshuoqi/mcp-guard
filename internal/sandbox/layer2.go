@@ -29,7 +29,13 @@ type Layer2Config struct {
 	NprocLimit          uint64   `json:"nproc_limit,omitempty"`
 	StrictNproc         bool     `json:"strict_nproc,omitempty"`
 	MemoryLimitBytes    uint64   `json:"memory_limit_bytes,omitempty"`
+	JobMemoryLimitBytes uint64   `json:"job_memory_limit_bytes,omitempty"`
 	DisableCgroups      bool     `json:"disable_cgroups,omitempty"`
+	EnableSeatbelt      bool     `json:"enable_seatbelt,omitempty"`
+	RestrictNetwork     bool     `json:"restrict_network,omitempty"`
+	RequireNetIsolation bool     `json:"require_net_isolation,omitempty"`
+	AllowedNetPorts     []uint16 `json:"allowed_net_ports,omitempty"`
+	CPULimitSec         uint64   `json:"cpu_limit_sec,omitempty"`
 }
 
 func (c Layer2Config) enabled() bool {

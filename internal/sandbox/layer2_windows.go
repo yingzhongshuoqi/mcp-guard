@@ -206,11 +206,11 @@ func createUnicodeEnvBlock(env []string) *uint16 {
 	return &total[0]
 }
 
-func createRestrictedPrimaryToken() (windows.Token, error) {
+func createRestrictedPrimaryTokenWithIntegrity(lowIL bool) (windows.Token, error) {
 	var procTok windows.Token
 	err := windows.OpenProcessToken(
 		windows.CurrentProcess(),
-		windows.TOKEN_DUPLICATE|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_QUERY,
+		windows.TOKEN_DUPLICATE|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT,
 		&procTok,
 	)
 	if err != nil {
@@ -230,7 +230,42 @@ func createRestrictedPrimaryToken() (windows.Token, error) {
 	if r1 == 0 {
 		return 0, fmt.Errorf("CreateRestrictedToken: %w", callErr)
 	}
+	if lowIL {
+		if lerr := setTokenLowIntegrityLevel(restricted); lerr != nil {
+			_ = restricted.Close()
+			return 0, lerr
+		}
+	}
 	return restricted, nil
+}
+
+func setTokenLowIntegrityLevel(tok windows.Token) error {
+	lowSID, err := windows.StringToSid("S-1-16-4096")
+	if err != nil {
+		return fmt.Errorf("StringToSid(S-1-16-4096): %w", err)
+	}
+	tml := windows.Tokenmandatorylabel{
+		Label: windows.SIDAndAttributes{
+			Sid:        lowSID,
+			Attributes: windows.SE_GROUP_INTEGRITY,
+		},
+	}
+	err = windows.SetTokenInformation(
+		tok,
+		windows.TokenIntegrityLevel,
+		(*byte)(unsafe.Pointer(&tml)),
+		tml.Size(),
+	)
+	runtime.KeepAlive(lowSID)
+	runtime.KeepAlive(&tml)
+	if err != nil {
+		return fmt.Errorf("SetTokenInformation(TokenIntegrityLevel): %w", err)
+	}
+	return nil
+}
+
+func createRestrictedPrimaryToken() (windows.Token, error) {
+	return createRestrictedPrimaryTokenWithIntegrity(true)
 }
 
 func deduplicateHandles(handles []windows.Handle) []windows.Handle {
@@ -380,11 +415,15 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 	var pi windows.ProcessInformation
 	launched := false
 
-	// Step 1/2: Attempt restricted token launch when WriteTokenFile || RequireDirIsolation.
+	// Step 1/2: Attempt restricted low-IL token launch when WriteTokenFile || RequireDirIsolation.
 	if opts.Layer2.enabled() && (opts.Layer2.WriteTokenFile || opts.Layer2.RequireDirIsolation) {
 		tok, terr := createRestrictedPrimaryToken()
 		if terr != nil {
-			fmt.Fprintf(stderrOut, "wardcage sandbox: warning: restricted token unavailable (%v); falling back to standard Launch\n", terr)
+			if opts.Layer2.RequireDirIsolation {
+				closeAllPipes()
+				return nil, fmt.Errorf("restricted low-IL token failed with require_dir_isolation: %w", terr)
+			}
+			fmt.Fprintf(stderrOut, "wardcage sandbox: warning: restricted low-IL token unavailable (%v); trying DISABLE_MAX_PRIVILEGE\n", terr)
 		} else {
 			cerr := windows.CreateProcessAsUser(
 				tok,
@@ -402,8 +441,38 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 			_ = tok.Close()
 			if cerr == nil {
 				launched = true
+			} else if opts.Layer2.RequireDirIsolation {
+				closeAllPipes()
+				return nil, fmt.Errorf("CreateProcessAsUser (low-IL restricted token) failed with require_dir_isolation: %w", cerr)
 			} else {
-				fmt.Fprintf(stderrOut, "wardcage sandbox: warning: CreateProcessAsUser failed (%v); falling back to CreateProcessW\n", cerr)
+				fmt.Fprintf(stderrOut, "wardcage sandbox: warning: CreateProcessAsUser with Low IL failed (%v); trying DISABLE_MAX_PRIVILEGE without Low IL\n", cerr)
+			}
+		}
+
+		if !launched && !opts.Layer2.RequireDirIsolation {
+			tokNoIL, terr2 := createRestrictedPrimaryTokenWithIntegrity(false)
+			if terr2 == nil {
+				cerr2 := windows.CreateProcessAsUser(
+					tokNoIL,
+					app16,
+					cmdLine16,
+					nil,
+					nil,
+					true,
+					flags,
+					envBlock,
+					dir16,
+					&siEx.StartupInfo,
+					&pi,
+				)
+				_ = tokNoIL.Close()
+				if cerr2 == nil {
+					launched = true
+				} else {
+					fmt.Fprintf(stderrOut, "wardcage sandbox: warning: CreateProcessAsUser without Low IL failed (%v); falling back to CreateProcessW\n", cerr2)
+				}
+			} else {
+				fmt.Fprintf(stderrOut, "wardcage sandbox: warning: restricted token unavailable (%v); falling back to CreateProcessW\n", terr2)
 			}
 		}
 	}
@@ -455,17 +524,37 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 		if nprocLimit == 0 {
 			nprocLimit = DefaultNprocLimit
 		}
+		if maxUint32 := uint64(^uint32(0)); nprocLimit > maxUint32 {
+			nprocLimit = maxUint32
+		}
 		memLimit := opts.Layer2.MemoryLimitBytes
 		if memLimit == 0 {
 			memLimit = DefaultMemoryLimitBytes
+		}
+		jobMemLimit := opts.Layer2.JobMemoryLimitBytes
+		if jobMemLimit == 0 {
+			const maxUint64 = ^uint64(0)
+			if memLimit > maxUint64/8 {
+				jobMemLimit = maxUint64
+			} else {
+				jobMemLimit = memLimit * 8
+			}
+		}
+		if maxPtr := uint64(^uintptr(0)); memLimit > maxPtr {
+			memLimit = maxPtr
+		}
+		if maxPtr := uint64(^uintptr(0)); jobMemLimit > maxPtr {
+			jobMemLimit = maxPtr
 		}
 
 		var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 		info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
 			windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
-			windows.JOB_OBJECT_LIMIT_PROCESS_MEMORY
+			windows.JOB_OBJECT_LIMIT_PROCESS_MEMORY |
+			windows.JOB_OBJECT_LIMIT_JOB_MEMORY
 		info.BasicLimitInformation.ActiveProcessLimit = uint32(nprocLimit)
 		info.ProcessMemoryLimit = uintptr(memLimit)
+		info.JobMemoryLimit = uintptr(jobMemLimit)
 
 		if _, serr := windows.SetInformationJobObject(
 			job,
@@ -485,6 +574,15 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 
 		if aerr := windows.AssignProcessToJobObject(job, pi.Process); aerr != nil {
 			_ = windows.CloseHandle(job)
+			if opts.Layer2.RequireDirIsolation {
+				_ = windows.TerminateProcess(pi.Process, 1)
+				_ = windows.CloseHandle(pi.Thread)
+				_ = windows.CloseHandle(pi.Process)
+				_ = stdinW.Close()
+				_ = stdoutR.Close()
+				_ = stderrR.Close()
+				return nil, fmt.Errorf("AssignProcessToJobObject failed with require_dir_isolation: %w", aerr)
+			}
 			fmt.Fprintf(stderrOut, "wardcage sandbox: warning: AssignProcessToJobObject failed (%v); continuing without job limits\n", aerr)
 		} else {
 			jobHandle = job

@@ -38,14 +38,29 @@ const (
 	landlockAccessFSMakeBlock  uint64 = 1 << 11
 	landlockAccessFSMakeSym    uint64 = 1 << 12
 
-	landlockABIV1AllFS uint64 = (1 << 13) - 1
-	landlockFileMask   uint64 = landlockAccessFSExecute | landlockAccessFSWriteFile | landlockAccessFSReadFile
-	landlockReadExec   uint64 = landlockAccessFSExecute | landlockAccessFSReadFile | landlockAccessFSReadDir
-	landlockReadWrite  uint64 = landlockReadExec | landlockAccessFSWriteFile | landlockAccessFSRemoveDir | landlockAccessFSRemoveFile | landlockAccessFSMakeDir | landlockAccessFSMakeReg | landlockAccessFSMakeSym | landlockAccessFSMakeFIFO | landlockAccessFSMakeSock
+	landlockABIV1AllFS            uint64  = (1 << 13) - 1
+	landlockFileMask              uint64  = landlockAccessFSExecute | landlockAccessFSWriteFile | landlockAccessFSReadFile
+	landlockReadExec              uint64  = landlockAccessFSExecute | landlockAccessFSReadFile | landlockAccessFSReadDir
+	landlockReadWrite             uint64  = landlockReadExec | landlockAccessFSWriteFile | landlockAccessFSRemoveDir | landlockAccessFSRemoveFile | landlockAccessFSMakeDir | landlockAccessFSMakeReg | landlockAccessFSMakeSym | landlockAccessFSMakeFIFO | landlockAccessFSMakeSock
+	landlockReadWriteNoExec       uint64  = landlockReadWrite &^ landlockAccessFSExecute
+	landlockCreateRulesetVersion  uintptr = 1
+	landlockAccessNetBindTCP      uint64  = 1 << 0
+	landlockAccessNetConnectTCP   uint64  = 1 << 1
+	landlockRuleNetPort           uintptr = 2
 )
 
 type landlockRulesetAttr struct {
 	HandledAccessFS uint64
+}
+
+type landlockRulesetAttrV4 struct {
+	HandledAccessFS  uint64
+	HandledAccessNet uint64
+}
+
+type landlockNetPortAttr struct {
+	AllowedAccess uint64
+	Port          uint64
 }
 
 // ManagedProcess represents a subprocess running under Linux Layer 2 isolation.
@@ -173,6 +188,9 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 	if useShim {
 		exePath, err := os.Executable()
 		if err != nil {
+			if opts.Layer2.RequireDirIsolation {
+				return nil, fmt.Errorf("sandbox: os.Executable required for require_dir_isolation: %w", err)
+			}
 			fmt.Fprintf(stderrOut, "wardcage sandbox: os.Executable failed (%v); falling back to direct Layer 2 spawn\n", err)
 			useShim = false
 		} else {
@@ -306,6 +324,15 @@ func applyParentPrlimitsLinux(pid int, cfg Layer2Config, warnOut io.Writer) {
 		limit := computeSafeNprocLimit(cfg, curNproc.Max, warnOut)
 		newNproc := unix.Rlimit{Cur: limit, Max: limit}
 		_ = unix.Prlimit(pid, unix.RLIMIT_NPROC, &newNproc, nil)
+	}
+
+	if cfg.CPULimitSec > 0 {
+		var curCPU unix.Rlimit
+		if err := unix.Prlimit(pid, unix.RLIMIT_CPU, nil, &curCPU); err == nil {
+			limit := clampToMax(cfg.CPULimitSec, curCPU.Max)
+			newCPU := unix.Rlimit{Cur: limit, Max: curCPU.Max}
+			_ = unix.Prlimit(pid, unix.RLIMIT_CPU, &newCPU, nil)
+		}
 	}
 }
 
@@ -448,10 +475,13 @@ func applySelfLayer2WithTarget(cfg Layer2Config, targetBinary string, warnOut io
 
 	// 1. PR_SET_NO_NEW_PRIVS (required for Landlock and privilege drop).
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		if cfg.RequireDirIsolation || cfg.RequireNetIsolation {
+			return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS) failed with required isolation: %w", err)
+		}
 		fmt.Fprintf(warnOut, "wardcage sandbox: warning: prctl(PR_SET_NO_NEW_PRIVS) failed: %v\n", err)
 	}
 
-	// 2. Apply RLIMIT_NOFILE and RLIMIT_NPROC (NEVER RLIMIT_AS!).
+	// 2. Apply RLIMIT_NOFILE, RLIMIT_NPROC, and optional RLIMIT_CPU (NEVER RLIMIT_AS!).
 	nofile := cfg.NofileLimit
 	if nofile == 0 {
 		nofile = DefaultNofileLimit
@@ -468,14 +498,40 @@ func applySelfLayer2WithTarget(cfg Layer2Config, targetBinary string, warnOut io
 		_ = unix.Setrlimit(unix.RLIMIT_NPROC, &unix.Rlimit{Cur: limit, Max: limit})
 	}
 
-	// 3. Apply Landlock LSM when WriteTokenFile or RequireDirIsolation is enabled.
-	if cfg.WriteTokenFile || cfg.RequireDirIsolation {
+	if cfg.CPULimitSec > 0 {
+		var curCPU unix.Rlimit
+		if err := unix.Getrlimit(unix.RLIMIT_CPU, &curCPU); err == nil {
+			limit := clampToMax(cfg.CPULimitSec, curCPU.Max)
+			_ = unix.Setrlimit(unix.RLIMIT_CPU, &unix.Rlimit{Cur: limit, Max: curCPU.Max})
+		}
+	}
+
+	// 3. Apply Landlock LSM when WriteTokenFile, RequireDirIsolation, or RequireNetIsolation is enabled.
+	if cfg.WriteTokenFile || cfg.RequireDirIsolation || cfg.RequireNetIsolation {
 		if err := applyLandlockLSM(cfg, targetBinary, warnOut); err != nil {
+			if cfg.RequireDirIsolation || cfg.RequireNetIsolation {
+				return fmt.Errorf("Landlock isolation failed with required isolation: %w", err)
+			}
 			fmt.Fprintf(warnOut, "wardcage sandbox: warning: Landlock LSM unavailable (%v); continuing with non-Landlock isolation\n", err)
 		}
 	}
 
 	return nil
+}
+
+func probeLandlockABI() (int, error) {
+	r1, _, errno := unix.Syscall(
+		unix.SYS_LANDLOCK_CREATE_RULESET,
+		0, 0,
+		landlockCreateRulesetVersion,
+	)
+	if errno != 0 {
+		if errno == unix.ENOSYS || errno == unix.EOPNOTSUPP {
+			return 0, fmt.Errorf("kernel does not support Landlock (%v)", errno)
+		}
+		return 0, fmt.Errorf("landlock_create_ruleset(VERSION): %v", errno)
+	}
+	return int(r1), nil
 }
 
 func isPathWithin(parent, child string) bool {
@@ -490,15 +546,44 @@ func isPathWithin(parent, child string) bool {
 }
 
 func applyLandlockLSM(cfg Layer2Config, targetBinary string, warnOut io.Writer) error {
-	attr := landlockRulesetAttr{
-		HandledAccessFS: landlockABIV1AllFS,
+	abi, abiErr := probeLandlockABI()
+	if abiErr != nil {
+		return abiErr
 	}
-	r1, _, errno := unix.Syscall(
-		unix.SYS_LANDLOCK_CREATE_RULESET,
-		uintptr(unsafe.Pointer(&attr)),
-		unsafe.Sizeof(attr),
-		0,
+	if cfg.RequireNetIsolation && abi < 4 {
+		return fmt.Errorf("Landlock ABI v%d (< 4) cannot enforce network isolation", abi)
+	}
+	if cfg.RestrictNetwork && abi < 4 && warnOut != nil {
+		fmt.Fprintf(warnOut, "wardcage sandbox: warning: Landlock ABI v%d (< 4) lacks TCP network filtering\n", abi)
+	}
+
+	var (
+		r1    uintptr
+		errno unix.Errno
 	)
+	useNet := (cfg.RestrictNetwork || cfg.RequireNetIsolation) && abi >= 4
+	if useNet {
+		attrV4 := landlockRulesetAttrV4{
+			HandledAccessFS:  landlockABIV1AllFS,
+			HandledAccessNet: landlockAccessNetBindTCP | landlockAccessNetConnectTCP,
+		}
+		r1, _, errno = unix.Syscall(
+			unix.SYS_LANDLOCK_CREATE_RULESET,
+			uintptr(unsafe.Pointer(&attrV4)),
+			unsafe.Sizeof(attrV4),
+			0,
+		)
+	} else {
+		attr := landlockRulesetAttr{
+			HandledAccessFS: landlockABIV1AllFS,
+		}
+		r1, _, errno = unix.Syscall(
+			unix.SYS_LANDLOCK_CREATE_RULESET,
+			uintptr(unsafe.Pointer(&attr)),
+			unsafe.Sizeof(attr),
+			0,
+		)
+	}
 	if errno != 0 {
 		if errno == unix.ENOSYS || errno == unix.EOPNOTSUPP {
 			return fmt.Errorf("kernel does not support Landlock (%v)", errno)
@@ -508,33 +593,63 @@ func applyLandlockLSM(cfg Layer2Config, targetBinary string, warnOut io.Writer) 
 	rulesetFD := int(r1)
 	defer func() { _ = unix.Close(rulesetFD) }()
 
+	if useNet {
+		for _, port := range cfg.AllowedNetPorts {
+			if port == 0 {
+				continue
+			}
+			netAttr := landlockNetPortAttr{
+				AllowedAccess: landlockAccessNetConnectTCP,
+				Port:          uint64(port),
+			}
+			_, _, rerr := unix.Syscall6(
+				unix.SYS_LANDLOCK_ADD_RULE,
+				uintptr(rulesetFD),
+				landlockRuleNetPort,
+				uintptr(unsafe.Pointer(&netAttr)),
+				0, 0, 0,
+			)
+			if rerr != 0 {
+				if cfg.RequireDirIsolation || cfg.RequireNetIsolation {
+					return fmt.Errorf("landlock_add_rule(net_port %d): %v", port, rerr)
+				}
+				if warnOut != nil {
+					fmt.Fprintf(warnOut, "wardcage sandbox: warning: landlock_add_rule(net_port %d) failed: %v\n", port, rerr)
+				}
+			}
+		}
+	}
+
 	stateDirClean := ""
 	if strings.TrimSpace(cfg.StateDir) != "" {
 		stateDirClean = filepath.Clean(cfg.StateDir)
 	}
 
-	addRule := func(path string, access uint64) {
+	addRule := func(path string, access uint64) error {
 		clean := filepath.Clean(path)
 		if stateDirClean != "" && (isPathWithin(stateDirClean, clean) || isPathWithin(clean, stateDirClean)) {
 			// Never allow broad access to a parent containing StateDir (e.g. /tmp when StateDir is inside /tmp).
-			return
+			return nil
 		}
-		fd, oerr := unix.Open(clean, unix.O_PATH|unix.O_CLOEXEC, 0)
+		fd, oerr := unix.Open(clean, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if oerr != nil {
-			return
+			return oerr
 		}
 		defer func() { _ = unix.Close(fd) }()
 
 		var st unix.Stat_t
 		if ferr := unix.Fstat(fd, &st); ferr != nil {
-			return
+			return ferr
+		}
+		if (st.Mode & unix.S_IFMT) == unix.S_IFLNK {
+			return fmt.Errorf("symlink rejected in Landlock rule: %q", clean)
 		}
 		effAccess := access
 		if (st.Mode & unix.S_IFMT) != unix.S_IFDIR {
 			effAccess &= landlockFileMask
 		}
 		if effAccess == 0 {
-			return
+			return nil
 		}
 
 		// struct landlock_path_beneath_attr { __u64 allowed_access; __s32 parent_fd; } __attribute__((packed));
@@ -549,39 +664,47 @@ func applyLandlockLSM(cfg Layer2Config, targetBinary string, warnOut io.Writer) 
 			uintptr(unsafe.Pointer(&buf[0])),
 			0, 0, 0,
 		)
-		if rerr != 0 && warnOut != nil {
-			fmt.Fprintf(warnOut, "wardcage sandbox: warning: landlock_add_rule(%q) failed: %v\n", clean, rerr)
+		if rerr != 0 {
+			if warnOut != nil {
+				fmt.Fprintf(warnOut, "wardcage sandbox: warning: landlock_add_rule(%q) failed: %v\n", clean, rerr)
+			}
+			return rerr
 		}
+		return nil
 	}
 
-	// Standard system runtime read/exec roots.
+	// Standard system runtime read/exec roots (distro symlinks like /bin -> /usr/bin are safely skipped).
 	for _, sysPath := range []string{"/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt", "/proc", "/dev"} {
-		addRule(sysPath, landlockReadExec)
+		_ = addRule(sysPath, landlockReadExec)
 	}
 	if exe, err := os.Executable(); err == nil {
-		addRule(filepath.Dir(exe), landlockReadExec)
+		_ = addRule(filepath.Dir(exe), landlockReadExec)
 	}
 	// Grant read+exec strictly on the single target binary (never its parent dir such as /tmp)
 	// so unix.Exec succeeds after landlock_restrict_self even when StateDir also lives under /tmp.
 	if strings.TrimSpace(targetBinary) != "" {
-		addRule(targetBinary, landlockAccessFSExecute|landlockAccessFSReadFile)
+		_ = addRule(targetBinary, landlockAccessFSExecute|landlockAccessFSReadFile)
 		if evalBin, err := filepath.EvalSymlinks(targetBinary); err == nil && evalBin != targetBinary {
-			addRule(evalBin, landlockAccessFSExecute|landlockAccessFSReadFile)
+			_ = addRule(evalBin, landlockAccessFSExecute|landlockAccessFSReadFile)
 		}
 	}
 	if wd, err := os.Getwd(); err == nil && (stateDirClean == "" || !isPathWithin(wd, stateDirClean)) {
-		addRule(wd, landlockReadExec)
+		_ = addRule(wd, landlockReadExec)
 	}
-	// Allow /tmp only if StateDir does not live inside /tmp.
+	// Allow /tmp without execute permission only if StateDir does not live inside /tmp.
 	if tmpDir := os.TempDir(); tmpDir != "" && (stateDirClean == "" || !isPathWithin(tmpDir, stateDirClean)) {
-		addRule(tmpDir, landlockReadWrite)
+		_ = addRule(tmpDir, landlockReadWriteNoExec)
 	}
 
 	for _, root := range cfg.AllowedRoots {
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
-		addRule(root, landlockReadWrite)
+		if err := addRule(root, landlockReadWrite); err != nil {
+			if cfg.RequireDirIsolation {
+				return fmt.Errorf("Landlock allowed root %q rejected: %w", root, err)
+			}
+		}
 	}
 
 	_, _, rerr := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, uintptr(rulesetFD), 0, 0)
@@ -622,11 +745,12 @@ func runSelfLayer2ShimOS(args []string) error {
 		return fmt.Errorf("read shim config from fd %d: %w", shimFD, rerr)
 	}
 
+	if strings.TrimSpace(string(rawCfg)) == "" {
+		return errors.New("layer2 shim config is empty")
+	}
 	var cfg Layer2Config
-	if len(strings.TrimSpace(string(rawCfg))) > 0 {
-		if err := json.Unmarshal(rawCfg, &cfg); err != nil {
-			return fmt.Errorf("decode shim config: %w", err)
-		}
+	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+		return fmt.Errorf("decode shim config: %w", err)
 	}
 
 	targetCmd := args[sepIdx+1]

@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,6 +82,78 @@ func TestHelperSandboxLinuxProcess(t *testing.T) {
 		}
 		os.Stdout.WriteString("GRANDCHILD_PID=" + strconv.Itoa(cmd.Process.Pid) + "\n")
 		_ = cmd.Wait()
+	case "check_tmp_noexec":
+		stateDir := os.Getenv("WARDCAGE_TEST_STATE_DIR")
+		allowedDir := os.Getenv("WARDCAGE_TEST_ALLOWED_DIR")
+		tmpScript := os.Getenv("WARDCAGE_TEST_TMP_SCRIPT")
+		if err := ApplySelfLayer2(Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+			AllowedRoots:        []string{allowedDir},
+			StateDir:            stateDir,
+		}); err != nil {
+			t.Fatalf("ApplySelfLayer2: %v", err)
+		}
+		cmd := exec.Command(tmpScript)
+		ConfigureNoWindowCmd(cmd)
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("expected /tmp execution of %q to be blocked by Landlock", tmpScript)
+		}
+		os.Stdout.WriteString("TMP_EXEC_BLOCKED\n")
+	case "check_symlink_root_rejected":
+		symRoot := os.Getenv("WARDCAGE_TEST_SYM_ROOT")
+		err := ApplySelfLayer2(Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+			AllowedRoots:        []string{symRoot},
+		})
+		if err == nil {
+			t.Fatal("expected symlink AllowedRoots to be rejected when RequireDirIsolation is true")
+		}
+		os.Stdout.WriteString("SYM_ROOT_REJECTED\n")
+	case "check_landlock_net":
+		stateDir := os.Getenv("WARDCAGE_TEST_STATE_DIR")
+		allowedDir := os.Getenv("WARDCAGE_TEST_ALLOWED_DIR")
+		blockedAddr := os.Getenv("WARDCAGE_TEST_BLOCKED_ADDR")
+		allowedAddr := os.Getenv("WARDCAGE_TEST_ALLOWED_ADDR")
+		portNum, _ := strconv.ParseUint(os.Getenv("WARDCAGE_TEST_ALLOWED_PORT"), 10, 16)
+		if err := ApplySelfLayer2(Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+			RestrictNetwork:     true,
+			RequireNetIsolation: true,
+			AllowedNetPorts:     []uint16{uint16(portNum)},
+			AllowedRoots:        []string{allowedDir},
+			StateDir:            stateDir,
+		}); err != nil {
+			t.Fatalf("ApplySelfLayer2(net): %v", err)
+		}
+		if conn, err := net.DialTimeout("tcp", blockedAddr, time.Second); err == nil {
+			_ = conn.Close()
+			t.Fatalf("expected blocked TCP connect to %s to fail under Landlock ABI v4", blockedAddr)
+		}
+		conn, err := net.DialTimeout("tcp", allowedAddr, time.Second)
+		if err != nil {
+			t.Fatalf("expected allowed TCP connect to %s (port %d) to succeed: %v", allowedAddr, portNum, err)
+		}
+		_ = conn.Close()
+		os.Stdout.WriteString("LANDLOCK_NET_OK\n")
+	case "check_net_isolation_only":
+		stateDir := os.Getenv("WARDCAGE_TEST_STATE_DIR")
+		allowedDir := os.Getenv("WARDCAGE_TEST_ALLOWED_DIR")
+		blockedAddr := os.Getenv("WARDCAGE_TEST_BLOCKED_ADDR")
+		if err := ApplySelfLayer2(Layer2Config{
+			RequireNetIsolation: true,
+			AllowedRoots:        []string{allowedDir},
+			StateDir:            stateDir,
+		}); err != nil {
+			t.Fatalf("ApplySelfLayer2(RequireNetIsolation): %v", err)
+		}
+		if conn, err := net.DialTimeout("tcp", blockedAddr, time.Second); err == nil {
+			_ = conn.Close()
+			t.Fatalf("expected blocked TCP connect to %s to fail under RequireNetIsolation", blockedAddr)
+		}
+		os.Stdout.WriteString("NET_ISOLATION_ONLY_OK\n")
 	}
 	os.Exit(0)
 }
@@ -421,4 +495,245 @@ func TestLinux_IntraWorkspaceSymlinkAllowedVsEscapeAndDangling(t *testing.T) {
 		BlockSensitiveWrites:       true,
 	})
 	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+}
+
+func TestLinux_LandlockABIv4NetAndTmpNoExec(t *testing.T) {
+	abi, abiErr := probeLandlockABI()
+	if abiErr != nil {
+		// Verify RequireDirIsolation fails closed when kernel lacks Landlock.
+		if err := applySelfLayer2WithTarget(Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+		}, "", nil); err == nil {
+			t.Fatal("expected RequireDirIsolation=true to fail closed when Landlock is unsupported")
+		}
+		t.Skipf("Landlock unsupported on this kernel (abiErr=%v)", abiErr)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Verify /tmp lacks execute permission under Landlock.
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	allowedDir := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpScriptFile, err := os.CreateTemp("", "wardcage-noexec-*.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpScript := tmpScriptFile.Name()
+	_, _ = tmpScriptFile.WriteString("#!/bin/sh\necho SHOULD_NOT_RUN\n")
+	_ = tmpScriptFile.Close()
+	_ = os.Chmod(tmpScript, 0o755)
+	t.Cleanup(func() { _ = os.Remove(tmpScript) })
+
+	var tmpOut, tmpErr syncBuf
+	mp, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
+		Env: []string{
+			"WARDCAGE_SANDBOX_HELPER=check_tmp_noexec",
+			"WARDCAGE_TEST_STATE_DIR=" + stateDir,
+			"WARDCAGE_TEST_ALLOWED_DIR=" + allowedDir,
+			"WARDCAGE_TEST_TMP_SCRIPT=" + tmpScript,
+		},
+		Stdout: &tmpOut,
+		Stderr: &tmpErr,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(check_tmp_noexec): %v", err)
+	}
+	if err := mp.Wait(); err != nil {
+		t.Fatalf("check_tmp_noexec failed: %v\nstdout=%s\nstderr=%s", err, tmpOut.String(), tmpErr.String())
+	}
+	_ = mp.Close()
+	if !strings.Contains(tmpOut.String(), "TMP_EXEC_BLOCKED") {
+		t.Fatalf("expected TMP_EXEC_BLOCKED, got stdout=%q stderr=%q", tmpOut.String(), tmpErr.String())
+	}
+
+	// 2. Verify symlink AllowedRoots is rejected when RequireDirIsolation is true.
+	symRoot := filepath.Join(base, "sym_root")
+	if err := os.Symlink(allowedDir, symRoot); err != nil {
+		t.Fatal(err)
+	}
+	var symOut, symErr syncBuf
+	symProc, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
+		Env: []string{
+			"WARDCAGE_SANDBOX_HELPER=check_symlink_root_rejected",
+			"WARDCAGE_TEST_SYM_ROOT=" + symRoot,
+		},
+		Stdout: &symOut,
+		Stderr: &symErr,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(check_symlink_root_rejected): %v", err)
+	}
+	if err := symProc.Wait(); err != nil {
+		t.Fatalf("check_symlink_root_rejected failed: %v\nstdout=%s\nstderr=%s", err, symOut.String(), symErr.String())
+	}
+	_ = symProc.Close()
+	if !strings.Contains(symOut.String(), "SYM_ROOT_REJECTED") {
+		t.Fatalf("expected SYM_ROOT_REJECTED, got stdout=%q stderr=%q", symOut.String(), symErr.String())
+	}
+
+	// 3. On Landlock ABI v4+, verify TCP network isolation + port allowlist.
+	if abi < 4 {
+		t.Skipf("Landlock ABI v%d < 4; skipping TCP network filter runtime check", abi)
+	}
+	lnAllowed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lnAllowed.Close() }()
+	lnBlocked, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lnBlocked.Close() }()
+
+	acceptLoop := func(ln net.Listener) {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}
+	go acceptLoop(lnAllowed)
+	go acceptLoop(lnBlocked)
+
+	allowedPort := lnAllowed.Addr().(*net.TCPAddr).Port
+	var netOut, netErr syncBuf
+	netProc, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
+		Env: []string{
+			"WARDCAGE_SANDBOX_HELPER=check_landlock_net",
+			"WARDCAGE_TEST_STATE_DIR=" + stateDir,
+			"WARDCAGE_TEST_ALLOWED_DIR=" + allowedDir,
+			"WARDCAGE_TEST_ALLOWED_ADDR=" + lnAllowed.Addr().String(),
+			"WARDCAGE_TEST_BLOCKED_ADDR=" + lnBlocked.Addr().String(),
+			"WARDCAGE_TEST_ALLOWED_PORT=" + strconv.Itoa(allowedPort),
+		},
+		Stdout: &netOut,
+		Stderr: &netErr,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(check_landlock_net): %v", err)
+	}
+	if err := netProc.Wait(); err != nil {
+		t.Fatalf("check_landlock_net failed: %v\nstdout=%s\nstderr=%s", err, netOut.String(), netErr.String())
+	}
+	_ = netProc.Close()
+	if !strings.Contains(netOut.String(), "LANDLOCK_NET_OK") {
+		t.Fatalf("expected LANDLOCK_NET_OK, got stdout=%q stderr=%q", netOut.String(), netErr.String())
+	}
+}
+
+func TestLinux_RequireNetIsolationFailClosed(t *testing.T) {
+	abi, abiErr := probeLandlockABI()
+	if abiErr != nil {
+		if err := applySelfLayer2WithTarget(Layer2Config{
+			RequireNetIsolation: true,
+		}, "", nil); err == nil {
+			t.Fatal("expected RequireNetIsolation=true to fail closed when Landlock is unavailable")
+		}
+		return
+	}
+	if abi < 4 {
+		if err := applySelfLayer2WithTarget(Layer2Config{
+			RequireNetIsolation: true,
+		}, "", nil); err == nil {
+			t.Fatalf("expected RequireNetIsolation=true to fail closed on Landlock ABI v%d (< 4)", abi)
+		}
+		return
+	}
+
+	// Kernel supports Landlock ABI >= 4: verify RequireNetIsolation=true alone
+	// enforces TCP isolation in a child helper, then skip the <4 fail-closed branch.
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	allowedDir := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var out, errBuf syncBuf
+	mp, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
+		Env: []string{
+			"WARDCAGE_SANDBOX_HELPER=check_net_isolation_only",
+			"WARDCAGE_TEST_STATE_DIR=" + stateDir,
+			"WARDCAGE_TEST_ALLOWED_DIR=" + allowedDir,
+			"WARDCAGE_TEST_BLOCKED_ADDR=" + ln.Addr().String(),
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(check_net_isolation_only): %v", err)
+	}
+	if err := mp.Wait(); err != nil {
+		t.Fatalf("check_net_isolation_only failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errBuf.String())
+	}
+	_ = mp.Close()
+	if !strings.Contains(out.String(), "NET_ISOLATION_ONLY_OK") {
+		t.Fatalf("expected NET_ISOLATION_ONLY_OK, got stdout=%q stderr=%q", out.String(), errBuf.String())
+	}
+	t.Skipf("Landlock ABI v%d >= 4 enforces RequireNetIsolation; <4 fail-closed branch skipped after enforcement verification", abi)
+}
+
+func TestLinux_RunSelfLayer2Shim_EmptyConfigRejected(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	_ = w.Close()
+
+	dupFD, derr := unix.Dup(int(r.Fd()))
+	_ = r.Close()
+	if derr != nil {
+		t.Fatalf("unix.Dup: %v", derr)
+	}
+
+	err = RunSelfLayer2Shim([]string{
+		fmt.Sprintf("--shim-fd=%d", dupFD),
+		"--",
+		"/bin/true",
+	})
+	if err == nil || !strings.Contains(err.Error(), "layer2 shim config is empty") {
+		t.Fatalf("expected empty shim config fail-closed error, got: %v", err)
+	}
 }
