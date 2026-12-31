@@ -159,6 +159,7 @@ type TaintState struct {
 	ActiveTaints []string `json:"active_taints"`
 	TaintEpoch   int64    `json:"taint_epoch"`
 	TaintReason  string   `json:"taint_reason,omitempty"`
+	ExpiresAtMs  int64    `json:"expires_at_ms,omitempty"`
 }
 
 // DockerExecRequest describes a command workload to execute inside a Layer 3 Docker sandbox.
@@ -174,6 +175,9 @@ type DockerExecRequest struct {
 	MemoryMB     int      `json:"memory_mb,omitempty"`
 	Memory       string   `json:"memory,omitempty"`
 	PidsLimit    int      `json:"pids_limit,omitempty"`
+	NanoCPUs     int64    `json:"nano_cpus,omitempty"`
+	MemorySwap   int64    `json:"memory_swap,omitempty"`
+	NofileLimit  int64    `json:"nofile_limit,omitempty"`
 }
 
 // DockerExecResult captures the exit status and output of a Layer 3 Docker sandbox execution.

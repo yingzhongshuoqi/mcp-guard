@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	"github.com/google/cel-go/cel"
+	"github.com/google/cel-go/common/types"
+	"github.com/google/cel-go/common/types/ref"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
@@ -124,6 +127,30 @@ func NewEngineForServer(cfg *config.Config, onlyServerID string) (*Engine, error
 						cel.Variable("server_id", cel.StringType),
 						cel.Variable("risk_level", cel.StringType),
 						cel.Variable("tags", cel.ListType(cel.StringType)),
+						cel.Function("norm_nfkc",
+							cel.Overload("norm_nfkc_string",
+								[]*cel.Type{cel.StringType}, cel.StringType,
+								cel.UnaryBinding(func(arg ref.Val) ref.Val {
+									s, ok := arg.(types.String)
+									if !ok {
+										return types.MaybeNoSuchOverloadErr(arg)
+									}
+									return types.String(protocol.NormalizeNFKCStripCf(string(s)))
+								}),
+							),
+						),
+						cel.Function("url_decode",
+							cel.Overload("url_decode_string",
+								[]*cel.Type{cel.StringType}, cel.StringType,
+								cel.UnaryBinding(func(arg ref.Val) ref.Val {
+									s, ok := arg.(types.String)
+									if !ok {
+										return types.MaybeNoSuchOverloadErr(arg)
+									}
+									return types.String(protocol.SafeURLDecode(string(s), 3))
+								}),
+							),
+						),
 					)
 					if err != nil {
 						return fmt.Errorf("create cel environment: %w", err)
@@ -297,7 +324,13 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 	}
 
 	if cp != nil && cp.celProg != nil {
-		celVal := normalizeNumbersForCEL(schemaVal)
+		celVal, normErr := normalizeValuesForCEL(schemaVal)
+		if normErr != nil {
+			return nil, &protocol.ProtocolError{
+				Code:    protocol.ErrPolicyDenied,
+				Message: fmt.Sprintf("policy denied: invalid arguments for tool %q: %v", rawToolName, normErr),
+			}
+		}
 		celArgs, ok := celVal.(map[string]any)
 		if !ok {
 			return nil, &protocol.ProtocolError{
@@ -560,30 +593,49 @@ func decodeArgumentsWithNumber(raw json.RawMessage) (any, error) {
 	return val, nil
 }
 
-func normalizeNumbersForCEL(v any) any {
+func normalizeValuesForCEL(v any) (any, error) {
 	switch x := v.(type) {
 	case json.Number:
 		if i, err := x.Int64(); err == nil {
-			return i
+			return i, nil
 		}
 		if f, err := x.Float64(); err == nil {
-			return f
+			return f, nil
 		}
-		return x.String()
+		return protocol.NormalizeNFKCStripCf(x.String()), nil
+	case string:
+		return protocol.NormalizeNFKCStripCf(x), nil
 	case map[string]any:
 		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = normalizeNumbersForCEL(val)
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
 		}
-		return out
+		sort.Strings(keys)
+		for _, k := range keys {
+			normKey := protocol.NormalizeNFKCStripCf(k)
+			if _, exists := out[normKey]; exists {
+				return nil, fmt.Errorf("duplicate normalized argument key %q", normKey)
+			}
+			normVal, err := normalizeValuesForCEL(x[k])
+			if err != nil {
+				return nil, err
+			}
+			out[normKey] = normVal
+		}
+		return out, nil
 	case []any:
 		out := make([]any, len(x))
 		for i, elem := range x {
-			out[i] = normalizeNumbersForCEL(elem)
+			normElem, err := normalizeValuesForCEL(elem)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = normElem
 		}
-		return out
+		return out, nil
 	default:
-		return v
+		return v, nil
 	}
 }
 

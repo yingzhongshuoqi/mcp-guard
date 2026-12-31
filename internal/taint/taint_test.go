@@ -293,3 +293,102 @@ func TestPhase2B_ThreeTierTaintAndTTL(t *testing.T) {
 		t.Fatal("expected GetAt miss after expiry")
 	}
 }
+
+func TestLocalTaintCacheEvictExpiredAndBoundedEviction(t *testing.T) {
+	cache := NewLocalTaintCache()
+	nowMs := time.Now().UnixMilli()
+
+	// 1. Explicit EvictExpired removes only expired entries and preserves non-expired & no-TTL entries.
+	cache.ApplyUpdate(Snapshot{
+		SessionID:   "expired-1",
+		TaintFlags:  TaintUntrustedExternal,
+		TaintEpoch:  1,
+		ExpiresAtMs: nowMs - 10,
+	})
+	cache.ApplyUpdate(Snapshot{
+		SessionID:   "expired-2",
+		TaintFlags:  TaintSensitiveRead,
+		TaintEpoch:  1,
+		ExpiresAtMs: nowMs,
+	})
+	cache.ApplyUpdate(Snapshot{
+		SessionID:   "active-1",
+		TaintFlags:  TaintUntrustedExternal,
+		TaintEpoch:  1,
+		ExpiresAtMs: nowMs + 60_000,
+	})
+	cache.ApplyUpdate(Snapshot{
+		SessionID:   "persistent-no-ttl",
+		TaintFlags:  TaintPublicDocs,
+		TaintEpoch:  1,
+		ExpiresAtMs: 0,
+	})
+
+	evicted := cache.EvictExpired(nowMs)
+	if evicted != 2 {
+		t.Fatalf("EvictExpired = %d, want 2", evicted)
+	}
+	if _, ok := cache.Get("expired-1"); ok {
+		t.Fatal("expired-1 should be evicted")
+	}
+	if _, ok := cache.Get("expired-2"); ok {
+		t.Fatal("expired-2 should be evicted")
+	}
+	if _, ok := cache.Get("active-1"); !ok {
+		t.Fatal("active-1 should remain")
+	}
+	if _, ok := cache.Get("persistent-no-ttl"); !ok {
+		t.Fatal("persistent-no-ttl should remain")
+	}
+
+	// 2. Lazy eviction on access (GetAt / IsTaintedAt) deletes expired entry from backing map.
+	cache.ApplyUpdate(Snapshot{
+		SessionID:   "lazy-get",
+		TaintFlags:  TaintUntrustedExternal,
+		TaintEpoch:  1,
+		ExpiresAtMs: nowMs + 500,
+	})
+	cache.ApplyUpdate(Snapshot{
+		SessionID:   "lazy-tainted",
+		TaintFlags:  TaintSensitiveRead,
+		TaintEpoch:  1,
+		ExpiresAtMs: nowMs + 500,
+	})
+	if _, ok := cache.GetAt("lazy-get", nowMs+500); ok {
+		t.Fatal("expected GetAt miss on expired entry")
+	}
+	if _, ok := cache.Get("lazy-get"); ok {
+		t.Fatal("expected lazy-get to be evicted from map on GetAt expiry")
+	}
+	if cache.IsTaintedAt("lazy-tainted", nowMs+500) {
+		t.Fatal("expected IsTaintedAt false on expired entry")
+	}
+	if _, ok := cache.Get("lazy-tainted"); ok {
+		t.Fatal("expected lazy-tainted to be evicted from map on IsTaintedAt expiry")
+	}
+
+	// 3. Bounded sweep on ApplyUpdate when cache grows beyond threshold.
+	largeCache := NewLocalTaintCache()
+	for i := 0; i < defaultTaintCacheEvictThreshold+20; i++ {
+		largeCache.ApplyUpdate(Snapshot{
+			SessionID:   fmt.Sprintf("stale-%d", i),
+			TaintFlags:  TaintUntrustedExternal,
+			TaintEpoch:  1,
+			ExpiresAtMs: nowMs - 1000,
+		})
+	}
+	if !largeCache.ApplyUpdate(Snapshot{
+		SessionID:   "fresh-entry",
+		TaintFlags:  TaintUntrustedExternal,
+		TaintEpoch:  1,
+		ExpiresAtMs: nowMs + 60_000,
+	}) {
+		t.Fatal("expected fresh-entry ApplyUpdate to succeed")
+	}
+	if _, ok := largeCache.Get("fresh-entry"); !ok {
+		t.Fatal("fresh-entry must remain in cache")
+	}
+	if gotLen := len(largeCache.sessions); gotLen >= defaultTaintCacheEvictThreshold+20 {
+		t.Fatalf("expected bounded eviction to shrink cache, got len=%d", gotLen)
+	}
+}

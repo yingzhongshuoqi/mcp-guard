@@ -194,6 +194,10 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create policy_observations table: %w", err)
 	}
+	if _, err := db.Exec(sessionTaintDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: create session_taint table: %w", err)
+	}
 
 	return &Store{db: db}, nil
 }

@@ -122,6 +122,11 @@ func cloneSnapshot(st Snapshot) Snapshot {
 	return out
 }
 
+const (
+	defaultTaintCacheEvictThreshold = 256
+	defaultTaintCacheBoundedScan    = 64
+)
+
 // LocalTaintCache stores per-session taint snapshots guarded by a strict
 // monotonic TaintEpoch invariant so stale out-of-order updates are rejected.
 type LocalTaintCache struct {
@@ -148,6 +153,48 @@ func (c *LocalTaintCache) SetTTL(ttl time.Duration) {
 	c.mu.Unlock()
 }
 
+// EvictExpired removes all entries whose ExpiresAtMs has elapsed at nowMs and returns
+// the number of removed entries.
+func (c *LocalTaintCache) EvictExpired(nowMs int64) int {
+	if c == nil {
+		return 0
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.evictExpiredBoundedLocked(nowMs, 0, "")
+}
+
+func (c *LocalTaintCache) evictExpiredBoundedLocked(nowMs int64, maxScan int, skipSessionID string) int {
+	evicted := 0
+	scanned := 0
+	for k, st := range c.sessions {
+		if maxScan > 0 && scanned >= maxScan {
+			break
+		}
+		scanned++
+		if k == skipSessionID {
+			continue
+		}
+		if st.IsExpiredAt(nowMs) {
+			delete(c.sessions, k)
+			evicted++
+		}
+	}
+	return evicted
+}
+
+func (c *LocalTaintCache) evictSingleIfExpired(sessionID string, expectedEpoch int64, nowMs int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur, ok := c.sessions[sessionID]
+	if ok && cur.TaintEpoch == expectedEpoch && cur.IsExpiredAt(nowMs) {
+		delete(c.sessions, sessionID)
+	}
+}
+
 // Get returns a deep-cloned Snapshot for sessionID if present.
 func (c *LocalTaintCache) Get(sessionID string) (Snapshot, bool) {
 	if c == nil || sessionID == "" {
@@ -163,6 +210,7 @@ func (c *LocalTaintCache) Get(sessionID string) (Snapshot, bool) {
 }
 
 // GetAt returns a deep-cloned Snapshot for sessionID if present and not expired at nowMs.
+// Expired entries are lazily evicted on access.
 func (c *LocalTaintCache) GetAt(sessionID string, nowMs int64) (Snapshot, bool) {
 	if c == nil || sessionID == "" {
 		return Snapshot{}, false
@@ -173,13 +221,18 @@ func (c *LocalTaintCache) GetAt(sessionID string, nowMs int64) (Snapshot, bool) 
 	c.mu.RLock()
 	st, ok := c.sessions[sessionID]
 	c.mu.RUnlock()
-	if !ok || st.IsExpiredAt(nowMs) {
+	if !ok {
+		return Snapshot{}, false
+	}
+	if st.IsExpiredAt(nowMs) {
+		c.evictSingleIfExpired(sessionID, st.TaintEpoch, nowMs)
 		return Snapshot{}, false
 	}
 	return cloneSnapshot(st), true
 }
 
 // IsTaintedAt reports whether sessionID has non-expired taint at nowMs.
+// Expired entries are lazily evicted on access.
 func (c *LocalTaintCache) IsTaintedAt(sessionID string, nowMs int64) bool {
 	if c == nil || sessionID == "" {
 		return false
@@ -191,6 +244,10 @@ func (c *LocalTaintCache) IsTaintedAt(sessionID string, nowMs int64) bool {
 	st, ok := c.sessions[sessionID]
 	c.mu.RUnlock()
 	if !ok {
+		return false
+	}
+	if st.IsExpiredAt(nowMs) {
+		c.evictSingleIfExpired(sessionID, st.TaintEpoch, nowMs)
 		return false
 	}
 	return st.IsTaintedAt(nowMs)
@@ -208,11 +265,15 @@ func (c *LocalTaintCache) ApplyUpdate(st Snapshot) bool {
 	if exists && st.TaintEpoch <= existing.TaintEpoch {
 		return false
 	}
+	nowMs := time.Now().UnixMilli()
 	cloned := cloneSnapshot(st)
 	if cloned.ExpiresAtMs == 0 && c.ttl > 0 && (cloned.TaintFlags != 0 || len(cloned.ActiveTaints) > 0) {
-		cloned.ExpiresAtMs = time.Now().UnixMilli() + c.ttl.Milliseconds()
+		cloned.ExpiresAtMs = nowMs + c.ttl.Milliseconds()
 	}
 	c.sessions[st.SessionID] = cloned
+	if len(c.sessions) > defaultTaintCacheEvictThreshold {
+		c.evictExpiredBoundedLocked(nowMs, defaultTaintCacheBoundedScan, st.SessionID)
+	}
 	return true
 }
 

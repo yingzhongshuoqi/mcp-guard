@@ -61,33 +61,30 @@ func cleanPlatformPath(p string) string {
 	return normalizeDriveLetter(cleaned)
 }
 
-func checkRawPathSyntax(rawPath string) error {
-	if strings.TrimSpace(rawPath) == "" {
-		return pathErr("path cannot be empty")
-	}
-	if hasControlOrInvalidUTF8(rawPath) {
+func checkPathSyntaxView(view string) error {
+	if hasControlOrInvalidUTF8(view) {
 		return pathErr("path contains NUL, control characters, or invalid UTF-8")
 	}
 	// Reject UNC paths (\\server\share, //server/share), Win32 device namespace (\\.\, //./),
 	// and NT object namespace prefixes (\\?\, //?/, \??\).
-	if strings.HasPrefix(rawPath, `\\`) || strings.HasPrefix(rawPath, "//") || strings.HasPrefix(rawPath, `\??\`) {
+	if strings.HasPrefix(view, `\\`) || strings.HasPrefix(view, "//") || strings.HasPrefix(view, `\??\`) {
 		return pathErr("UNC, device, and NT namespace paths are forbidden")
 	}
 	// Reject drive-relative paths like "C:foo" or "C:..\bar" across all platforms.
-	if hasDrivePrefix(rawPath) {
-		if len(rawPath) == 2 || (rawPath[2] != '/' && rawPath[2] != '\\') {
+	if hasDrivePrefix(view) {
+		if len(view) == 2 || (view[2] != '/' && view[2] != '\\') {
 			return pathErr("drive-relative paths are forbidden")
 		}
 		// Reject Windows Alternate Data Streams (e.g. C:\dir\file.txt:stream).
-		if strings.Contains(rawPath[2:], ":") {
+		if strings.Contains(view[2:], ":") {
 			return pathErr("alternate data stream syntax is forbidden")
 		}
-	} else if runtime.GOOS == "windows" && strings.Contains(rawPath, ":") {
+	} else if runtime.GOOS == "windows" && strings.Contains(view, ":") {
 		return pathErr("unexpected colon in Windows path")
 	}
 
 	// Reject any ".." segment across both '/' and '\' separators (blocks mixed-slash tricks like "..\/..\/").
-	segments := strings.FieldsFunc(rawPath, func(r rune) bool {
+	segments := strings.FieldsFunc(view, func(r rune) bool {
 		return r == '/' || r == '\\'
 	})
 	for _, seg := range segments {
@@ -96,6 +93,57 @@ func checkRawPathSyntax(rawPath string) error {
 		}
 		if runtime.GOOS == "windows" && seg != "." && (strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ")) {
 			return pathErr("trailing dot or space in Windows path segment is forbidden")
+		}
+	}
+	return nil
+}
+
+func checkRawPathSyntax(rawPath string) error {
+	if strings.TrimSpace(rawPath) == "" {
+		return pathErr("path cannot be empty")
+	}
+	if hasControlOrInvalidUTF8(rawPath) {
+		return pathErr("path contains NUL, control characters, or invalid UTF-8")
+	}
+	if protocol.StripInvisibleCf(rawPath) != rawPath {
+		return pathErr("invisible Unicode format, tag, or variation selector characters are forbidden in path")
+	}
+	if err := checkPathSyntaxView(rawPath); err != nil {
+		return err
+	}
+
+	nfkcView := protocol.NormalizeNFKCStripCf(rawPath)
+	if nfkcView != rawPath {
+		if err := checkPathSyntaxView(nfkcView); err != nil {
+			return err
+		}
+	}
+
+	// Bounded iterative URL-decoding (up to 3 layers): reject NUL/control bytes,
+	// UNC/device prefixes, or segment-boundary ".." traversal while preserving literal
+	// filenames such as "100%20_report.txt" and "sub/q1_%2e%2e_summary.md".
+	cur := nfkcView
+	for depth := 0; depth < 3; depth++ {
+		next := protocol.SafeURLDecode(cur, 1)
+		if next == cur {
+			break
+		}
+		cur = next
+		for _, candidate := range []string{cur, protocol.NormalizeNFKCStripCf(cur)} {
+			if hasControlOrInvalidUTF8(candidate) {
+				return pathErr("encoded path contains NUL, control characters, or invalid UTF-8")
+			}
+			if strings.HasPrefix(candidate, `\\`) || strings.HasPrefix(candidate, "//") || strings.HasPrefix(candidate, `\??\`) {
+				return pathErr("encoded UNC, device, or NT namespace path is forbidden")
+			}
+			segments := strings.FieldsFunc(candidate, func(r rune) bool {
+				return r == '/' || r == '\\'
+			})
+			for _, seg := range segments {
+				if seg == ".." {
+					return pathErr("encoded path traversal segment '..' is forbidden")
+				}
+			}
 		}
 	}
 	return nil
@@ -279,14 +327,11 @@ func NormalizeWorkspaceRelativePath(allowedRoots []string, workspaceRoot, rawPat
 	return cleanPath, nil
 }
 
-// CheckSensitiveHostPath rejects host credential directories and OS auth files
-// (~/.ssh, ~/.aws, ~/.gnupg, /etc/shadow, /etc/passwd, Windows SAM/Credentials)
-// regardless of configured workspace roots.
-func CheckSensitiveHostPath(rawPath string) error {
-	if strings.TrimSpace(rawPath) == "" {
+func checkSensitiveHostPathSingle(rawPath, candidate string) error {
+	if strings.TrimSpace(candidate) == "" {
 		return nil
 	}
-	slash := strings.ToLower(filepath.ToSlash(cleanPlatformPath(rawPath)))
+	slash := strings.ToLower(filepath.ToSlash(cleanPlatformPath(candidate)))
 	if hasPathSegments(slash, ".ssh") ||
 		hasPathSegments(slash, ".aws") ||
 		hasPathSegments(slash, ".gnupg") {
@@ -313,6 +358,40 @@ func CheckSensitiveHostPath(rawPath string) error {
 	return nil
 }
 
+// CheckSensitiveHostPath rejects host credential directories and OS auth files
+// (~/.ssh, ~/.aws, ~/.gnupg, /etc/shadow, /etc/passwd, Windows SAM/Credentials)
+// regardless of configured workspace roots.
+func CheckSensitiveHostPath(rawPath string) error {
+	if strings.TrimSpace(rawPath) == "" {
+		return nil
+	}
+	if err := checkSensitiveHostPathSingle(rawPath, rawPath); err != nil {
+		return err
+	}
+	det := protocol.NormalizeDetectionView(rawPath)
+	if det != rawPath {
+		if err := checkSensitiveHostPathSingle(rawPath, det); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkSensitiveWriteTargetSingle(rawPath, candidate string) error {
+	if strings.TrimSpace(candidate) == "" {
+		return nil
+	}
+	slash := strings.ToLower(filepath.ToSlash(cleanPlatformPath(candidate)))
+	if hasPathSegments(slash, ".git", "hooks") ||
+		hasPathSuffixSegments(slash, ".git", "config") ||
+		hasPathSuffixSegments(slash, ".mcp.json") ||
+		hasPathSuffixSegments(slash, ".cursor", "mcp.json") ||
+		hasPathSuffixSegments(slash, ".claude", "settings.json") {
+		return pathErr(fmt.Sprintf("write to protected configuration/hook path %q is blocked", rawPath))
+	}
+	return nil
+}
+
 // CheckSensitiveWriteTarget rejects writes/edits/moves to sensitive host paths
 // and protected repository/agent configuration files (.git/hooks/*, .git/config,
 // .mcp.json, .cursor/mcp.json, .claude/settings.json).
@@ -323,13 +402,14 @@ func CheckSensitiveWriteTarget(rawPath string) error {
 	if strings.TrimSpace(rawPath) == "" {
 		return nil
 	}
-	slash := strings.ToLower(filepath.ToSlash(cleanPlatformPath(rawPath)))
-	if hasPathSegments(slash, ".git", "hooks") ||
-		hasPathSuffixSegments(slash, ".git", "config") ||
-		hasPathSuffixSegments(slash, ".mcp.json") ||
-		hasPathSuffixSegments(slash, ".cursor", "mcp.json") ||
-		hasPathSuffixSegments(slash, ".claude", "settings.json") {
-		return pathErr(fmt.Sprintf("write to protected configuration/hook path %q is blocked", rawPath))
+	if err := checkSensitiveWriteTargetSingle(rawPath, rawPath); err != nil {
+		return err
+	}
+	det := protocol.NormalizeDetectionView(rawPath)
+	if det != rawPath {
+		if err := checkSensitiveWriteTargetSingle(rawPath, det); err != nil {
+			return err
+		}
 	}
 	return nil
 }
