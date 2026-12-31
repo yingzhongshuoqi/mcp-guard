@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.5.0/wardcage_v0.5.0_windows_amd64.zip",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hash": "a105a34f1f480591b186ce6428c32394892f3ee7ff775d4078b07309638217b6",
       "bin": [
         [
           "wardcage.exe",
@@ -16,7 +16,7 @@
     },
     "arm64": {
       "url": "https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.5.0/wardcage_v0.5.0_windows_arm64.zip",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hash": "f2ccadfc9d9f2b439ac94bb7d7937a977109026e9869a635217bb48b243ef815",
       "bin": [
         [
           "wardcage.exe",
