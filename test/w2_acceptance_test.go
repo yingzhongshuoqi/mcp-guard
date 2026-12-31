@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -16,6 +17,21 @@ import (
 	"github.com/yingzhongshuoqi/wardcage/internal/testutil"
 	"gopkg.in/yaml.v3"
 )
+
+var mainVersionDeclRe = regexp.MustCompile(`(?m)^var version = "(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"$`)
+
+func readCanonicalCLIVersion(t *testing.T, root string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "cmd", "wardcage", "main.go"))
+	if err != nil {
+		t.Fatalf("read cmd/wardcage/main.go: %v", err)
+	}
+	m := mainVersionDeclRe.FindSubmatch(raw)
+	if len(m) != 2 {
+		t.Fatalf("could not locate semver `var version = \"...\"` in cmd/wardcage/main.go")
+	}
+	return string(m[1])
+}
 
 func runCompiledBinary(t *testing.T, binPath, workDir, stdinData string, args ...string) (int, string, string) {
 	t.Helper()
@@ -150,8 +166,9 @@ func TestW2_ClaudePluginManifestValidity(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatalf("json.Unmarshal(.claude-plugin/plugin.json): %v", err)
 	}
-	if manifest.Name != "wardcage" || manifest.Version != "0.5.0" || manifest.License != "Apache-2.0" || manifest.Description == "" {
-		t.Fatalf("unexpected plugin metadata: %+v", manifest)
+	wantVersion := readCanonicalCLIVersion(t, root)
+	if manifest.Name != "wardcage" || manifest.Version != wantVersion || manifest.License != "Apache-2.0" || manifest.Description == "" {
+		t.Fatalf("unexpected plugin metadata (want version %s): %+v", wantVersion, manifest)
 	}
 
 	for _, event := range []string{"PreToolUse", "PostToolUse"} {
@@ -211,10 +228,12 @@ func TestW2_CompiledBinaryBlackBoxE2E(t *testing.T) {
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
 	t.Setenv("WARDCAGE_CONFIG", "")
 
-	// 1. --version prints 0.5.0
+	wantVersion := readCanonicalCLIVersion(t, root)
+
+	// 1. --version prints current CLI version
 	code, out, errOut := runCompiledBinary(t, binPath, workDir, "", "--version")
-	if code != 0 || !strings.Contains(out, "0.5.0") {
-		t.Fatalf("--version expected exit 0 and 0.5.0, got code=%d out=%q err=%q", code, out, errOut)
+	if code != 0 || !strings.Contains(out, wantVersion) {
+		t.Fatalf("--version expected exit 0 and %s, got code=%d out=%q err=%q", wantVersion, code, out, errOut)
 	}
 
 	// 2. scan --format sarif --fail-on high across 7 clients + Lethal Trifecta -> valid SARIF 2.1.0 & exit 1
@@ -415,8 +434,8 @@ args = ["shell-mcp.js", "--cwd", "./work"]
 	if sarifDoc.Version != "2.1.0" || !strings.Contains(sarifDoc.Schema, "sarif-2.1.0.json") {
 		t.Fatalf("invalid SARIF header: version=%q schema=%q", sarifDoc.Version, sarifDoc.Schema)
 	}
-	if len(sarifDoc.Runs) != 1 || sarifDoc.Runs[0].Tool.Driver.Version != "0.5.0" {
-		t.Fatalf("unexpected SARIF runs/driver: %+v", sarifDoc.Runs)
+	if len(sarifDoc.Runs) != 1 || sarifDoc.Runs[0].Tool.Driver.Version != wantVersion {
+		t.Fatalf("unexpected SARIF runs/driver (want version %s): %+v", wantVersion, sarifDoc.Runs)
 	}
 	hasTrifecta := false
 	for _, r := range sarifDoc.Runs[0].Results {

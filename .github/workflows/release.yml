@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -70,6 +70,78 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: ./dist/wheels
+
+      - name: Set up Node.js 24 (npm OIDC Trusted Publishing)
+        if: github.event_name == 'push' || (startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        if: github.event_name == 'push' || (startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true)
+        run: |
+          CURRENT_NPM="$(npm --version)"
+          echo "Detected npm ${CURRENT_NPM}"
+          if ! node -e '
+            const [maj, min, pat] = process.argv[1].trim().split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            process.exit(ok ? 0 : 1);
+          ' "${CURRENT_NPM}"; then
+            npm install -g npm@latest
+            echo "Upgraded npm to $(npm --version)"
+          fi
+
+      - name: Stage and publish npm packages (OIDC Trusted Publishing)
+        if: github.event_name == 'push' || (startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true)
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          node packaging/npm/stage_packages.mjs --version "${TAG_VERSION}" --dist-dir ./dist --out-dir ./dist/npm
+
+          PACKAGES=(
+            cli-darwin-arm64
+            cli-darwin-x64
+            cli-linux-arm64
+            cli-linux-x64
+            cli-win32-arm64
+            cli-win32-x64
+            wardcage
+          )
+
+          for dir in "${PACKAGES[@]}"; do
+            pkg_dir="./dist/npm/${dir}"
+            pkg_name="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).name)' "${pkg_dir}/package.json")"
+            published_version="$(npm view "${pkg_name}@${TAG_VERSION}" version 2>/dev/null | tr -d '[:space:]' || true)"
+            if [ "${published_version}" = "${TAG_VERSION}" ]; then
+              echo "Skipping ${pkg_name}@${TAG_VERSION} (already published)"
+              continue
+            fi
+            echo "Publishing ${pkg_name}@${TAG_VERSION} from ${pkg_dir}..."
+            (cd "${pkg_dir}" && npm publish --provenance --access public)
+          done
+
+      - name: Check WinGet token availability
+        id: winget_check
+        if: github.event_name == 'push' || (startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true)
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -n "${WINGET_TOKEN}" ]; then
+            echo "available=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "available=false" >> "${GITHUB_OUTPUT}"
+            echo "WINGET_TOKEN is not configured; skipping WinGet PR submission."
+          fi
+
+      - name: Submit WinGet manifest PR
+        if: (github.event_name == 'push' || (startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true)) && steps.winget_check.outputs.available == 'true'
+        continue-on-error: true
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: Yingzhongshuoqi.WardCage
+          installers-regex: '\.exe$'
+          release-tag: ${{ github.ref_name }}
+          token: ${{ secrets.WINGET_TOKEN }}
 
       - name: Run GoReleaser (snapshot dry-run)
         if: github.event_name == 'workflow_dispatch' && (!startsWith(github.ref, 'refs/tags/v') || inputs.dry_run == true)

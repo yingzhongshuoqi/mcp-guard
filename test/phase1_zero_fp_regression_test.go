@@ -387,8 +387,9 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err := json.Unmarshal(raw, &p); err != nil {
 			t.Fatalf("unmarshal plugin.json: %v", err)
 		}
-		if p.Name != "wardcage" || p.Version != "0.5.0" || p.License != "Apache-2.0" {
-			t.Fatalf("plugin.json mismatch: %+v", p)
+		wantVersion := readCanonicalCLIVersion(t, root)
+		if p.Name != "wardcage" || p.Version != wantVersion || p.License != "Apache-2.0" {
+			t.Fatalf("plugin.json mismatch (want version %s): %+v", wantVersion, p)
 		}
 		if !strings.Contains(string(raw), "wardcage hook ") {
 			t.Fatalf(".claude-plugin/plugin.json missing wardcage hook command")
@@ -456,6 +457,10 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read .github/workflows/release.yml: %v", err)
 		}
+		var doc map[string]any
+		if err := yaml.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal .github/workflows/release.yml: %v", err)
+		}
 		txt := string(raw)
 		for _, want := range []string{
 			"id-token: write",
@@ -481,9 +486,10 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		t.Setenv("WARDCAGE_CONFIG", "")
 		t.Setenv("WARDCAGE_LANG", "")
 
+		wantVersion := readCanonicalCLIVersion(t, root)
 		code, out, errOut := runPhase1Binary(t, binPath, workDir, "", nil, "--version")
-		if code != 0 || !strings.Contains(out, "0.5.0") {
-			t.Fatalf("--version expected exit 0 and 0.5.0, got code=%d out=%q err=%q", code, out, errOut)
+		if code != 0 || !strings.Contains(out, wantVersion) {
+			t.Fatalf("--version expected exit 0 and %s, got code=%d out=%q err=%q", wantVersion, code, out, errOut)
 		}
 
 		cfgPath := testutil.WriteYAMLConfig(t, fmt.Sprintf(`version: 1

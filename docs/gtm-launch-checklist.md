@@ -8,12 +8,15 @@
 
 Before tagging `v0.5.0` or submitting to external registries:
 
-- [ ] **Version & License Consistency**: Verify `0.5.0` / `v0.5.0` and `Apache-2.0` across `cmd/wardcage/main.go`, `internal/daemon/daemon.go`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `packaging/npm/wardcage/package.json` (`node packaging/npm/sync-version.mjs --version 0.5.0 --check`), `packaging/pypi/pyproject.toml`, `packaging/homebrew/wardcage.rb`, `packaging/scoop/wardcage.json`, and `packaging/winget/*.yaml`.
-- [ ] **Tag Release & Provenance**:
+- [ ] **Version & License Consistency**: Run `node scripts/bump-version.mjs --check` to verify all authoritative source and packaging manifests match.
+- [ ] **One-Command Release Flow** (triggers GoReleaser, SLSA provenance, PyPI OIDC, npm OIDC, Homebrew/Scoop, and optional WinGet PR):
   ```bash
-  git tag -a v0.5.0 -m "release: v0.5.0"
-  git push origin v0.5.0
-  # Verify SLSA provenance after GitHub Actions finishes:
+  node scripts/bump-version.mjs 0.5.0
+  git commit -am "chore(release): bump version to 0.5.0" && git push origin main
+  git tag -a v0.5.0 -m "release: v0.5.0" && git push origin v0.5.0
+  ```
+  Verify SLSA provenance after GitHub Actions finishes:
+  ```bash
   gh attestation verify dist/SHA256SUMS.txt --repo yingzhongshuoqi/wardcage
   ```
 - [ ] **Validate Claude Code Plugin**:
@@ -57,16 +60,10 @@ Before tagging `v0.5.0` or submitting to external registries:
 - **Future `ScoopInstaller/Main` threshold**: `>= 500` Stars and `>= 150` Forks.
 
 ### 1.3 WinGet (`microsoft/winget-pkgs`)
-- [ ] Update `packaging/winget/Yingzhongshuoqi.WardCage*.yaml` with `0.5.0`, `ReleaseDate`, and uppercase SHA-256 checksums for `x64` and `arm64`.
-- [ ] Validate locally on Windows:
+- [ ] Automated PR submission runs in `.github/workflows/release.yml` (`vedantmgoyal9/winget-releaser@v2`) when `WINGET_TOKEN` is configured (skipped cleanly when unset).
+- [ ] For manual updates or initial validation on Windows, update `packaging/winget/Yingzhongshuoqi.WardCage*.yaml` and run:
   ```powershell
   winget validate --manifest packaging\winget
-  ```
-- [ ] Fork `microsoft/winget-pkgs` and copy manifests to `manifests/y/Yingzhongshuoqi/WardCage/0.5.0/`, or run:
-  ```powershell
-  wingetcreate update Yingzhongshuoqi.WardCage --version 0.5.0 --urls `
-    https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.5.0/wardcage_v0.5.0_windows_amd64.exe `
-    https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.5.0/wardcage_v0.5.0_windows_arm64.exe
   ```
 
 ---
@@ -74,10 +71,9 @@ Before tagging `v0.5.0` or submitting to external registries:
 ## 2. Developer Registries & Marketplaces
 
 ### 2.1 npm (`wardcage` + `@wardcage/cli-*`)
-- [ ] Run `node packaging/npm/sync-version.mjs --version 0.5.0`.
-- [ ] Populate `bin/wardcage(.exe)` inside the 6 generated `@wardcage/cli-<os>-<arch>` directories from `packaging/npm/platform-template/package.json`.
-- [ ] Publish the 6 `@wardcage/cli-*` packages first, then publish `packaging/npm/wardcage` (`--provenance`).
-- [ ] Smoke-test: `npx wardcage@0.5.0 scan --card`
+- [ ] Automated publishing runs in `.github/workflows/release.yml` via `packaging/npm/stage_packages.mjs` and npm OIDC Trusted Publishing (`--provenance --access public`, 6 `@wardcage/cli-*` packages first, then `wardcage`).
+- [ ] Local staging dry-run: `node packaging/npm/stage_packages.mjs --version 0.5.0 --dist-dir ./dist --out-dir ./dist/npm`
+- [ ] Smoke-test after release: `npx wardcage@0.5.0 scan --card`
 
 ### 2.2 PyPI (`wardcage` for `uvx wardcage scan`)
 - [ ] Build all 6 platform wheels via `python3 packaging/pypi/build_wheels.py --version 0.5.0 --dist-dir dist`.

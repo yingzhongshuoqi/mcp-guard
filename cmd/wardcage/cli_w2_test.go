@@ -37,14 +37,18 @@ func TestWave2VersionAndBilingualHelp(t *testing.T) {
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
 	t.Setenv("WARDCAGE_CONFIG", "")
 
-	// 1. In-process --version reports 0.5.0
+	if strings.TrimSpace(version) == "" {
+		t.Fatal("package version must not be empty")
+	}
+
+	// 1. In-process --version reports current package version
 	for _, args := range [][]string{{"--version"}, {"version"}, {"-v"}} {
 		var out, errBuf bytes.Buffer
 		if code := run(args, nil, &out, &errBuf); code != 0 {
 			t.Fatalf("run(%v): exit=%d stderr=%q", args, code, errBuf.String())
 		}
-		if !strings.Contains(out.String(), "wardcage 0.5.0 ") {
-			t.Fatalf("run(%v): expected version 0.5.0, got %q", args, out.String())
+		if !strings.Contains(out.String(), "wardcage "+version+" ") {
+			t.Fatalf("run(%v): expected version %s, got %q", args, version, out.String())
 		}
 	}
 
@@ -80,8 +84,8 @@ func TestWave2VersionAndBilingualHelp(t *testing.T) {
 	if err := verCmd.Run(); err != nil {
 		t.Fatalf("compiled binary --version failed: %v stderr=%q", err, verErr.String())
 	}
-	if !strings.Contains(verOut.String(), "wardcage 0.5.0 ") {
-		t.Fatalf("compiled binary --version expected 0.5.0, got %q", verOut.String())
+	if !strings.Contains(verOut.String(), "wardcage "+version+" ") {
+		t.Fatalf("compiled binary --version expected %s, got %q", version, verOut.String())
 	}
 }
 
@@ -140,8 +144,8 @@ func TestWave2ScanSARIFAndFailOnExitCodes(t *testing.T) {
 	if cleanSARIF.Version != "2.1.0" || !strings.Contains(cleanSARIF.Schema, "sarif-2.1.0.json") {
 		t.Fatalf("unexpected SARIF version/schema: %+v", cleanSARIF)
 	}
-	if len(cleanSARIF.Runs) != 1 || cleanSARIF.Runs[0].Tool.Driver.Name != "wardcage" || cleanSARIF.Runs[0].Tool.Driver.Version != "0.5.0" {
-		t.Fatalf("unexpected SARIF driver: %+v", cleanSARIF.Runs)
+	if len(cleanSARIF.Runs) != 1 || cleanSARIF.Runs[0].Tool.Driver.Name != "wardcage" || cleanSARIF.Runs[0].Tool.Driver.Version != version {
+		t.Fatalf("unexpected SARIF driver (want version %s): %+v", version, cleanSARIF.Runs)
 	}
 	if len(cleanSARIF.Runs[0].Tool.Driver.Rules) < 4 || len(cleanSARIF.Runs[0].Results) != 0 {
 		t.Fatalf("unexpected SARIF rules/results for clean workspace: rules=%d results=%d",
