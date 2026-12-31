@@ -7,9 +7,14 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+var unixTrashSeq atomic.Uint64
 
 // ConfigureNoWindowCmd is a no-op on non-Windows platforms.
 func ConfigureNoWindowCmd(cmd *exec.Cmd) {}
@@ -44,7 +49,25 @@ func removeLinkOrDir(path string) error {
 		return err
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return os.Remove(path)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
 	}
-	return os.RemoveAll(path)
+	// Atomically move the contended directory aside before removing its contents so
+	// concurrent file-creation workers cannot starve os.RemoveAll with ENOTEMPTY.
+	trash := filepath.Join(filepath.Dir(path), fmt.Sprintf(".race_trash_%d_%d", os.Getpid(), unixTrashSeq.Add(1)))
+	if err := os.Rename(path, trash); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return os.RemoveAll(path)
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.RemoveAll(trash); err == nil || os.IsNotExist(err) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return nil
 }
