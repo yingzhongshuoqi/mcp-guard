@@ -21,7 +21,8 @@ import (
 func isolateV03Env(t *testing.T) (homeDir, stateDir, wsDir string) {
 	t.Helper()
 	homeDir = t.TempDir()
-	stateDir = filepath.Join(homeDir, ".wardcage")
+	// Use a custom state dir name so Windows ipc.PipeName appends a per-test hash suffix.
+	stateDir = filepath.Join(homeDir, ".wardcage-state")
 	wsDir = filepath.Join(homeDir, "workspace")
 	if err := os.MkdirAll(wsDir, 0o700); err != nil {
 		t.Fatal(err)

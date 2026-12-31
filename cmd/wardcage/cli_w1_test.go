@@ -466,7 +466,8 @@ func TestWave1UX06_InitBinaryPathAndDoubleClickDiscovery(t *testing.T) {
 
 	// 2. defaultEnsureDoubleClickConsole discovers ./wardcage.yaml in isolated temp dir and falls back cleanly in .test binary.
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".wardcage")
+	// Use a custom state dir name so Windows ipc.PipeName appends a per-test hash suffix.
+	stateDir := filepath.Join(homeDir, ".wardcage-state")
 	workDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)

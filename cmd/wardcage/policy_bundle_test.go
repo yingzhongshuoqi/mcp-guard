@@ -26,7 +26,7 @@ func testPolicyCLIHash(seed string) string {
 func isolatePolicyCLITestEnv(t *testing.T) (homeDir, stateDir string) {
 	t.Helper()
 	homeDir = t.TempDir()
-	stateDir = filepath.Join(homeDir, ".wardcage")
+	stateDir = filepath.Join(homeDir, ".wardcage-state")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))

@@ -248,7 +248,9 @@ func TestDaemonPhase2B_PinAdapterTieredDriftAndAudit(t *testing.T) {
 
 func TestDaemonPhase2B_IPCObservationsAndHTTPOOBEEndpoints(t *testing.T) {
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".wardcage")
+	// Use a custom state dir name so Windows ipc.PipeName appends a per-test hash
+	// suffix instead of colliding on the global default SID-only named pipe.
+	stateDir := filepath.Join(homeDir, ".wardcage-state")
 	wsDir := filepath.Join(homeDir, "workspace")
 	if err := os.MkdirAll(wsDir, 0o700); err != nil {
 		t.Fatalf("mkdir ws: %v", err)

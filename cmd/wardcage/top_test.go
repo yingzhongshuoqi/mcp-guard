@@ -22,7 +22,7 @@ import (
 
 func TestTop_HelpUsageAndUnreachableDaemon(t *testing.T) {
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".wardcage")
+	stateDir := filepath.Join(homeDir, ".wardcage-state")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
@@ -65,7 +65,7 @@ func TestTop_HelpUsageAndUnreachableDaemon(t *testing.T) {
 
 func TestTop_OnceJSONBilingualAndStreamQuit(t *testing.T) {
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".wardcage")
+	stateDir := filepath.Join(homeDir, ".wardcage-state")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
@@ -218,7 +218,7 @@ func TestTop_OnceJSONBilingualAndStreamQuit(t *testing.T) {
 
 func TestRunProxy_MCPAuthTokenFailClosedAndAuth(t *testing.T) {
 	homeDir := t.TempDir()
-	stateDir := filepath.Join(homeDir, ".wardcage")
+	stateDir := filepath.Join(homeDir, ".wardcage-state")
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
