@@ -33,8 +33,12 @@ type SessionTaintRecord struct {
 }
 
 func (s *Store) hasSessionTaintTable(ctx context.Context) (bool, error) {
+	rdb := s.readDB()
+	if rdb == nil {
+		return false, errors.New("store: nil store")
+	}
 	var name string
-	err := s.db.QueryRowContext(
+	err := rdb.QueryRowContext(
 		ctx,
 		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_taint'`,
 	).Scan(&name)
@@ -103,7 +107,8 @@ func (s *Store) SaveSessionTaint(ctx context.Context, rec SessionTaintRecord) er
 
 // LoadActiveSessionTaints returns currently active, non-expired tainted rows at nowMs.
 func (s *Store) LoadActiveSessionTaints(ctx context.Context, nowMs int64) ([]SessionTaintRecord, error) {
-	if s == nil || s.db == nil {
+	rdb := s.readDB()
+	if rdb == nil {
 		return nil, errors.New("store: nil store")
 	}
 	if ctx == nil {
@@ -120,7 +125,7 @@ func (s *Store) LoadActiveSessionTaints(ctx context.Context, nowMs int64) ([]Ses
 		return []SessionTaintRecord{}, nil
 	}
 
-	rows, err := s.db.QueryContext(
+	rows, err := rdb.QueryContext(
 		ctx,
 		`SELECT session_id, taint_level, taint_epoch, sources_json, taint_reason, updated_at, expires_at
 		 FROM session_taint
@@ -140,7 +145,8 @@ func (s *Store) LoadActiveSessionTaints(ctx context.Context, nowMs int64) ([]Ses
 // monotonic taint_epoch across restarts even for cleared or TTL-expired rows.
 // Any row whose expires_at has elapsed at nowMs is normalized to untainted while preserving taint_epoch.
 func (s *Store) LoadAllSessionTaintsForRestore(ctx context.Context, nowMs int64) ([]SessionTaintRecord, error) {
-	if s == nil || s.db == nil {
+	rdb := s.readDB()
+	if rdb == nil {
 		return nil, errors.New("store: nil store")
 	}
 	if ctx == nil {
@@ -157,7 +163,7 @@ func (s *Store) LoadAllSessionTaintsForRestore(ctx context.Context, nowMs int64)
 		return []SessionTaintRecord{}, nil
 	}
 
-	rows, err := s.db.QueryContext(
+	rows, err := rdb.QueryContext(
 		ctx,
 		`SELECT session_id, taint_level, taint_epoch, sources_json, taint_reason, updated_at, expires_at
 		 FROM session_taint
@@ -220,7 +226,8 @@ func scanSessionTaintRows(rows *sql.Rows) ([]SessionTaintRecord, error) {
 
 // GetSessionTaint retrieves a single non-expired session_taint row at nowMs.
 func (s *Store) GetSessionTaint(ctx context.Context, sessionID string, nowMs int64) (SessionTaintRecord, bool, error) {
-	if s == nil || s.db == nil {
+	rdb := s.readDB()
+	if rdb == nil {
 		return SessionTaintRecord{}, false, errors.New("store: nil store")
 	}
 	if ctx == nil {
@@ -246,7 +253,7 @@ func (s *Store) GetSessionTaint(ctx context.Context, sessionID string, nowMs int
 		taintLevel  int64
 		sourcesJSON string
 	)
-	err = s.db.QueryRowContext(
+	err = rdb.QueryRowContext(
 		ctx,
 		`SELECT session_id, taint_level, taint_epoch, sources_json, taint_reason, updated_at, expires_at
 		 FROM session_taint

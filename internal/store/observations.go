@@ -285,8 +285,12 @@ func (s *Store) RecordObservation(ctx context.Context, obs ObservationInput) err
 }
 
 func (s *Store) hasObservationsTable(ctx context.Context) (bool, error) {
+	rdb := s.readDB()
+	if rdb == nil {
+		return false, errors.New("store: nil store")
+	}
 	var name string
-	err := s.db.QueryRowContext(
+	err := rdb.QueryRowContext(
 		ctx,
 		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'policy_observations'`,
 	).Scan(&name)
@@ -302,7 +306,8 @@ func (s *Store) hasObservationsTable(ctx context.Context) (bool, error) {
 // ListObservations returns persisted observations filtered by optional serverID
 // and optional sinceUnixMs (rows with last_seen_at >= sinceUnixMs).
 func (s *Store) ListObservations(ctx context.Context, serverID string, sinceUnixMs int64) ([]ObservationRecord, error) {
-	if s == nil || s.db == nil {
+	rdb := s.readDB()
+	if rdb == nil {
 		return nil, errors.New("store: nil store")
 	}
 	if ctx == nil {
@@ -323,7 +328,7 @@ func (s *Store) ListObservations(ctx context.Context, serverID string, sinceUnix
 	)
 	switch {
 	case serverID != "" && sinceUnixMs > 0:
-		rows, qerr = s.db.QueryContext(
+		rows, qerr = rdb.QueryContext(
 			ctx,
 			`SELECT server_id, tool_name, arg_shape, server_kind, hit_count,
 			        last_decision, inferred_risk, inferred_tags_json, arg_keys_json,
@@ -334,7 +339,7 @@ func (s *Store) ListObservations(ctx context.Context, serverID string, sinceUnix
 			serverID, sinceUnixMs,
 		)
 	case serverID != "":
-		rows, qerr = s.db.QueryContext(
+		rows, qerr = rdb.QueryContext(
 			ctx,
 			`SELECT server_id, tool_name, arg_shape, server_kind, hit_count,
 			        last_decision, inferred_risk, inferred_tags_json, arg_keys_json,
@@ -345,7 +350,7 @@ func (s *Store) ListObservations(ctx context.Context, serverID string, sinceUnix
 			serverID,
 		)
 	case sinceUnixMs > 0:
-		rows, qerr = s.db.QueryContext(
+		rows, qerr = rdb.QueryContext(
 			ctx,
 			`SELECT server_id, tool_name, arg_shape, server_kind, hit_count,
 			        last_decision, inferred_risk, inferred_tags_json, arg_keys_json,
@@ -356,7 +361,7 @@ func (s *Store) ListObservations(ctx context.Context, serverID string, sinceUnix
 			sinceUnixMs,
 		)
 	default:
-		rows, qerr = s.db.QueryContext(
+		rows, qerr = rdb.QueryContext(
 			ctx,
 			`SELECT server_id, tool_name, arg_shape, server_kind, hit_count,
 			        last_decision, inferred_risk, inferred_tags_json, arg_keys_json,

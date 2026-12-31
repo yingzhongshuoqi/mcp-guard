@@ -175,11 +175,12 @@ type AuditWriter struct {
 	store                *Store
 	lowRiskFlushInterval time.Duration
 
-	mu           sync.Mutex
-	closing      bool
-	closed       bool
-	asyncPending []AuditEntry
-	syncPending  []syncAuditRequest
+	mu            sync.Mutex
+	closing       bool
+	closed        bool
+	asyncPending  []AuditEntry
+	syncPending   []syncAuditRequest
+	rotatePending []rotateAuditRequest
 
 	notifyCh chan struct{}
 	doneCh   chan struct{}
@@ -205,8 +206,34 @@ func NewAuditWriter(st *Store, lowRiskFlushMs int) (*AuditWriter, error) {
 	var tailHash string
 	err := st.db.QueryRow(`SELECT seq, entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1`).Scan(&tailSeq, &tailHash)
 	if errors.Is(err, sql.ErrNoRows) {
-		tailSeq = 0
-		tailHash = AuditGenesisHash
+		ctx := context.Background()
+		loaded := false
+		if hasMeta, merr := st.hasTable(ctx, "audit_chain_meta"); merr != nil {
+			return nil, merr
+		} else if hasMeta {
+			err = st.db.QueryRow(`SELECT last_seq, last_hash FROM audit_chain_meta WHERE id = 1`).Scan(&tailSeq, &tailHash)
+			if err == nil {
+				loaded = true
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("store: load audit_chain_meta tail: %w", err)
+			}
+		}
+		if !loaded {
+			if hasSegs, serr := st.hasTable(ctx, "audit_segments"); serr != nil {
+				return nil, serr
+			} else if hasSegs {
+				err = st.db.QueryRow(`SELECT end_seq, tail_entry_hash FROM audit_segments ORDER BY segment_id DESC LIMIT 1`).Scan(&tailSeq, &tailHash)
+				if err == nil {
+					loaded = true
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return nil, fmt.Errorf("store: load audit_segments tail: %w", err)
+				}
+			}
+		}
+		if !loaded {
+			tailSeq = 0
+			tailHash = AuditGenesisHash
+		}
 	} else if err != nil {
 		return nil, fmt.Errorf("store: load audit_ledger tail: %w", err)
 	}
@@ -349,6 +376,7 @@ func (w *AuditWriter) writerLoop() {
 		w.mu.Lock()
 		hasSync := len(w.syncPending) > 0
 		asyncCount := len(w.asyncPending)
+		hasRotate := len(w.rotatePending) > 0
 		closing := w.closing
 		w.mu.Unlock()
 
@@ -358,6 +386,13 @@ func (w *AuditWriter) writerLoop() {
 				w.waitCoalesceWindow()
 			}
 			w.flushAllPending()
+			continue
+		}
+
+		if hasRotate {
+			stopAsyncTimer()
+			w.flushAllPending()
+			w.processPendingRotations()
 			continue
 		}
 
@@ -533,9 +568,11 @@ func failSyncWaiters(syncBatch []syncAuditRequest, err error) {
 	}
 }
 
-// ExportAuditJSONL streams audit_ledger ordered by seq ASC as compact JSONL with integer latency_us.
+// ExportAuditJSONL streams sealed audit_segments (segment_id ASC) followed by active
+// audit_ledger ordered by seq ASC as compact JSONL with integer latency_us.
 func ExportAuditJSONL(ctx context.Context, st *Store, w io.Writer) (AuditVerifyResult, error) {
-	if st == nil || st.db == nil {
+	rdb := st.readDB()
+	if rdb == nil {
 		return AuditVerifyResult{}, errors.New("store: nil store")
 	}
 	if w == nil {
@@ -545,18 +582,10 @@ func ExportAuditJSONL(ctx context.Context, st *Store, w io.Writer) (AuditVerifyR
 		ctx = context.Background()
 	}
 
-	rows, err := st.db.QueryContext(
-		ctx,
-		`SELECT seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
-		        args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
-		        prev_hash, entry_hash
-		 FROM audit_ledger
-		 ORDER BY seq ASC`,
-	)
+	segments, err := st.listAuditSegments(ctx)
 	if err != nil {
-		return AuditVerifyResult{}, fmt.Errorf("store: query audit_ledger for export: %w", err)
+		return AuditVerifyResult{}, err
 	}
-	defer func() { _ = rows.Close() }()
 
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
@@ -568,62 +597,82 @@ func ExportAuditJSONL(ctx context.Context, st *Store, w io.Writer) (AuditVerifyR
 	expectedSeq := int64(1)
 	expectedPrevHash := AuditGenesisHash
 
-	for rows.Next() {
-		var rec AuditRecord
-		if err := rows.Scan(
-			&rec.Seq, &rec.TimestampUTC, &rec.TraceID, &rec.SpanID, &rec.SessionID,
-			&rec.ServerID, &rec.ToolName, &rec.ArgsSHA256, &rec.Decision,
-			&rec.ErrorCode, &rec.RiskLevel, &rec.TaintFlags, &rec.LatencyUs,
-			&rec.PrevHash, &rec.EntryHash,
-		); err != nil {
-			return AuditVerifyResult{}, fmt.Errorf("store: scan audit_ledger row: %w", err)
-		}
-
-		if err := enc.Encode(&rec); err != nil {
-			return AuditVerifyResult{}, fmt.Errorf("store: encode audit JSONL seq=%d: %w", rec.Seq, err)
-		}
-
-		if res.Valid {
-			if rec.Seq != expectedSeq || rec.PrevHash != expectedPrevHash || rec.EntryHash != ComputeAuditEntryHash(expectedPrevHash, rec) {
-				res.Valid = false
-			} else {
-				expectedSeq++
-				expectedPrevHash = rec.EntryHash
+	processRows := func(rows *sql.Rows) error {
+		for rows.Next() {
+			var rec AuditRecord
+			if err := rows.Scan(
+				&rec.Seq, &rec.TimestampUTC, &rec.TraceID, &rec.SpanID, &rec.SessionID,
+				&rec.ServerID, &rec.ToolName, &rec.ArgsSHA256, &rec.Decision,
+				&rec.ErrorCode, &rec.RiskLevel, &rec.TaintFlags, &rec.LatencyUs,
+				&rec.PrevHash, &rec.EntryHash,
+			); err != nil {
+				return fmt.Errorf("store: scan audit_ledger row: %w", err)
 			}
-		}
 
-		res.Count++
-		res.TailSeq = rec.Seq
-		res.TailHash = rec.EntryHash
+			if err := enc.Encode(&rec); err != nil {
+				return fmt.Errorf("store: encode audit JSONL seq=%d: %w", rec.Seq, err)
+			}
+
+			if res.Valid {
+				if rec.Seq != expectedSeq || rec.PrevHash != expectedPrevHash || rec.EntryHash != ComputeAuditEntryHash(expectedPrevHash, rec) {
+					res.Valid = false
+				} else {
+					expectedSeq++
+					expectedPrevHash = rec.EntryHash
+				}
+			}
+
+			res.Count++
+			res.TailSeq = rec.Seq
+			res.TailHash = rec.EntryHash
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("store: iterate audit_ledger export: %w", err)
+		}
+		return nil
 	}
-	if err := rows.Err(); err != nil {
-		return AuditVerifyResult{}, fmt.Errorf("store: iterate audit_ledger export: %w", err)
+
+	for _, seg := range segments {
+		if err := st.withSegmentReadOnly(ctx, seg, func(segDB *sql.DB) error {
+			rows, qerr := segDB.QueryContext(ctx, auditSelectAllOrderBySeqSQL)
+			if qerr != nil {
+				return fmt.Errorf("store: query audit segment %d (%s) for export: %w", seg.SegmentID, seg.FilePath, qerr)
+			}
+			defer func() { _ = rows.Close() }()
+			return processRows(rows)
+		}); err != nil {
+			return AuditVerifyResult{}, err
+		}
+	}
+
+	rows, err := rdb.QueryContext(ctx, auditSelectAllOrderBySeqSQL)
+	if err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: query audit_ledger for export: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	if err := processRows(rows); err != nil {
+		return AuditVerifyResult{}, err
 	}
 
 	return res, nil
 }
 
-// VerifyAuditDB verifies sequence contiguity, genesis/linked prev_hash, and entry_hash across audit_ledger.
+// VerifyAuditDB verifies sequence contiguity, genesis/linked prev_hash, and entry_hash
+// across all sealed audit_segments (segment_id ASC) and the active audit_ledger.
 func VerifyAuditDB(ctx context.Context, st *Store) (AuditVerifyResult, error) {
-	if st == nil || st.db == nil {
+	rdb := st.readDB()
+	if rdb == nil {
 		return AuditVerifyResult{}, errors.New("store: nil store")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	rows, err := st.db.QueryContext(
-		ctx,
-		`SELECT seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
-		        args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
-		        prev_hash, entry_hash
-		 FROM audit_ledger
-		 ORDER BY seq ASC`,
-	)
+	segments, err := st.listAuditSegments(ctx)
 	if err != nil {
-		return AuditVerifyResult{}, fmt.Errorf("store: query audit_ledger for verify: %w", err)
+		return AuditVerifyResult{}, err
 	}
-	defer func() { _ = rows.Close() }()
 
 	res := AuditVerifyResult{
 		Valid:    true,
@@ -632,14 +681,89 @@ func VerifyAuditDB(ctx context.Context, st *Store) (AuditVerifyResult, error) {
 	expectedSeq := int64(1)
 	expectedPrevHash := AuditGenesisHash
 
+	for _, seg := range segments {
+		if seg.StartSeq != expectedSeq {
+			return AuditVerifyResult{}, &AuditVerifyError{
+				Seq:    expectedSeq,
+				Reason: fmt.Sprintf("segment %d start_seq mismatch: got %d, want %d", seg.SegmentID, seg.StartSeq, expectedSeq),
+			}
+		}
+		if seg.HeadPrevHash != expectedPrevHash {
+			return AuditVerifyResult{}, &AuditVerifyError{
+				Seq:    expectedSeq,
+				Reason: fmt.Sprintf("segment %d head_prev_hash mismatch: got %q, want %q", seg.SegmentID, seg.HeadPrevHash, expectedPrevHash),
+			}
+		}
+		if seg.EndSeq < seg.StartSeq || seg.RowCount != seg.EndSeq-seg.StartSeq+1 {
+			return AuditVerifyResult{}, &AuditVerifyError{
+				Seq:    expectedSeq,
+				Reason: fmt.Sprintf("segment %d invalid range/count: start=%d end=%d row_count=%d", seg.SegmentID, seg.StartSeq, seg.EndSeq, seg.RowCount),
+			}
+		}
+
+		var segCount int64
+		if err := st.withSegmentReadOnly(ctx, seg, func(segDB *sql.DB) error {
+			rows, qerr := segDB.QueryContext(ctx, auditSelectAllOrderBySeqSQL)
+			if qerr != nil {
+				return &AuditVerifyError{
+					Seq:    expectedSeq,
+					Reason: fmt.Sprintf("query segment %d (%s): %v", seg.SegmentID, seg.FilePath, qerr),
+				}
+			}
+			defer func() { _ = rows.Close() }()
+
+			for rows.Next() {
+				var rec AuditRecord
+				if err := scanAuditRecord(rows, &rec); err != nil {
+					return fmt.Errorf("store: scan audit segment %d row: %w", seg.SegmentID, err)
+				}
+				if err := verifyAuditChainStep(rec, expectedSeq, expectedPrevHash); err != nil {
+					return err
+				}
+				expectedSeq++
+				expectedPrevHash = rec.EntryHash
+				segCount++
+				res.Count++
+				res.TailSeq = rec.Seq
+				res.TailHash = rec.EntryHash
+			}
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("store: iterate audit segment %d verify: %w", seg.SegmentID, err)
+			}
+			return nil
+		}); err != nil {
+			return AuditVerifyResult{}, err
+		}
+
+		if segCount != seg.RowCount {
+			return AuditVerifyResult{}, &AuditVerifyError{
+				Seq:    expectedSeq,
+				Reason: fmt.Sprintf("segment %d row_count mismatch: got %d rows, metadata says %d", seg.SegmentID, segCount, seg.RowCount),
+			}
+		}
+		if res.TailSeq != seg.EndSeq {
+			return AuditVerifyResult{}, &AuditVerifyError{
+				Seq:    expectedSeq,
+				Reason: fmt.Sprintf("segment %d end_seq mismatch: got %d, metadata says %d", seg.SegmentID, res.TailSeq, seg.EndSeq),
+			}
+		}
+		if expectedPrevHash != seg.TailEntryHash {
+			return AuditVerifyResult{}, &AuditVerifyError{
+				Seq:    seg.EndSeq,
+				Reason: fmt.Sprintf("segment %d tail_entry_hash mismatch: got %q, metadata says %q", seg.SegmentID, expectedPrevHash, seg.TailEntryHash),
+			}
+		}
+	}
+
+	rows, err := rdb.QueryContext(ctx, auditSelectAllOrderBySeqSQL)
+	if err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: query audit_ledger for verify: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
 	for rows.Next() {
 		var rec AuditRecord
-		if err := rows.Scan(
-			&rec.Seq, &rec.TimestampUTC, &rec.TraceID, &rec.SpanID, &rec.SessionID,
-			&rec.ServerID, &rec.ToolName, &rec.ArgsSHA256, &rec.Decision,
-			&rec.ErrorCode, &rec.RiskLevel, &rec.TaintFlags, &rec.LatencyUs,
-			&rec.PrevHash, &rec.EntryHash,
-		); err != nil {
+		if err := scanAuditRecord(rows, &rec); err != nil {
 			return AuditVerifyResult{}, fmt.Errorf("store: scan audit_ledger row: %w", err)
 		}
 

@@ -64,9 +64,12 @@ type ScopedLease struct {
 	CreatedAt         int64  `json:"created_at"`
 }
 
-// Store provides Daemon-exclusive single-writer WAL SQLite persistence for tool_pins.
+// Store provides Daemon-exclusive single-writer WAL SQLite persistence and a
+// concurrent read-only WAL connection pool for non-blocking queries.
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	rodb   *sql.DB
+	dbPath string
 }
 
 const toolPinsDDL = `
@@ -138,7 +141,7 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 		return nil, fmt.Errorf("store: invalid synchronous mode %q (expected NORMAL or FULL)", synchronous)
 	}
 
-	isMemory := trimmedPath == ":memory:" || strings.Contains(trimmedPath, "mode=memory")
+	isMemory := trimmedPath == ":memory:" || strings.Contains(trimmedPath, ":memory:") || strings.Contains(trimmedPath, "mode=memory")
 	dsn := trimmedPath
 	if !isMemory && !strings.HasPrefix(trimmedPath, "file:") {
 		dsn = filepath.Clean(trimmedPath)
@@ -190,6 +193,14 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create audit_ledger table: %w", err)
 	}
+	if _, err := db.Exec(auditSegmentsDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: create audit_segments table: %w", err)
+	}
+	if _, err := db.Exec(auditChainMetaDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: create audit_chain_meta table: %w", err)
+	}
 	if _, err := db.Exec(policyObservationsDDL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create policy_observations table: %w", err)
@@ -199,7 +210,87 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 		return nil, fmt.Errorf("store: create session_taint table: %w", err)
 	}
 
-	return &Store{db: db}, nil
+	var (
+		rodb       *sql.DB
+		storedPath string
+	)
+	if !isMemory {
+		roDSN, resolvedPath, err := buildReadOnlyDSN(trimmedPath)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		storedPath = resolvedPath
+
+		rodb, err = sql.Open("sqlite", roDSN)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("store: open read-only pool %q: %w", roDSN, err)
+		}
+		rodb.SetMaxOpenConns(4)
+		rodb.SetMaxIdleConns(4)
+		if _, err := rodb.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+			_ = rodb.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("store: set rodb busy_timeout=5000: %w", err)
+		}
+		if _, err := rodb.Exec("PRAGMA query_only = ON;"); err != nil {
+			_ = rodb.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("store: set rodb query_only=ON: %w", err)
+		}
+		if err := rodb.Ping(); err != nil {
+			_ = rodb.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("store: ping read-only pool %q: %w", roDSN, err)
+		}
+	}
+
+	return &Store{db: db, rodb: rodb, dbPath: storedPath}, nil
+}
+
+func buildReadOnlyDSN(trimmedPath string) (roDSN string, dbPath string, err error) {
+	if strings.HasPrefix(trimmedPath, "file:") {
+		u, perr := url.Parse(trimmedPath)
+		if perr != nil {
+			return "", "", fmt.Errorf("store: parse sqlite URI %q: %w", trimmedPath, perr)
+		}
+		q := u.Query()
+		q.Set("mode", "ro")
+		u.RawQuery = q.Encode()
+
+		rawPath := u.Path
+		if rawPath == "" {
+			rawPath = u.Opaque
+		}
+		if rawPath != "" {
+			if len(rawPath) >= 3 && rawPath[0] == '/' && rawPath[2] == ':' {
+				rawPath = rawPath[1:]
+			}
+			osPath := filepath.FromSlash(rawPath)
+			if abs, aerr := filepath.Abs(osPath); aerr == nil {
+				dbPath = abs
+			} else {
+				dbPath = osPath
+			}
+		}
+		return u.String(), dbPath, nil
+	}
+
+	absPath, aerr := filepath.Abs(filepath.Clean(trimmedPath))
+	if aerr != nil {
+		return "", "", fmt.Errorf("store: resolve absolute path %q: %w", trimmedPath, aerr)
+	}
+	slashed := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	dsnURL := url.URL{
+		Scheme:   "file",
+		Path:     slashed,
+		RawQuery: "mode=ro",
+	}
+	return dsnURL.String(), absPath, nil
 }
 
 // OpenReadOnly opens an existing SQLite database in read-only mode (mode=ro, without immutable=1
@@ -248,15 +339,59 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("store: ping read-only database %q: %w", trimmedPath, err)
 	}
 
-	return &Store{db: db}, nil
+	return &Store{db: db, dbPath: absPath}, nil
 }
 
-// Close closes the underlying SQLite database handle.
-func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+func (s *Store) readDB() *sql.DB {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	if s.rodb != nil {
+		return s.rodb
+	}
+	return s.db
+}
+
+func (s *Store) hasTable(ctx context.Context, tableName string) (bool, error) {
+	rdb := s.readDB()
+	if rdb == nil {
+		return false, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var name string
+	err := rdb.QueryRowContext(
+		ctx,
+		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+		tableName,
+	).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: check %s table: %w", tableName, err)
+	}
+	return name == tableName, nil
+}
+
+// Close closes the underlying SQLite read-only pool and writer database handle.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	var errs []error
+	if s.rodb != nil {
+		if err := s.rodb.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
@@ -580,7 +715,8 @@ func (s *Store) TrustToolPins(ctx context.Context, serverID, toolName string, fo
 
 // ListToolPins returns persisted tool pins filtered by serverID (or all servers if serverID is empty).
 func (s *Store) ListToolPins(ctx context.Context, serverID string) ([]ToolPin, error) {
-	if s == nil || s.db == nil {
+	rdb := s.readDB()
+	if rdb == nil {
 		return nil, errors.New("store: nil store")
 	}
 	if ctx == nil {
@@ -596,14 +732,14 @@ func (s *Store) ListToolPins(ctx context.Context, serverID string) ([]ToolPin, e
 	var rows *sql.Rows
 	if hasPrevCols {
 		if serverID == "" {
-			rows, err = s.db.QueryContext(
+			rows, err = rdb.QueryContext(
 				ctx,
 				`SELECT server_id, tool_name, pin_hash, schema_snapshot, prev_pin_hash, prev_schema_snapshot, status, first_seen_at, updated_at
 				 FROM tool_pins
 				 ORDER BY server_id ASC, tool_name ASC`,
 			)
 		} else {
-			rows, err = s.db.QueryContext(
+			rows, err = rdb.QueryContext(
 				ctx,
 				`SELECT server_id, tool_name, pin_hash, schema_snapshot, prev_pin_hash, prev_schema_snapshot, status, first_seen_at, updated_at
 				 FROM tool_pins
@@ -614,14 +750,14 @@ func (s *Store) ListToolPins(ctx context.Context, serverID string) ([]ToolPin, e
 		}
 	} else {
 		if serverID == "" {
-			rows, err = s.db.QueryContext(
+			rows, err = rdb.QueryContext(
 				ctx,
 				`SELECT server_id, tool_name, pin_hash, schema_snapshot, status, first_seen_at, updated_at
 				 FROM tool_pins
 				 ORDER BY server_id ASC, tool_name ASC`,
 			)
 		} else {
-			rows, err = s.db.QueryContext(
+			rows, err = rdb.QueryContext(
 				ctx,
 				`SELECT server_id, tool_name, pin_hash, schema_snapshot, status, first_seen_at, updated_at
 				 FROM tool_pins
@@ -700,7 +836,7 @@ func migrateToolPinsTable(db *sql.DB) error {
 }
 
 func (s *Store) toolPinsHasPrevColumns(ctx context.Context) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, "PRAGMA table_info(tool_pins);")
+	rows, err := s.readDB().QueryContext(ctx, "PRAGMA table_info(tool_pins);")
 	if err != nil {
 		return false, fmt.Errorf("store: inspect tool_pins columns: %w", err)
 	}
@@ -913,7 +1049,8 @@ func (s *Store) ConsumeScopedLease(ctx context.Context, sessionID, serverID, too
 // FindActiveLeasesForTool returns active candidate leases matching (sessionID, serverID, toolName)
 // at nowMs and currentTaintEpoch, ordered deterministically by created_at ASC, lease_id ASC.
 func (s *Store) FindActiveLeasesForTool(ctx context.Context, sessionID, serverID, toolName string, nowMs int64, currentTaintEpoch int64) ([]ScopedLease, error) {
-	if s == nil || s.db == nil {
+	rdb := s.readDB()
+	if rdb == nil {
 		return nil, errors.New("store: nil store")
 	}
 	if ctx == nil {
@@ -929,7 +1066,7 @@ func (s *Store) FindActiveLeasesForTool(ctx context.Context, sessionID, serverID
 		nowMs = time.Now().UnixMilli()
 	}
 
-	rows, err := s.db.QueryContext(
+	rows, err := rdb.QueryContext(
 		ctx,
 		`SELECT lease_id, session_id, server_id, tool_name, arg_scope_hash,
 		        scope_desc_json, taint_epoch_at_issue, remaining_calls, expires_at, created_at
@@ -1000,6 +1137,37 @@ func (s *Store) RevokeSessionLeases(ctx context.Context, sessionID string) (int,
 	return int(affected), nil
 }
 
+// RevokeAllActiveLeases atomically sets remaining_calls = 0 for all active leases
+// across all sessions in a single UPDATE statement inside an immediate transaction.
+func (s *Store) RevokeAllActiveLeases(ctx context.Context) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("store: nil store")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var affected int64
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(
+			ctx,
+			`UPDATE scoped_leases SET remaining_calls = 0 WHERE remaining_calls > 0`,
+		)
+		if err != nil {
+			return fmt.Errorf("store: revoke all active leases: %w", err)
+		}
+		affected, err = res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("store: revoke all rows affected: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int(affected), nil
+}
+
 // CleanupExpiredLeases deletes leases that have expired (expires_at <= nowMs) or are exhausted (remaining_calls <= 0).
 func (s *Store) CleanupExpiredLeases(ctx context.Context, nowMs int64) (int, error) {
 	if s == nil || s.db == nil {
@@ -1036,7 +1204,8 @@ func (s *Store) CleanupExpiredLeases(ctx context.Context, nowMs int64) (int, err
 
 // ListScopedLeases returns persisted scoped leases filtered by sessionID (or all sessions if empty).
 func (s *Store) ListScopedLeases(ctx context.Context, sessionID string) ([]ScopedLease, error) {
-	if s == nil || s.db == nil {
+	rdb := s.readDB()
+	if rdb == nil {
 		return nil, errors.New("store: nil store")
 	}
 	if ctx == nil {
@@ -1049,7 +1218,7 @@ func (s *Store) ListScopedLeases(ctx context.Context, sessionID string) ([]Scope
 		err  error
 	)
 	if sessionID == "" {
-		rows, err = s.db.QueryContext(
+		rows, err = rdb.QueryContext(
 			ctx,
 			`SELECT lease_id, session_id, server_id, tool_name, arg_scope_hash,
 			        scope_desc_json, taint_epoch_at_issue, remaining_calls, expires_at, created_at
@@ -1057,7 +1226,7 @@ func (s *Store) ListScopedLeases(ctx context.Context, sessionID string) ([]Scope
 			 ORDER BY created_at ASC, lease_id ASC`,
 		)
 	} else {
-		rows, err = s.db.QueryContext(
+		rows, err = rdb.QueryContext(
 			ctx,
 			`SELECT lease_id, session_id, server_id, tool_name, arg_scope_hash,
 			        scope_desc_json, taint_epoch_at_issue, remaining_calls, expires_at, created_at
