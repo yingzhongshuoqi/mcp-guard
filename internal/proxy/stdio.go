@@ -132,7 +132,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 	sessionKey := opts.SessionKey
 	if sessionKey == "" {
-		sessionKey, _ = protocol.GetenvCompat("WARDCAGE_SESSION_KEY", "MCP_GUARD_SESSION_KEY")
+		sessionKey = os.Getenv("WARDCAGE_SESSION_KEY")
 	}
 	srv := cfg.Servers[opts.ServerID]
 	pinServerID := opts.ServerID

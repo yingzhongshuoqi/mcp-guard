@@ -1300,7 +1300,7 @@ func TestM2_Acceptance_TC15_Docker(t *testing.T) {
 			t.Skipf("docker daemon runs %q containers; hardened Layer 3 live test requires a Linux container engine", osType)
 		}
 
-		rawImage, _ := protocol.GetenvCompat("WARDCAGE_TEST_DOCKER_IMAGE", "MCP_GUARD_TEST_DOCKER_IMAGE")
+		rawImage := os.Getenv("WARDCAGE_TEST_DOCKER_IMAGE")
 		image := strings.TrimSpace(rawImage)
 		if image == "" {
 			image = dockersandbox.DefaultImage

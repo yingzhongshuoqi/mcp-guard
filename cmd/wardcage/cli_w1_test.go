@@ -90,9 +90,7 @@ func TestWave1UX01_AutoConfigDiscoveryPriorityAndStderrClean(t *testing.T) {
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 
 	origWD, err := os.Getwd()
 	if err != nil {
@@ -199,7 +197,6 @@ func TestWave1UX01_AutoConfigDiscoveryPriorityAndStderrClean(t *testing.T) {
 func TestWave1UX02AndSEC02_WrapPassthroughEnvAndClassifier(t *testing.T) {
 	stateDir := t.TempDir()
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("MCP_HELPER_MODE", "w1_env_echo")
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
 	t.Setenv("NPM_CONFIG_CACHE", "/tmp/npm-cache-w1")
@@ -324,7 +321,6 @@ func TestWave1UX01AndSEC01_SEC02_ProxyCommandEndToEnd(t *testing.T) {
 	t.Setenv("HOME", workDir)
 	t.Setenv("USERPROFILE", workDir)
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 
 	origWD, err := os.Getwd()
 	if err != nil {
@@ -475,9 +471,7 @@ func TestWave1UX06_InitBinaryPathAndDoubleClickDiscovery(t *testing.T) {
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 
 	origWD, err := os.Getwd()
 	if err != nil {

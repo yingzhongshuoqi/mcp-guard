@@ -672,8 +672,8 @@ func quoteHookShellArg(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
 
-// IsWardCageHookCommand reports whether command invokes `wardcage hook <targetClient>`
-// (or legacy `mcp-guard hook <targetClient>`), optionally matching eventName.
+// IsWardCageHookCommand reports whether command invokes `wardcage hook <targetClient>`,
+// optionally matching eventName.
 func IsWardCageHookCommand(command, targetClient, eventName string) bool {
 	tokens := splitHookCommandTokens(command)
 	if len(tokens) < 3 {
@@ -681,7 +681,7 @@ func IsWardCageHookCommand(command, targetClient, eventName string) bool {
 	}
 	normalizedExe := strings.ReplaceAll(strings.TrimSpace(tokens[0]), `\`, "/")
 	base := strings.ToLower(path.Base(normalizedExe))
-	if base != "wardcage" && base != "wardcage.exe" && base != "mcp-guard" && base != "mcp-guard.exe" {
+	if base != "wardcage" && base != "wardcage.exe" {
 		return false
 	}
 	if tokens[1] != "hook" {

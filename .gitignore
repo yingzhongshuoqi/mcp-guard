@@ -1,8 +1,6 @@
 # Compiled binaries & build outputs
 /wardcage
 /wardcage.exe
-/mcp-guard
-/mcp-guard.exe
 /bin/
 /dist/
 
@@ -13,7 +11,6 @@ coverage.*
 
 # Local runtime state
 .wardcage/
-.mcp-guard/
 
 # IDE & OS temp files
 .DS_Store

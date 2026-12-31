@@ -339,9 +339,7 @@
   <script>
     (function () {
       var LANG_STORAGE_KEY = "wardcage_lang";
-      var LEGACY_LANG_STORAGE_KEY = "mcp_guard_lang";
       var NOTIFY_STORAGE_KEY = "wardcage_notify";
-      var LEGACY_NOTIFY_STORAGE_KEY = "mcp_guard_notify";
       var I18N = /*I18N_START*/{
         "en": {
           "pageTitle": "WardCage Control Plane",
@@ -571,11 +569,6 @@
           if (saved === "zh" || saved === "en") {
             return saved;
           }
-          var legacy = window.localStorage.getItem(LEGACY_LANG_STORAGE_KEY);
-          if (legacy === "zh" || legacy === "en") {
-            window.localStorage.setItem(LANG_STORAGE_KEY, legacy);
-            return legacy;
-          }
         } catch (e) {}
         var navLang = "";
         try {
@@ -589,11 +582,6 @@
           var saved = window.localStorage.getItem(NOTIFY_STORAGE_KEY);
           if (saved === "1" || saved === "0") {
             return saved === "1";
-          }
-          var legacy = window.localStorage.getItem(LEGACY_NOTIFY_STORAGE_KEY);
-          if (legacy === "1" || legacy === "0") {
-            window.localStorage.setItem(NOTIFY_STORAGE_KEY, legacy);
-            return legacy === "1";
           }
           return false;
         } catch (e) {

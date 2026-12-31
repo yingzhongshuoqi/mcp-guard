@@ -10,12 +10,10 @@ import (
 	"strings"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
-	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 const (
-	EnvStateDir       = "WARDCAGE_STATE_DIR"
-	LegacyEnvStateDir = "MCP_GUARD_STATE_DIR"
+	EnvStateDir = "WARDCAGE_STATE_DIR"
 
 	OpPing               = "ping"
 	OpRegisterPIDTree    = "register_pid_tree"
@@ -324,13 +322,13 @@ type Listener interface {
 
 // ResolveStateDir resolves the runtime state directory in priority order:
 // 1. explicit override
-// 2. WARDCAGE_STATE_DIR environment variable (falling back to MCP_GUARD_STATE_DIR)
-// 3. ~/.wardcage (or existing ~/.mcp-guard fallback via config.ResolveStateDir)
+// 2. WARDCAGE_STATE_DIR environment variable
+// 3. ~/.wardcage via config.ResolveStateDir
 func ResolveStateDir(override string) (string, error) {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
 		return filepath.Clean(trimmed), nil
 	}
-	if envDir, _ := protocol.GetenvCompat(EnvStateDir, LegacyEnvStateDir); strings.TrimSpace(envDir) != "" {
+	if envDir, ok := os.LookupEnv(EnvStateDir); ok && strings.TrimSpace(envDir) != "" {
 		return filepath.Clean(envDir), nil
 	}
 	return config.ResolveStateDir("")

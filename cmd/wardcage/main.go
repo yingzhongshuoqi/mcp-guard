@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -38,7 +37,7 @@ import (
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
-var version = "0.4.0"
+var version = "0.5.0"
 
 // Injectable hooks for Windows Explorer double-click UX (overridden only in unit tests).
 var (
@@ -51,11 +50,7 @@ var (
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	argv0 := ""
-	if len(os.Args) > 0 {
-		argv0 = os.Args[0]
-	}
-	os.Exit(runWithArgv0(ctx, argv0, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	os.Exit(runWithContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -65,31 +60,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return runWithArgv0(ctx, "wardcage", args, stdin, stdout, stderr)
-}
-
-func isLegacyArgv0(argv0 string) bool {
-	trimmed := strings.TrimSpace(argv0)
-	if trimmed == "" {
-		return false
-	}
-	base := path.Base(strings.ReplaceAll(trimmed, `\`, "/"))
-	base = strings.TrimSuffix(strings.ToLower(base), ".exe")
-	return base == "mcp-guard"
-}
-
-func resolveArgv0WarningLang(args []string) i18n.Lang {
-	langFlag, _, err := extractLeadingLangFlag(args)
-	if err == nil && strings.TrimSpace(langFlag) != "" {
-		if lang, lerr := i18n.Resolve(langFlag); lerr == nil {
-			return lang
-		}
-	}
-	lang, _ := i18n.Resolve("")
-	return lang
-}
-
-func runWithArgv0(ctx context.Context, argv0 string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -111,15 +81,6 @@ func runWithArgv0(ctx context.Context, argv0 string, args []string, stdin io.Rea
 		return 0
 	}
 
-	if isLegacyArgv0(argv0) {
-		warnLang := resolveArgv0WarningLang(args)
-		if warnLang == i18n.ZH {
-			fmt.Fprintln(stderr, `[wardcage] 提示：二进制别名 "mcp-guard" 已弃用，将在两个次版本后移除；请尽快改用 "wardcage"。`)
-		} else {
-			fmt.Fprintln(stderr, `[wardcage] deprecation warning: "mcp-guard" alias is deprecated and will be removed in 2 minor versions; please switch to "wardcage".`)
-		}
-	}
-
 	if len(args) == 0 {
 		lang, _ := i18n.Resolve("")
 		if detectExplorerDoubleClickFn() {
@@ -133,11 +94,6 @@ func runWithArgv0(ctx context.Context, argv0 string, args []string, stdin io.Rea
 	if langErr != nil {
 		fmt.Fprintf(stderr, "wardcage: %v\n", langErr)
 		return 2
-	}
-	if strings.TrimSpace(globalLangFlag) == "" {
-		if _, usedLegacyLang := protocol.GetenvCompat(i18n.EnvLang, i18n.LegacyEnvLang); usedLegacyLang {
-			fmt.Fprintln(stderr, "[wardcage] deprecation warning: MCP_GUARD_LANG is deprecated; please switch to WARDCAGE_LANG.")
-		}
 	}
 	lang, err := i18n.Resolve(globalLangFlag)
 	if err != nil {
@@ -650,8 +606,7 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
@@ -663,7 +618,7 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if visited["listen"] {
 		cfg.Daemon.Listen = listenFlag
 	}
-	if err := applyDaemonEnvOverrides(cfg, visited["listen"], tracker); err != nil {
+	if err := applyDaemonEnvOverrides(cfg, visited["listen"]); err != nil {
 		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
 	}
@@ -677,7 +632,7 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
@@ -812,8 +767,7 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		debug.SetGCPercent(10)
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage wrap: %v\n", err)
 		return 1
@@ -829,14 +783,10 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 
 	if sessionKey == "" {
-		var usedLegacy bool
-		sessionKey, usedLegacy = protocol.GetenvCompat("WARDCAGE_SESSION_KEY", "MCP_GUARD_SESSION_KEY")
-		if usedLegacy {
-			tracker.warnf("[wardcage] deprecation warning: MCP_GUARD_SESSION_KEY is deprecated; please switch to WARDCAGE_SESSION_KEY.\n")
-		}
+		sessionKey = os.Getenv("WARDCAGE_SESSION_KEY")
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage wrap: %v\n", err)
 		return 1
@@ -918,8 +868,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 		return 1
@@ -928,7 +877,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "wardcage proxy: loaded config %s\n", resolvedCfgPath)
 	}
 
-	if err := applyDaemonEnvOverrides(cfg, visited["listen"], tracker); err != nil {
+	if err := applyDaemonEnvOverrides(cfg, visited["listen"]); err != nil {
 		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 		return 1
 	}
@@ -953,7 +902,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		effectiveStrict = false
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 		return 1
@@ -1145,14 +1094,13 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage ui: %v\n", err)
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage ui: %v\n", err)
 		return 1
@@ -1213,14 +1161,13 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage kill: %v\n", err)
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage kill: %v\n", err)
 		return 1
@@ -1303,14 +1250,13 @@ func runTrust(ctx context.Context, args []string, defaultLangFlag string, stdout
 	serverID := strings.TrimSpace(allPositional[0])
 	toolName = strings.TrimSpace(toolName)
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
 		return 1
@@ -1662,15 +1608,15 @@ Run "wardcage audit <subcommand> --help" for subcommand flags.
 `)
 }
 
-func resolveAuditDBPath(dbFlag, stateDirFlag, configPath string, tracker *compatNoticeTracker) (string, error) {
+func resolveAuditDBPath(dbFlag, stateDirFlag, configPath string) (string, error) {
 	if strings.TrimSpace(dbFlag) != "" {
 		return filepath.Clean(dbFlag), nil
 	}
-	cfg, _, err := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		return "", err
 	}
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -1707,8 +1653,7 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	jsonlPath = filepath.Clean(jsonlPath)
 
-	tracker := newCompatNoticeTracker(stderr)
-	dbPath, err := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath, tracker)
+	dbPath, err := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: %v\n", err)
 		return 1
@@ -1822,7 +1767,6 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
 	var (
 		res store.AuditVerifyResult
 		err error
@@ -1836,7 +1780,7 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 		defer func() { _ = f.Close() }()
 		res, err = store.VerifyAuditJSONL(f)
 	} else {
-		dbPath, derr := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath, tracker)
+		dbPath, derr := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath)
 		if derr != nil {
 			fmt.Fprintf(stderr, "wardcage audit verify: %v\n", derr)
 			return 1
@@ -2094,52 +2038,7 @@ func formatUsage(header string, fs *flag.FlagSet) string {
 	return buf.String()
 }
 
-type compatNoticeTracker struct {
-	stderr           io.Writer
-	emittedStateHint bool
-	emittedStateEnv  bool
-}
-
-func newCompatNoticeTracker(stderr io.Writer) *compatNoticeTracker {
-	if stderr == nil {
-		stderr = io.Discard
-	}
-	return &compatNoticeTracker{stderr: stderr}
-}
-
-func (t *compatNoticeTracker) warnf(format string, args ...any) {
-	if t == nil || t.stderr == nil {
-		return
-	}
-	fmt.Fprintf(t.stderr, format, args...)
-}
-
-func (t *compatNoticeTracker) resolveStateDir(override string) (string, error) {
-	if strings.TrimSpace(override) != "" {
-		return config.ResolveStateDir(override)
-	}
-	if t != nil && !t.emittedStateEnv {
-		if _, usedLegacyEnv := protocol.GetenvCompat(config.EnvStateDir, config.LegacyEnvStateDir); usedLegacyEnv {
-			t.emittedStateEnv = true
-			t.warnf("[wardcage] deprecation warning: MCP_GUARD_STATE_DIR is deprecated; please switch to WARDCAGE_STATE_DIR.\n")
-		}
-	}
-	dir, usedLegacyDir, hint, err := config.ResolveStateDirWithCompat("")
-	if err != nil {
-		return "", err
-	}
-	if t != nil && usedLegacyDir && hint != "" && !t.emittedStateHint {
-		t.emittedStateHint = true
-		t.warnf("%s\n", hint)
-	}
-	return dir, nil
-}
-
 func loadConfigOrDefault(configPath, stateDirFlag string) (*config.Config, string, error) {
-	return loadConfigOrDefaultWithTracker(configPath, stateDirFlag, nil)
-}
-
-func loadConfigOrDefaultWithTracker(configPath, stateDirFlag string, tracker *compatNoticeTracker) (*config.Config, string, error) {
 	if trimmed := strings.TrimSpace(configPath); trimmed != "" {
 		cfg, err := config.Load(trimmed)
 		if err != nil {
@@ -2148,10 +2047,7 @@ func loadConfigOrDefaultWithTracker(configPath, stateDirFlag string, tracker *co
 		return cfg, trimmed, nil
 	}
 
-	if envCfg, usedLegacyEnv := protocol.GetenvCompat("WARDCAGE_CONFIG", "MCP_GUARD_CONFIG"); strings.TrimSpace(envCfg) != "" {
-		if usedLegacyEnv {
-			tracker.warnf("[wardcage] deprecation warning: MCP_GUARD_CONFIG is deprecated; please switch to WARDCAGE_CONFIG.\n")
-		}
+	if envCfg := strings.TrimSpace(os.Getenv("WARDCAGE_CONFIG")); envCfg != "" {
 		cfg, err := config.Load(envCfg)
 		if err != nil {
 			return nil, "", err
@@ -2159,30 +2055,17 @@ func loadConfigOrDefaultWithTracker(configPath, stateDirFlag string, tracker *co
 		return cfg, envCfg, nil
 	}
 
-	cwdCandidates := []struct {
-		path   string
-		legacy bool
-		hint   string
-	}{
-		{path: "wardcage.yaml", legacy: false},
-		{path: ".wardcage.yaml", legacy: false},
-		{path: "mcp-guard.yaml", legacy: true, hint: "wardcage.yaml"},
-		{path: ".mcp-guard.yaml", legacy: true, hint: ".wardcage.yaml"},
-	}
-	for _, cand := range cwdCandidates {
-		if fi, err := os.Stat(cand.path); err == nil && fi.Mode().IsRegular() {
-			if cand.legacy {
-				tracker.warnf("[wardcage] deprecation warning: legacy config file %q detected; please rename to %s.\n", cand.path, cand.hint)
-			}
-			cfg, err := config.Load(cand.path)
+	for _, cand := range []string{"wardcage.yaml", ".wardcage.yaml"} {
+		if fi, err := os.Stat(cand); err == nil && fi.Mode().IsRegular() {
+			cfg, err := config.Load(cand)
 			if err != nil {
 				return nil, "", err
 			}
-			return cfg, cand.path, nil
+			return cfg, cand, nil
 		}
 	}
 
-	if resolvedStateDir, err := tracker.resolveStateDir(stateDirFlag); err == nil && strings.TrimSpace(resolvedStateDir) != "" {
+	if resolvedStateDir, err := config.ResolveStateDir(stateDirFlag); err == nil && strings.TrimSpace(resolvedStateDir) != "" {
 		primaryStateCfg := filepath.Join(resolvedStateDir, "wardcage.yaml")
 		if fi, serr := os.Stat(primaryStateCfg); serr == nil && fi.Mode().IsRegular() {
 			cfg, err := config.Load(primaryStateCfg)
@@ -2190,31 +2073,6 @@ func loadConfigOrDefaultWithTracker(configPath, stateDirFlag string, tracker *co
 				return nil, "", err
 			}
 			return cfg, primaryStateCfg, nil
-		}
-
-		legacyStateCfg := filepath.Join(resolvedStateDir, "mcp-guard.yaml")
-		if fi, serr := os.Stat(legacyStateCfg); serr == nil && fi.Mode().IsRegular() {
-			tracker.warnf("[wardcage] deprecation warning: legacy config file %q detected; please rename to wardcage.yaml.\n", legacyStateCfg)
-			cfg, err := config.Load(legacyStateCfg)
-			if err != nil {
-				return nil, "", err
-			}
-			return cfg, legacyStateCfg, nil
-		}
-
-		if home, herr := os.UserHomeDir(); herr == nil {
-			defaultPrimaryDir := filepath.Clean(filepath.Join(home, ".wardcage"))
-			if filepath.Clean(resolvedStateDir) == defaultPrimaryDir {
-				legacyHomeCfg := filepath.Join(home, ".mcp-guard", "mcp-guard.yaml")
-				if fi, serr := os.Stat(legacyHomeCfg); serr == nil && fi.Mode().IsRegular() {
-					tracker.warnf("[wardcage] deprecation warning: legacy config file %q detected; please migrate to %q.\n", legacyHomeCfg, filepath.Join(defaultPrimaryDir, "wardcage.yaml"))
-					cfg, err := config.Load(legacyHomeCfg)
-					if err != nil {
-						return nil, "", err
-					}
-					return cfg, legacyHomeCfg, nil
-				}
-			}
 		}
 
 		managedStateCfg := filepath.Join(resolvedStateDir, "managed.yaml")
@@ -2230,22 +2088,16 @@ func loadConfigOrDefaultWithTracker(configPath, stateDirFlag string, tracker *co
 	return config.DefaultConfig(), "", nil
 }
 
-func applyDaemonEnvOverrides(cfg *config.Config, listenVisited bool, tracker *compatNoticeTracker) error {
+func applyDaemonEnvOverrides(cfg *config.Config, listenVisited bool) error {
 	if cfg == nil {
 		return nil
 	}
 	if !listenVisited {
-		if envAddr, usedLegacy := protocol.GetenvCompat("WARDCAGE_DAEMON_ADDR", "MCP_GUARD_DAEMON_ADDR"); strings.TrimSpace(envAddr) != "" {
-			if usedLegacy {
-				tracker.warnf("[wardcage] deprecation warning: MCP_GUARD_DAEMON_ADDR is deprecated; please switch to WARDCAGE_DAEMON_ADDR.\n")
-			}
-			cfg.Daemon.Listen = strings.TrimSpace(envAddr)
+		if envAddr := strings.TrimSpace(os.Getenv("WARDCAGE_DAEMON_ADDR")); envAddr != "" {
+			cfg.Daemon.Listen = envAddr
 		}
 	}
-	if rawOrigins, usedLegacy := protocol.GetenvCompat("WARDCAGE_ALLOWED_ORIGINS", "MCP_GUARD_ALLOWED_ORIGINS"); strings.TrimSpace(rawOrigins) != "" {
-		if usedLegacy {
-			tracker.warnf("[wardcage] deprecation warning: MCP_GUARD_ALLOWED_ORIGINS is deprecated; please switch to WARDCAGE_ALLOWED_ORIGINS.\n")
-		}
+	if rawOrigins := strings.TrimSpace(os.Getenv("WARDCAGE_ALLOWED_ORIGINS")); rawOrigins != "" {
 		parts := strings.Split(rawOrigins, ",")
 		parsed := make([]string, 0, len(parts))
 		for _, p := range parts {
@@ -2310,17 +2162,13 @@ func mergePassthroughEnvNames(cfg *config.Config, serverID, passEnvFlag string) 
 }
 
 func resolveEffectiveStateDir(flagVal string, cfg *config.Config) (string, error) {
-	return resolveEffectiveStateDirWithTracker(flagVal, cfg, nil)
-}
-
-func resolveEffectiveStateDirWithTracker(flagVal string, cfg *config.Config, tracker *compatNoticeTracker) (string, error) {
 	if strings.TrimSpace(flagVal) != "" {
-		return tracker.resolveStateDir(flagVal)
+		return config.ResolveStateDir(flagVal)
 	}
 	if cfg != nil && strings.TrimSpace(cfg.Daemon.StateDir) != "" {
-		return tracker.resolveStateDir(cfg.Daemon.StateDir)
+		return config.ResolveStateDir(cfg.Daemon.StateDir)
 	}
-	return tracker.resolveStateDir("")
+	return config.ResolveStateDir("")
 }
 
 func openURLInBrowser(rawURL string) error {

@@ -17,9 +17,7 @@ func TestDemo_LangENAndZHFastAndZeroHostTouch(t *testing.T) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 	t.Setenv("WARDCAGE_LANG", "en")
 
 	// Help and invalid argument handling.
@@ -125,9 +123,7 @@ func TestScanCardCLI_RedactedAndMutualExclusion(t *testing.T) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 	t.Setenv("WARDCAGE_LANG", "en")
 
 	wsDir := filepath.Join(homeDir, "alice_secret_ws")

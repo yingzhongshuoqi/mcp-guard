@@ -14,7 +14,6 @@ import (
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
 	"github.com/yingzhongshuoqi/wardcage/internal/initgen"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
-	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 )
 
@@ -195,12 +194,8 @@ func resolveSetupOptions(opts SetupOptions, requireModeAndProfile bool) (resolve
 	switch {
 	case strings.TrimSpace(opts.StateDir) != "":
 		r.stateDir = absCleanPath(opts.StateDir)
-	case func() bool {
-		v, _ := protocol.GetenvCompat(config.EnvStateDir, config.LegacyEnvStateDir)
-		return strings.TrimSpace(v) != ""
-	}():
-		v, _ := protocol.GetenvCompat(config.EnvStateDir, config.LegacyEnvStateDir)
-		r.stateDir = absCleanPath(v)
+	case strings.TrimSpace(os.Getenv(config.EnvStateDir)) != "":
+		r.stateDir = absCleanPath(os.Getenv(config.EnvStateDir))
 	case strings.TrimSpace(opts.HomeDir) != "":
 		r.stateDir = filepath.Join(r.homeDir, ".wardcage")
 	default:

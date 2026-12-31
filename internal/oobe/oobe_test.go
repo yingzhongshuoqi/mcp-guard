@@ -40,7 +40,6 @@ func setupIsolatedOOBEEnv(t *testing.T) (homeDir, stateDir, localAppData, worksp
 	t.Setenv("APPDATA", appData)
 	t.Setenv("LOCALAPPDATA", localAppData)
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	return homeDir, stateDir, localAppData, workspaceDir
 }
 

@@ -621,7 +621,7 @@ func TestDaemonENG03_TopEndpointSchemaAndCounters(t *testing.T) {
 		Config:   cfg,
 		StateDir: stateDir,
 		Store:    st,
-		Version:  "0.4.0-test",
+		Version:  "0.5.0-test",
 	})
 	token := extractTokenFromLaunchURL(t, d.LaunchURL())
 	ctx := context.Background()
@@ -709,7 +709,7 @@ func TestDaemonENG03_TopEndpointSchemaAndCounters(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("/api/v1/top status = %d, want 200", resp.StatusCode)
 	}
-	if top.DaemonPID != os.Getpid() || top.Version != "0.4.0-test" || top.Killed {
+	if top.DaemonPID != os.Getpid() || top.Version != "0.5.0-test" || top.Killed {
 		t.Fatalf("unexpected top identity/state: %+v", top)
 	}
 	if len(top.ActiveTrees) != 1 || top.ActiveTrees[0].PID != 4242 || top.ActiveTrees[0].ServerID != "fs" {

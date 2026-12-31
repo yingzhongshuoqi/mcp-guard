@@ -37,7 +37,6 @@ const (
 	MaxOtelRingBufferBytes     = 8388608 // 8 MiB
 	DefaultServerTimeoutMs     = 5000
 	EnvStateDir                = "WARDCAGE_STATE_DIR"
-	LegacyEnvStateDir          = "MCP_GUARD_STATE_DIR"
 )
 
 type Config struct {
@@ -1260,42 +1259,20 @@ func isValidExtensionID(id string) bool {
 
 // ResolveStateDir resolves the runtime state directory in priority order:
 // 1. explicit override flag
-// 2. WARDCAGE_STATE_DIR environment variable (falling back to MCP_GUARD_STATE_DIR)
-// 3. ~/.wardcage (falling back to existing ~/.mcp-guard directory if ~/.wardcage does not exist)
+// 2. WARDCAGE_STATE_DIR environment variable
+// 3. ~/.wardcage
 func ResolveStateDir(override string) (string, error) {
-	dir, _, _, err := ResolveStateDirWithCompat(override)
-	return dir, err
-}
-
-// ResolveStateDirWithCompat resolves the runtime state directory and reports whether
-// a legacy ~/.mcp-guard directory was used as fallback (along with a bilingual migration hint).
-func ResolveStateDirWithCompat(override string) (dir string, usedLegacyDir bool, migrationHint string, err error) {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
-		return filepath.Clean(trimmed), false, "", nil
+		return filepath.Clean(trimmed), nil
 	}
-	if envDir, _ := protocol.GetenvCompat(EnvStateDir, LegacyEnvStateDir); strings.TrimSpace(envDir) != "" {
-		return filepath.Clean(envDir), false, "", nil
+	if envDir := strings.TrimSpace(os.Getenv(EnvStateDir)); envDir != "" {
+		return filepath.Clean(envDir), nil
 	}
 	home, herr := os.UserHomeDir()
 	if herr != nil {
-		return "", false, "", fmt.Errorf("resolve home directory: %w", herr)
+		return "", fmt.Errorf("resolve home directory: %w", herr)
 	}
-	defaultDir := filepath.Join(home, ".wardcage")
-	if _, serr := os.Stat(defaultDir); serr == nil {
-		return defaultDir, false, "", nil
-	} else if !errors.Is(serr, os.ErrNotExist) {
-		return defaultDir, false, "", nil
-	}
-
-	legacyDir := filepath.Join(home, ".mcp-guard")
-	if info, lerr := os.Stat(legacyDir); lerr == nil && info.IsDir() {
-		hint := fmt.Sprintf(
-			"[wardcage] 迁移提示 / migration hint: 检测到旧版状态目录 %q（%q 尚不存在），正兼容使用旧目录；请停止进程后手动迁移重命名至 %q (legacy state dir %q detected while %q is absent; migrate to %q after stopping processes).",
-			legacyDir, defaultDir, defaultDir, legacyDir, defaultDir, defaultDir,
-		)
-		return legacyDir, true, hint, nil
-	}
-	return defaultDir, false, "", nil
+	return filepath.Join(home, ".wardcage"), nil
 }
 
 // ResolveSQLitePath resolves the SQLite ledger database path.

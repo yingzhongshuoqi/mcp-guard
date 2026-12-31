@@ -66,7 +66,7 @@ func m4BenchIsStrictMode() (strict bool, raceEnabled bool) {
 			}
 		}
 	}
-	strictEnv, _ := protocol.GetenvCompat("WARDCAGE_BENCH_STRICT", "MCP_GUARD_BENCH_STRICT")
+	strictEnv := os.Getenv("WARDCAGE_BENCH_STRICT")
 	switch strings.TrimSpace(strictEnv) {
 	case "1":
 		return true, raceEnabled
@@ -78,7 +78,7 @@ func m4BenchIsStrictMode() (strict bool, raceEnabled bool) {
 }
 
 func m4BenchIsFullLoad() bool {
-	v, _ := protocol.GetenvCompat("WARDCAGE_FULL_LOAD", "MCP_GUARD_FULL_LOAD")
+	v := os.Getenv("WARDCAGE_FULL_LOAD")
 	return strings.TrimSpace(v) == "1"
 }
 

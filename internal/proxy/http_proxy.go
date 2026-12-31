@@ -822,9 +822,6 @@ func (h *HTTPProxyHandler) handleInitialize(
 	if sessionKey == "" {
 		sessionKey = r.Header.Get("X-WardCage-Session-Key")
 	}
-	if sessionKey == "" {
-		sessionKey = r.Header.Get("X-MCP-Guard-Session-Key")
-	}
 
 	var sessionID string
 	if sessionKey != "" {

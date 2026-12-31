@@ -762,7 +762,7 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 	return findings
 }
 
-// IsWrappedWithWardCage reports whether command/args invoke wardcage (or legacy mcp-guard) wrap.
+// IsWrappedWithWardCage reports whether command/args invoke wardcage wrap.
 func IsWrappedWithWardCage(command string, args []string) bool {
 	return isWrappedWithWardCage(command, args)
 }
@@ -770,7 +770,7 @@ func IsWrappedWithWardCage(command string, args []string) bool {
 func isWrappedWithWardCage(command string, args []string) bool {
 	normalized := strings.ReplaceAll(strings.TrimSpace(command), `\`, "/")
 	base := strings.ToLower(path.Base(normalized))
-	if base != "wardcage" && base != "wardcage.exe" && base != "mcp-guard" && base != "mcp-guard.exe" {
+	if base != "wardcage" && base != "wardcage.exe" {
 		return false
 	}
 	for _, a := range args {

@@ -152,8 +152,7 @@ func runPolicySuggest(ctx context.Context, args []string, stdout, stderr io.Writ
 		sinceUnixMs = time.Now().Add(-dur).UnixMilli()
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, _, cfgErr := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, _, cfgErr := loadConfigOrDefault(configPath, stateDirFlag)
 	if cfgErr != nil {
 		fmt.Fprintf(stderr, "wardcage policy suggest: %v\n", cfgErr)
 		if jsonFlag {
@@ -167,7 +166,7 @@ func runPolicySuggest(ctx context.Context, args []string, stdout, stderr io.Writ
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage policy suggest: %v\n", err)
 		if jsonFlag {
@@ -278,8 +277,7 @@ func runPolicyConverge(ctx context.Context, args []string, stdout, stderr io.Wri
 	}
 	_ = nonInteractive
 
-	tracker := newCompatNoticeTracker(stderr)
-	stateDir, err := tracker.resolveStateDir(stateDirFlag)
+	stateDir, err := config.ResolveStateDir(stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage policy converge: %v\n", err)
 		if jsonFlag {
@@ -295,7 +293,7 @@ func runPolicyConverge(ctx context.Context, args []string, stdout, stderr io.Wri
 
 	resolvedCfgPath := strings.TrimSpace(configPath)
 	if resolvedCfgPath == "" {
-		_, foundPath, lerr := loadConfigOrDefaultWithTracker("", stateDir, tracker)
+		_, foundPath, lerr := loadConfigOrDefault("", stateDir)
 		if lerr != nil {
 			fmt.Fprintf(stderr, "wardcage policy converge: %v\n", lerr)
 			if jsonFlag {

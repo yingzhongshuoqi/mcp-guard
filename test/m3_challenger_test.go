@@ -1037,7 +1037,7 @@ func TestM3Challenger_AuditTamperAndFloatDriftBoundaries(t *testing.T) {
 //     internal/dockersandbox, cmd/wardcage (which have OS-specific helpers) or inside *_test.go
 //     applies ConfigureNoWindowCmd / configureNoWindow* / configureDetachedCmd / applyNoWindow
 //     (and specifically verify cmd/wardcage/main.go openURLInBrowser calls configureNoWindowCmd).
-//  2) Zero os.UserHomeDir() / ~/.wardcage / ~/.mcp-guard leaks in *_test.go without isolation.
+//  2) Zero os.UserHomeDir() / ~/.wardcage leaks in *_test.go without isolation.
 func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 	root, err := testutil.FindRepoRoot()
 	if err != nil {
@@ -1130,7 +1130,7 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 			if len(ce.Args) > 0 {
 				if lit, ok := ce.Args[0].(*ast.BasicLit); ok {
 					unq := strings.Trim(lit.Value, `"`)
-					if unq == "HOME" || unq == "USERPROFILE" || unq == "WARDCAGE_STATE_DIR" || unq == "MCP_GUARD_STATE_DIR" {
+					if unq == "HOME" || unq == "USERPROFILE" || unq == "WARDCAGE_STATE_DIR" {
 						hasSetenv = true
 						return false
 					}
@@ -1142,7 +1142,6 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 	}
 
 	dotWardCageDir := "." + "wardcage"
-	dotMCPGuardDir := "." + "mcp-guard"
 	fset := token.NewFileSet()
 	foundOpenURLInBrowser := false
 	openURLHasNoWindow := false
@@ -1206,7 +1205,7 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 						userHomeLines = append(userHomeLines, fset.Position(node.Pos()).Line)
 					}
 				case *ast.BasicLit:
-					if isTestFile && (strings.Contains(node.Value, dotWardCageDir) || strings.Contains(node.Value, dotMCPGuardDir)) {
+					if isTestFile && strings.Contains(node.Value, dotWardCageDir) {
 						dotStateDirLines = append(dotStateDirLines, fset.Position(node.Pos()).Line)
 					}
 				}
@@ -1232,7 +1231,7 @@ func TestM3Challenger_StaticNoWindowAndStateIsolationAudit(t *testing.T) {
 			if isTestFile && len(dotStateDirLines) > 0 {
 				// Allowed when comparing against a fake/temp HOME or testing default string literals in config_test.go.
 				if relSlash != "internal/config/config_test.go" && !fnHasHomeIsolation(fd.Body) {
-					t.Errorf("%s:%v (%s): unisolated %s/%s reference in test", relSlash, dotStateDirLines, fd.Name.Name, dotWardCageDir, dotMCPGuardDir)
+					t.Errorf("%s:%v (%s): unisolated %s reference in test", relSlash, dotStateDirLines, fd.Name.Name, dotWardCageDir)
 				}
 			}
 		}

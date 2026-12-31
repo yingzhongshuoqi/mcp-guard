@@ -750,8 +750,7 @@ func runPolicyPinsExport(ctx context.Context, args []string, stdout, stderr io.W
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, _, cfgErr := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, _, cfgErr := loadConfigOrDefault(configPath, stateDirFlag)
 	if cfgErr != nil {
 		fmt.Fprintf(stderr, "wardcage policy pins export: %v\n", cfgErr)
 		if jsonFlag {
@@ -765,7 +764,7 @@ func runPolicyPinsExport(ctx context.Context, args []string, stdout, stderr io.W
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage policy pins export: %v\n", err)
 		if jsonFlag {
@@ -920,8 +919,7 @@ func runPolicyPinsVerify(ctx context.Context, args []string, stdout, stderr io.W
 		return 1
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, _, cfgErr := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, _, cfgErr := loadConfigOrDefault(configPath, stateDirFlag)
 	if cfgErr != nil {
 		fmt.Fprintf(stderr, "wardcage policy pins verify: %v\n", cfgErr)
 		if jsonFlag {
@@ -935,7 +933,7 @@ func runPolicyPinsVerify(ctx context.Context, args []string, stdout, stderr io.W
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage policy pins verify: %v\n", err)
 		if jsonFlag {

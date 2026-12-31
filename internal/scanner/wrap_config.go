@@ -234,7 +234,7 @@ func WrapConfig(opts WrapConfigOptions) (*ConfigTransformReport, error) {
 	return report, nil
 }
 
-// UnwrapConfig deterministically unwraps wardcage (and legacy mcp-guard) wrapper invocations or restores from backup.
+// UnwrapConfig deterministically unwraps wardcage wrapper invocations or restores from backup.
 func UnwrapConfig(opts UnwrapConfigOptions) (*ConfigTransformReport, error) {
 	targets, err := resolveTransformTargets(opts.Path, opts.Client, opts.HomeDir, opts.LocalAppData, opts.WorkspaceDir)
 	if err != nil {
@@ -924,7 +924,7 @@ func findLatestBackup(filePath, backupDir string) (string, error) {
 		modTime int64
 	}
 
-	suffixes := []string{".wardcage.bak", ".mcp-guard.bak"}
+	suffixes := []string{".wardcage.bak"}
 	var candidates []candidate
 	if backupDir == "" {
 		prefix := filePath + "."

@@ -28,9 +28,7 @@ func TestTop_HelpUsageAndUnreachableDaemon(t *testing.T) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 	t.Setenv("WARDCAGE_LANG", "en")
 
 	for _, helpArgs := range [][]string{{"help", "top"}, {"top", "--help"}} {
@@ -73,9 +71,7 @@ func TestTop_OnceJSONBilingualAndStreamQuit(t *testing.T) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 	t.Setenv("WARDCAGE_LANG", "en")
 
 	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
@@ -186,7 +182,7 @@ func TestTop_OnceJSONBilingualAndStreamQuit(t *testing.T) {
 	defer streamCancel()
 
 	go func() {
-		streamDone <- runWithArgv0(streamCtx, "wardcage", []string{"top", "--state-dir", stateDir, "--interval", "20ms", "--json"}, pr, &streamOut, &streamErr)
+		streamDone <- runWithContext(streamCtx, []string{"top", "--state-dir", stateDir, "--interval", "20ms", "--json"}, pr, &streamOut, &streamErr)
 	}()
 
 	waitLines := time.Now().Add(3 * time.Second)
@@ -228,9 +224,7 @@ func TestRunProxy_MCPAuthTokenFailClosedAndAuth(t *testing.T) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 
 	// 1. Unset env: token fails closed before starting HTTP listener.
 	badCfgPath := filepath.Join(t.TempDir(), "bad_proxy.yaml")

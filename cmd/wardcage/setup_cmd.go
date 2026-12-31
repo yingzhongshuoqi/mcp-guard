@@ -108,20 +108,17 @@ func argsWantJSON(args []string) bool {
 	return false
 }
 
-func resolveSetupStateDir(stateDirFlag, homeDir string, tracker *compatNoticeTracker) (string, error) {
+func resolveSetupStateDir(stateDirFlag, homeDir string) (string, error) {
 	if strings.TrimSpace(stateDirFlag) != "" {
-		return tracker.resolveStateDir(stateDirFlag)
+		return config.ResolveStateDir(stateDirFlag)
 	}
 	if strings.TrimSpace(homeDir) != "" {
 		if envDir, ok := os.LookupEnv(config.EnvStateDir); ok && strings.TrimSpace(envDir) != "" {
-			return tracker.resolveStateDir(envDir)
-		}
-		if envDir, ok := os.LookupEnv(config.LegacyEnvStateDir); ok && strings.TrimSpace(envDir) != "" {
-			return tracker.resolveStateDir("")
+			return config.ResolveStateDir(envDir)
 		}
 		return filepath.Clean(filepath.Join(homeDir, ".wardcage")), nil
 	}
-	return tracker.resolveStateDir("")
+	return config.ResolveStateDir("")
 }
 
 func collectDaemonStatus(ctx context.Context, stateDir string) *agentDaemonStatus {
@@ -348,8 +345,7 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	stateDir, err := resolveSetupStateDir(stateDirFlag, homeDirFlag, tracker)
+	stateDir, err := resolveSetupStateDir(stateDirFlag, homeDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage setup: %v\n", err)
 		if jsonFlag {
@@ -534,8 +530,7 @@ func runRollbackCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	}
 	_ = nonInteractive
 
-	tracker := newCompatNoticeTracker(stderr)
-	stateDir, err := tracker.resolveStateDir(stateDirFlag)
+	stateDir, err := config.ResolveStateDir(stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage rollback: %v\n", err)
 		if jsonFlag {
@@ -703,8 +698,7 @@ func runDisableCommand(ctx context.Context, args []string, stdout, stderr io.Wri
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	stateDir, err := resolveSetupStateDir(stateDirFlag, homeDirFlag, tracker)
+	stateDir, err := resolveSetupStateDir(stateDirFlag, homeDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage disable: %v\n", err)
 		if jsonFlag {

@@ -718,7 +718,6 @@ func TestTransportIsolationAndPermissions(t *testing.T) {
 		t.Setenv("HOME", fakeHome)
 		t.Setenv("USERPROFILE", fakeHome)
 		t.Setenv("WARDCAGE_STATE_DIR", "")
-		t.Setenv("MCP_GUARD_STATE_DIR", "")
 		defaultDir := filepath.Join(fakeHome, ".wardcage")
 		lnDefault, err := Listen(defaultDir)
 		if err != nil {
@@ -1592,7 +1591,7 @@ func TestPhase2B_RuntimeInfoAndLifecycleRPCs(t *testing.T) {
 		PID:         12345,
 		HTTPAddr:    "127.0.0.1:8788",
 		IPCAddr:     `\\.\pipe\wardcage-test`,
-		Version:     "0.4.0",
+		Version:     "0.5.0",
 		IdleTimeout: "15m",
 		StartedAt:   "2026-12-30T15:00:00Z",
 	}

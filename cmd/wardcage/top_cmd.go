@@ -88,14 +88,13 @@ func runTop(ctx context.Context, args []string, defaultLangFlag string, stdin io
 		ctx = context.Background()
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, _, cfgErr := loadConfigOrDefaultWithTracker(configPath, stateDirFlag, tracker)
+	cfg, _, cfgErr := loadConfigOrDefault(configPath, stateDirFlag)
 	if cfgErr != nil {
 		fmt.Fprintf(stderr, "wardcage top: %v\n", cfgErr)
 		return 1
 	}
 
-	stateDir, err := resolveEffectiveStateDirWithTracker(stateDirFlag, cfg, tracker)
+	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage top: %v\n", err)
 		return 1

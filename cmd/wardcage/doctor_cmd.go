@@ -77,7 +77,6 @@ func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 	}
 	_ = nonInteractive
 
-	tracker := newCompatNoticeTracker(stderr)
 	homeDir := strings.TrimSpace(homeDirFlag)
 	if homeDir == "" {
 		if h, herr := os.UserHomeDir(); herr == nil {
@@ -87,7 +86,7 @@ func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 		homeDir = absCleanPathCLI(homeDir)
 	}
 
-	stateDir, err := resolveSetupStateDir(stateDirFlag, homeDirFlag, tracker)
+	stateDir, err := resolveSetupStateDir(stateDirFlag, homeDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage doctor: %v\n", err)
 		if jsonFlag {
@@ -128,7 +127,7 @@ func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 	// Resolve active config for policy_config and audit_ledger checks.
 	// Only fall back to <stateDir>/managed.yaml when no config file was found (cfgErr == nil && resolvedCfgPath == "");
 	// never mask a broken/malformed local or explicit config error.
-	cfg, resolvedCfgPath, cfgErr := loadConfigOrDefaultWithTracker(configPath, stateDir, tracker)
+	cfg, resolvedCfgPath, cfgErr := loadConfigOrDefault(configPath, stateDir)
 	if cfgErr == nil && strings.TrimSpace(configPath) == "" && resolvedCfgPath == "" {
 		managedCand := filepath.Join(stateDir, "managed.yaml")
 		if fi, serr := os.Stat(managedCand); serr == nil && fi.Mode().IsRegular() {

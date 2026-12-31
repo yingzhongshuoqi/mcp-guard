@@ -130,8 +130,7 @@ func runHookCommandWithLang(ctx context.Context, args []string, defaultLangFlag 
 		return 2
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	cfg, resolvedCfgPath, err := loadConfigOrDefaultWithTracker(configPath, "", tracker)
+	cfg, resolvedCfgPath, err := loadConfigOrDefault(configPath, "")
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage hook: %v\n", err)
 		return 1

@@ -42,7 +42,6 @@ func TestDaemonStaticHTMLBilingualToggleAndPersistence(t *testing.T) {
 		`id="btn-lang-toggle"`,
 		`中文 / EN`,
 		`wardcage_lang`,
-		`mcp_guard_lang`,
 		`localStorage.getItem`,
 		`localStorage.setItem`,
 		`navigator.language`,
@@ -67,7 +66,6 @@ func TestDaemonStaticHTMLBilingualToggleAndPersistence(t *testing.T) {
 		// Wave 2 Web Console controls & hooks.
 		`id="btn-notify-toggle"`,
 		`wardcage_notify`,
-		`mcp_guard_notify`,
 		`Notification.requestPermission`,
 		`countdown-badge`,
 		`expires_at_ms`,

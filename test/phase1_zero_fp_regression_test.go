@@ -246,28 +246,27 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatalf("unmarshal scoop json: %v", err)
 		}
-		if doc.Version != "0.4.0" || doc.License != "Apache-2.0" {
+		if doc.Version != "0.5.0" || doc.License != "Apache-2.0" {
 			t.Fatalf("scoop version/license mismatch: %+v", doc)
 		}
 		wantArch := map[string]string{
-			"64bit": "wardcage_v0.4.0_windows_amd64.zip",
-			"arm64": "wardcage_v0.4.0_windows_arm64.zip",
+			"64bit": "wardcage_v0.5.0_windows_amd64.zip",
+			"arm64": "wardcage_v0.5.0_windows_arm64.zip",
 		}
 		for arch, archiveSuffix := range wantArch {
 			entry, ok := doc.Architecture[arch]
 			if !ok {
 				t.Fatalf("scoop missing architecture %q", arch)
 			}
-			if !strings.HasSuffix(entry.URL, "/v0.4.0/"+archiveSuffix) {
-				t.Fatalf("scoop %s url = %q, want suffix %q", arch, entry.URL, "/v0.4.0/"+archiveSuffix)
+			if !strings.HasSuffix(entry.URL, "/v0.5.0/"+archiveSuffix) {
+				t.Fatalf("scoop %s url = %q, want suffix %q", arch, entry.URL, "/v0.5.0/"+archiveSuffix)
 			}
 			if !hex64Re.MatchString(entry.Hash) {
 				t.Fatalf("scoop %s hash invalid: %q", arch, entry.Hash)
 			}
-			if len(entry.Bin) != 2 ||
-				len(entry.Bin[0]) != 2 || entry.Bin[0][0] != "wardcage.exe" || entry.Bin[0][1] != "wardcage" ||
-				len(entry.Bin[1]) != 2 || entry.Bin[1][0] != "wardcage.exe" || entry.Bin[1][1] != "mcp-guard" {
-				t.Fatalf("scoop %s bin mismatch (must map wardcage.exe -> wardcage and mcp-guard): %+v", arch, entry.Bin)
+			if len(entry.Bin) != 1 ||
+				len(entry.Bin[0]) != 2 || entry.Bin[0][0] != "wardcage.exe" || entry.Bin[0][1] != "wardcage" {
+				t.Fatalf("scoop %s bin mismatch (must map only wardcage.exe -> wardcage): %+v", arch, entry.Bin)
 			}
 			autoEntry, ok := doc.Autoupdate.Architecture[arch]
 			if !ok || !strings.Contains(autoEntry.URL, "v$version/") || !strings.HasSuffix(autoEntry.URL, ".zip") {
@@ -286,18 +285,21 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		}
 		txt := string(raw)
 		for _, want := range []string{
-			`version "0.4.0"`,
+			`version "0.5.0"`,
 			`license "Apache-2.0"`,
-			`wardcage_v0.4.0_darwin_arm64.tar.gz`,
-			`wardcage_v0.4.0_darwin_amd64.tar.gz`,
-			`wardcage_v0.4.0_linux_arm64.tar.gz`,
-			`wardcage_v0.4.0_linux_amd64.tar.gz`,
+			`wardcage_v0.5.0_darwin_arm64.tar.gz`,
+			`wardcage_v0.5.0_darwin_amd64.tar.gz`,
+			`wardcage_v0.5.0_linux_arm64.tar.gz`,
+			`wardcage_v0.5.0_linux_amd64.tar.gz`,
 			`bin.install "wardcage"`,
-			`bin.install_symlink "wardcage" => "mcp-guard"`,
 		} {
 			if !strings.Contains(txt, want) {
 				t.Fatalf("homebrew formula missing %q", want)
 			}
+		}
+		legacyBrand := "mcp-" + "guard"
+		if strings.Contains(strings.ToLower(txt), legacyBrand) {
+			t.Fatalf("homebrew formula must not contain legacy %s symlink", legacyBrand)
 		}
 	})
 
@@ -314,7 +316,7 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err := yaml.Unmarshal(verRaw, &verManifest); err != nil {
 			t.Fatalf("unmarshal winget version yaml: %v", err)
 		}
-		if verManifest.PackageVersion != "0.4.0" || verManifest.ManifestType != "version" {
+		if verManifest.PackageVersion != "0.5.0" || verManifest.ManifestType != "version" {
 			t.Fatalf("winget version manifest mismatch: %+v", verManifest)
 		}
 
@@ -330,7 +332,7 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err := yaml.Unmarshal(localeRaw, &localeManifest); err != nil {
 			t.Fatalf("unmarshal winget locale yaml: %v", err)
 		}
-		if localeManifest.PackageVersion != "0.4.0" || localeManifest.License != "Apache-2.0" || !strings.HasSuffix(localeManifest.ReleaseNotesUrl, "/v0.4.0") {
+		if localeManifest.PackageVersion != "0.5.0" || localeManifest.License != "Apache-2.0" || !strings.HasSuffix(localeManifest.ReleaseNotesUrl, "/v0.5.0") {
 			t.Fatalf("winget locale manifest mismatch: %+v", localeManifest)
 		}
 
@@ -350,8 +352,8 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err := yaml.Unmarshal(instRaw, &instManifest); err != nil {
 			t.Fatalf("unmarshal winget installer yaml: %v", err)
 		}
-		if instManifest.PackageVersion != "0.4.0" {
-			t.Fatalf("winget installer PackageVersion = %q, want 0.4.0", instManifest.PackageVersion)
+		if instManifest.PackageVersion != "0.5.0" {
+			t.Fatalf("winget installer PackageVersion = %q, want 0.5.0", instManifest.PackageVersion)
 		}
 		parsedDate, derr := time.Parse("2006-01-02", instManifest.ReleaseDate)
 		if derr != nil || parsedDate.Year() < 2025 || parsedDate.Year() > 2027 {
@@ -363,7 +365,7 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 			if !hex64Re.MatchString(inst.InstallerSha256) {
 				t.Fatalf("winget %s sha256 invalid: %q", inst.Architecture, inst.InstallerSha256)
 			}
-			if !strings.Contains(inst.InstallerUrl, "/v0.4.0/wardcage_v0.4.0_windows_") || !strings.HasSuffix(inst.InstallerUrl, ".exe") {
+			if !strings.Contains(inst.InstallerUrl, "/v0.5.0/wardcage_v0.5.0_windows_") || !strings.HasSuffix(inst.InstallerUrl, ".exe") {
 				t.Fatalf("winget %s InstallerUrl mismatch: %q", inst.Architecture, inst.InstallerUrl)
 			}
 		}
@@ -385,8 +387,85 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		if err := json.Unmarshal(raw, &p); err != nil {
 			t.Fatalf("unmarshal plugin.json: %v", err)
 		}
-		if p.Name != "wardcage" || p.Version != "0.4.0" || p.License != "Apache-2.0" {
+		if p.Name != "wardcage" || p.Version != "0.5.0" || p.License != "Apache-2.0" {
 			t.Fatalf("plugin.json mismatch: %+v", p)
+		}
+		if !strings.Contains(string(raw), "wardcage hook ") {
+			t.Fatalf(".claude-plugin/plugin.json missing wardcage hook command")
+		}
+	})
+
+	t.Run("SecurityMD", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join(root, "SECURITY.md"))
+		if err != nil {
+			t.Fatalf("read SECURITY.md: %v", err)
+		}
+		txt := string(raw)
+		for _, want := range []string{
+			"Privacy and Zero-Telemetry",
+			"No default outbound connections",
+			"yingzhongshuoqi/wardcage/security/advisories/new",
+			"0.5.x",
+			"0.4.x",
+		} {
+			if !strings.Contains(txt, want) {
+				t.Fatalf("SECURITY.md missing %q", want)
+			}
+		}
+		legacyBrand := "mcp-" + "guard"
+		if strings.Contains(strings.ToLower(txt), legacyBrand) {
+			t.Fatalf("SECURITY.md must not contain legacy %s references", legacyBrand)
+		}
+	})
+
+	t.Run("GoReleaser", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join(root, ".goreleaser.yaml"))
+		if err != nil {
+			t.Fatalf("read .goreleaser.yaml: %v", err)
+		}
+		var doc struct {
+			Version     int    `yaml:"version"`
+			ProjectName string `yaml:"project_name"`
+			Builds      []struct {
+				ID     string `yaml:"id"`
+				Main   string `yaml:"main"`
+				Binary string `yaml:"binary"`
+			} `yaml:"builds"`
+			SBOMs any `yaml:"sboms"`
+		}
+		if err := yaml.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal .goreleaser.yaml: %v", err)
+		}
+		if doc.Version != 2 || doc.ProjectName != "wardcage" {
+			t.Fatalf("unexpected goreleaser header: version=%d project_name=%q", doc.Version, doc.ProjectName)
+		}
+		if len(doc.Builds) == 0 || doc.Builds[0].Main != "./cmd/wardcage" || doc.Builds[0].Binary != "wardcage" {
+			t.Fatalf("unexpected goreleaser builds: %+v", doc.Builds)
+		}
+		if doc.SBOMs != nil || strings.Contains(strings.ToLower(string(raw)), "syft") {
+			t.Fatalf(".goreleaser.yaml must NOT configure unconfigured syft/sboms step")
+		}
+		legacyBrand := "mcp-" + "guard"
+		if strings.Contains(strings.ToLower(string(raw)), legacyBrand) {
+			t.Fatalf(".goreleaser.yaml must not contain legacy %s references", legacyBrand)
+		}
+	})
+
+	t.Run("ReleaseWorkflow", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
+		if err != nil {
+			t.Fatalf("read .github/workflows/release.yml: %v", err)
+		}
+		txt := string(raw)
+		for _, want := range []string{
+			"id-token: write",
+			"attestations: write",
+			"actions/attest-build-provenance@v2",
+			"subject-checksums: ./dist/SHA256SUMS.txt",
+		} {
+			if !strings.Contains(txt, want) {
+				t.Fatalf(".github/workflows/release.yml missing %q", want)
+			}
 		}
 	})
 
@@ -401,13 +480,10 @@ func TestPhase1_ReleaseManifestsAndCLILang(t *testing.T) {
 		t.Setenv("WARDCAGE_STATE_DIR", filepath.Join(homeDir, ".wardcage"))
 		t.Setenv("WARDCAGE_CONFIG", "")
 		t.Setenv("WARDCAGE_LANG", "")
-		t.Setenv("MCP_GUARD_STATE_DIR", "")
-		t.Setenv("MCP_GUARD_CONFIG", "")
-		t.Setenv("MCP_GUARD_LANG", "")
 
 		code, out, errOut := runPhase1Binary(t, binPath, workDir, "", nil, "--version")
-		if code != 0 || !strings.Contains(out, "0.4.0") {
-			t.Fatalf("--version expected exit 0 and 0.4.0, got code=%d out=%q err=%q", code, out, errOut)
+		if code != 0 || !strings.Contains(out, "0.5.0") {
+			t.Fatalf("--version expected exit 0 and 0.5.0, got code=%d out=%q err=%q", code, out, errOut)
 		}
 
 		cfgPath := testutil.WriteYAMLConfig(t, fmt.Sprintf(`version: 1

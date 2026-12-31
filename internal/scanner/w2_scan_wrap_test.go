@@ -219,7 +219,7 @@ args = ["-y", "@modelcontextprotocol/server-sqlite", "/tmp/app.db"]
 
 	// Verify full plaintext secrets never leak in formatted outputs.
 	term := FormatReportTerminal(report)
-	sarifBytes, err := FormatReportSARIF(report, "0.4.0")
+	sarifBytes, err := FormatReportSARIF(report, "0.5.0")
 	if err != nil {
 		t.Fatalf("FormatReportSARIF: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestW2Scan_LethalTrifectaAndSARIF(t *testing.T) {
 	}
 
 	// Validate OASIS SARIF 2.1.0 JSON output.
-	sarifRaw, err := FormatReportSARIF(rep, "0.4.0")
+	sarifRaw, err := FormatReportSARIF(rep, "0.5.0")
 	if err != nil {
 		t.Fatalf("FormatReportSARIF: %v", err)
 	}

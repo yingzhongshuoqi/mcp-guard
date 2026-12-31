@@ -704,9 +704,7 @@ func TestPhase3BChallenger_AuthSSRFTraceBundleAndGTM(t *testing.T) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 	t.Setenv("WARDCAGE_STATE_DIR", filepath.Join(homeDir, ".wardcage"))
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 	t.Setenv("WARDCAGE_LANG", "en")
 
 	// Pre-seed realistic files in isolated homeDir and assert demo --fast leaves them completely untouched.

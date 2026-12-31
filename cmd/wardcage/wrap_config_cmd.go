@@ -317,11 +317,11 @@ func runScanCommandWithLang(args []string, defaultLangFlag string, stdout, stder
 	return exitCode
 }
 
-func resolveWrapConfigPathLock(configPath, stateDirFlag, homeDir string, tracker *compatNoticeTracker) string {
+func resolveWrapConfigPathLock(configPath, stateDirFlag, homeDir string) string {
 	if strings.TrimSpace(configPath) != "" {
 		return scanner.ResolveWrapConfigPath(configPath)
 	}
-	if _, foundPath, err := loadConfigOrDefaultWithTracker("", stateDirFlag, tracker); err == nil && strings.TrimSpace(foundPath) != "" {
+	if _, foundPath, err := loadConfigOrDefault("", stateDirFlag); err == nil && strings.TrimSpace(foundPath) != "" {
 		return scanner.ResolveWrapConfigPath(foundPath)
 	}
 	if strings.TrimSpace(homeDir) != "" {
@@ -424,8 +424,7 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	tracker := newCompatNoticeTracker(stderr)
-	lockedConfigPath := resolveWrapConfigPathLock(configPath, stateDirFlag, homeDir, tracker)
+	lockedConfigPath := resolveWrapConfigPathLock(configPath, stateDirFlag, homeDir)
 
 	var localAppData string
 	if strings.TrimSpace(homeDir) != "" {
@@ -529,7 +528,7 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&clientFlag, "client", "", "Target client: claude, cursor, vscode, windsurf, codex, opencode, antigravity, hermes, or all")
 	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Override workspace directory used for project-local configs")
-	fs.BoolVar(&fromBackup, "from-backup", false, "Restore original configuration from the latest .wardcage.bak (or legacy .mcp-guard.bak) backup")
+	fs.BoolVar(&fromBackup, "from-backup", false, "Restore original configuration from the latest .wardcage.bak backup")
 	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .wardcage.bak files are stored")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview planned unwrap changes without modifying any file")
 	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")

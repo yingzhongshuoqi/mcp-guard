@@ -401,13 +401,11 @@ func TestValidateOriginEntry(t *testing.T) {
 func TestResolveStateDirPrecedence(t *testing.T) {
 	homeDir := t.TempDir()
 	envDir := filepath.Join(t.TempDir(), "from-env")
-	legacyEnvDir := filepath.Join(t.TempDir(), "from-legacy-env")
 	overrideDir := filepath.Join(t.TempDir(), "from-flag")
 
 	t.Setenv("HOME", homeDir)
 	t.Setenv("USERPROFILE", homeDir)
 	t.Setenv(EnvStateDir, envDir)
-	t.Setenv(LegacyEnvStateDir, legacyEnvDir)
 
 	got, err := ResolveStateDir(overrideDir)
 	if err != nil {
@@ -428,45 +426,11 @@ func TestResolveStateDirPrecedence(t *testing.T) {
 	t.Setenv(EnvStateDir, "")
 	got, err = ResolveStateDir("")
 	if err != nil {
-		t.Fatalf("ResolveStateDir legacy env fallback failed: %v", err)
-	}
-	if got != filepath.Clean(legacyEnvDir) {
-		t.Fatalf("expected legacy env dir %q, got %q", filepath.Clean(legacyEnvDir), got)
-	}
-
-	t.Setenv(LegacyEnvStateDir, "")
-	got, usedLegacy, hint, err := ResolveStateDirWithCompat("")
-	if err != nil {
-		t.Fatalf("ResolveStateDirWithCompat home fallback failed: %v", err)
+		t.Fatalf("ResolveStateDir home fallback failed: %v", err)
 	}
 	wantHome := filepath.Join(homeDir, ".wardcage")
-	if got != wantHome || usedLegacy || hint != "" {
-		t.Fatalf("expected (%q, false, \"\"), got (%q, %v, %q)", wantHome, got, usedLegacy, hint)
-	}
-
-	// Legacy ~/.mcp-guard dir fallback when ~/.wardcage does not exist.
-	legacyHomeDir := filepath.Join(homeDir, ".mcp-guard")
-	if err := os.MkdirAll(legacyHomeDir, 0o700); err != nil {
-		t.Fatalf("mkdir legacyHomeDir: %v", err)
-	}
-	got, usedLegacy, hint, err = ResolveStateDirWithCompat("")
-	if err != nil {
-		t.Fatalf("ResolveStateDirWithCompat legacy dir fallback failed: %v", err)
-	}
-	if got != legacyHomeDir || !usedLegacy || hint == "" {
-		t.Fatalf("expected (%q, true, non-empty hint), got (%q, %v, %q)", legacyHomeDir, got, usedLegacy, hint)
-	}
-
-	// Once ~/.wardcage exists, primary dir wins with no legacy hint.
-	if err := os.MkdirAll(wantHome, 0o700); err != nil {
-		t.Fatalf("mkdir wantHome: %v", err)
-	}
-	got, usedLegacy, hint, err = ResolveStateDirWithCompat("")
-	if err != nil {
-		t.Fatalf("ResolveStateDirWithCompat primary dir failed: %v", err)
-	}
-	if got != wantHome || usedLegacy || hint != "" {
-		t.Fatalf("expected (%q, false, \"\"), got (%q, %v, %q)", wantHome, got, usedLegacy, hint)
+	if got != wantHome {
+		t.Fatalf("expected %q, got %q", wantHome, got)
 	}
 }
 
@@ -565,7 +529,6 @@ servers:
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv(EnvStateDir, "")
-	t.Setenv(LegacyEnvStateDir, "")
 
 	stateDir := filepath.Join(dir, "state")
 	defCfg := DefaultConfig()

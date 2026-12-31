@@ -31,9 +31,7 @@ func isolateV03Env(t *testing.T) (homeDir, stateDir, wsDir string) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 	t.Setenv("WARDCAGE_LANG", "en")
 	return homeDir, stateDir, wsDir
 }

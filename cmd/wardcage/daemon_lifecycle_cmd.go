@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 )
 
@@ -54,8 +55,7 @@ func runDaemonStop(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	_ = nonInteractive
 
-	tracker := newCompatNoticeTracker(stderr)
-	stateDir, err := tracker.resolveStateDir(stateDirFlag)
+	stateDir, err := config.ResolveStateDir(stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage daemon stop: %v\n", err)
 		if jsonFlag {
@@ -212,8 +212,7 @@ func runDaemonResume(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 	_ = nonInteractive
 
-	tracker := newCompatNoticeTracker(stderr)
-	stateDir, err := tracker.resolveStateDir(stateDirFlag)
+	stateDir, err := config.ResolveStateDir(stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage daemon resume: %v\n", err)
 		if jsonFlag {

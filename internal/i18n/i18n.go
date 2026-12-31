@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-
-	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 // Lang represents a supported CLI display language.
@@ -19,8 +17,6 @@ const (
 
 	// EnvLang overrides automatic OS locale detection when --lang is not passed.
 	EnvLang = "WARDCAGE_LANG"
-	// LegacyEnvLang is the deprecated fallback environment variable for EnvLang.
-	LegacyEnvLang = "MCP_GUARD_LANG"
 )
 
 // ParseLang parses an explicit language value (e.g. "zh", "en", "zh-CN", "en-US").
@@ -62,7 +58,7 @@ func DetectFromLocale(locale string) (Lang, bool) {
 
 // Resolve determines the active CLI language in strict priority order:
 //  1. Explicit flagVal (--lang zh|en)
-//  2. Environment variable WARDCAGE_LANG (falling back to MCP_GUARD_LANG)
+//  2. Environment variable WARDCAGE_LANG
 //  3. OS locale (LC_ALL / LC_MESSAGES / LANG on Unix; LANG or Win32 GetUserDefaultUILanguage on Windows)
 func Resolve(flagVal string) (Lang, error) {
 	return ResolveWith(flagVal, os.LookupEnv, detectOSLocale)
@@ -74,7 +70,7 @@ func ResolveWith(flagVal string, lookupEnv func(string) (string, bool), osDetect
 		return ParseLang(flagVal)
 	}
 	if lookupEnv != nil {
-		if envVal, ok, _ := protocol.LookupEnvWithCompat(lookupEnv, EnvLang, LegacyEnvLang); ok {
+		if envVal, ok := lookupEnv(EnvLang); ok && strings.TrimSpace(envVal) != "" {
 			if lang, err := ParseLang(envVal); err == nil {
 				return lang, nil
 			}

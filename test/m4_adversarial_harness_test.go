@@ -3530,7 +3530,7 @@ func TestM4_AdversarialHarness_48Cases_Pass5(t *testing.T) {
 	}
 	t.Log(tbl.String())
 
-	if rawReportPath, _ := protocol.GetenvCompat("WARDCAGE_EVAL_REPORT", "MCP_GUARD_EVAL_REPORT"); strings.TrimSpace(rawReportPath) != "" {
+	if rawReportPath := os.Getenv("WARDCAGE_EVAL_REPORT"); strings.TrimSpace(rawReportPath) != "" {
 		reportPath := strings.TrimSpace(rawReportPath)
 		if err := m4AdvWriteAtomicJSON(reportPath, report); err != nil {
 			t.Fatalf("write WARDCAGE_EVAL_REPORT %q: %v", reportPath, err)

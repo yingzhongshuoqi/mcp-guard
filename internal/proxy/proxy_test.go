@@ -1259,22 +1259,6 @@ func TestHTTPProxy_SessionParityBatchOriginAndSSRF(t *testing.T) {
 		t.Fatalf("expected 2 batch responses, got %q (err=%v)", bodyBatch2024, err)
 	}
 
-	// Also verify legacy X-MCP-Guard-Session-Key fallback and X-WardCage-Session-Key precedence.
-	rInitLegacyHdr, _ := doPost("/mcp/allowed_srv", map[string]string{"X-MCP-Guard-Session-Key": "shared-key-legacy"}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`)
-	if rInitLegacyHdr.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on legacy header initialize, got %d", rInitLegacyHdr.StatusCode)
-	}
-	if gotLegacySID, _, _ := handler.GetSessionInfo(rInitLegacyHdr.Header.Get("Mcp-Session-Id")); gotLegacySID != DeriveSessionID("shared-key-legacy", "", 0, "") {
-		t.Fatalf("legacy header session_id parity mismatch: got %q", gotLegacySID)
-	}
-	rInitBothHdr, _ := doPost("/mcp/allowed_srv", map[string]string{"X-WardCage-Session-Key": "shared-key-primary", "X-MCP-Guard-Session-Key": "shared-key-legacy"}, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`)
-	if rInitBothHdr.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on dual header initialize, got %d", rInitBothHdr.StatusCode)
-	}
-	if gotPrimarySID, _, _ := handler.GetSessionInfo(rInitBothHdr.Header.Get("Mcp-Session-Id")); gotPrimarySID != DeriveSessionID("shared-key-primary", "", 0, "") {
-		t.Fatalf("primary header precedence mismatch: got %q", gotPrimarySID)
-	}
-
 	// 9. SSRF blocked (-32017, HTTP 502) for loopback and decimal IP when allow_private_upstream=false
 	rSSRF1, bodySSRF1 := doPost("/mcp/ssrf_srv", nil, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
 	if rSSRF1.StatusCode != http.StatusBadGateway || !strings.Contains(bodySSRF1, "-32017") {

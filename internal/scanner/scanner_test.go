@@ -474,10 +474,6 @@ func TestConfigScan_JSON_TOML_ReadOnlyAndPathsIsolation(t *testing.T) {
     "wrapped_ok": {
       "command": "wardcage",
       "args": ["wrap", "--server-id", "wrapped_ok", "--", "npx", "ok-server"]
-    },
-    "wrapped_legacy": {
-      "command": "mcp-guard",
-      "args": ["wrap", "--server-id", "wrapped_legacy", "--", "npx", "legacy-ok-server"]
     }
   }
 }`
@@ -567,7 +563,7 @@ args = ["notes.py", "~"]
 				hasWrapRemediation = true
 			}
 		}
-		if (f.ServerName == "wrapped_ok" || f.ServerName == "wrapped_legacy") && f.RuleID == ConfigRuleUnwrappedServer {
+		if f.ServerName == "wrapped_ok" && f.RuleID == ConfigRuleUnwrappedServer {
 			t.Fatalf("already-wrapped server should not be flagged as unwrapped: %+v", f)
 		}
 	}

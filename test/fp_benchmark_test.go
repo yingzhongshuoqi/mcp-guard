@@ -226,9 +226,7 @@ func fpBenchIsolateEnv(t *testing.T) (homeDir, stateDir, wsDir string) {
 	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
 	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
 	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
-	t.Setenv("MCP_GUARD_STATE_DIR", "")
 	t.Setenv("WARDCAGE_CONFIG", "")
-	t.Setenv("MCP_GUARD_CONFIG", "")
 	t.Setenv("WARDCAGE_LANG", "en")
 	return homeDir, stateDir, wsDir
 }
@@ -574,7 +572,7 @@ func TestPhase2B_ZeroFPBenchmark(t *testing.T) {
 	structuredIntegrity := 100.0 * float64(structuredOK) / float64(structuredCount)
 
 	var tbl strings.Builder
-	fmt.Fprintf(&tbl, "\n=== WardCage v0.4.0 Phase 2B Zero-FP Benchmark (%s %s/%s) ===\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(&tbl, "\n=== WardCage v0.5.0 Phase 2B Zero-FP Benchmark (%s %s/%s) ===\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&tbl, "%-14s | %-20s | %-6s | %-6s | %s\n", "SAMPLE_ID", "CATEGORY", "KIND", "STATUS", "DETAIL")
 	fmt.Fprintf(&tbl, "%s\n", strings.Repeat("-", 96))
 	for _, o := range outcomes {
