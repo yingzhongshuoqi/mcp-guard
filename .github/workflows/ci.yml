@@ -41,4 +41,11 @@ jobs:
         run: go vet ./...
 
       - name: Test with race detector
+        if: runner.os != 'Windows'
         run: go test -race -count=1 ./...
+
+      - name: Test with race detector (Windows serialized across packages)
+        if: runner.os == 'Windows'
+        # Serialize package test binaries on Windows to avoid cross-package collisions
+        # on the default SID-keyed named pipe (\\.\pipe\wardcage-control-<SID>).
+        run: go test -race -count=1 -p 1 ./...
