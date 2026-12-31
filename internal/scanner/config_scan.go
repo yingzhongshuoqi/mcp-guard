@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -151,12 +152,12 @@ type scannedServerRecord struct {
 }
 
 var (
-	reKnownSecretValue = regexp.MustCompile(
-		`^(?:sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|ops_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{16,})$`,
-	)
-	reEmbeddedSecretValue = regexp.MustCompile(
-		`(?:sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|ops_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{16,})`,
-	)
+	knownSecretValueOnce sync.Once
+	knownSecretValueVal  *regexp.Regexp
+
+	embeddedSecretValueOnce sync.Once
+	embeddedSecretValueVal  *regexp.Regexp
+
 	sensitiveKeyFragments = []string{
 		"TOKEN",
 		"SECRET",
@@ -169,6 +170,34 @@ var (
 		"AUTH",
 	}
 )
+
+func getKnownSecretValueRe() *regexp.Regexp {
+	knownSecretValueOnce.Do(func() {
+		knownSecretValueVal = regexp.MustCompile(
+			`^(?:sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|ops_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{16,})$`,
+		)
+	})
+	return knownSecretValueVal
+}
+
+func getEmbeddedSecretValueRe() *regexp.Regexp {
+	embeddedSecretValueOnce.Do(func() {
+		embeddedSecretValueVal = regexp.MustCompile(
+			`(?:sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|ops_[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{16,})`,
+		)
+	})
+	return embeddedSecretValueVal
+}
+
+func hasConfigSecretCue(s string) bool {
+	return strings.Contains(s, "sk-") ||
+		(strings.Contains(s, "gh") && strings.ContainsRune(s, '_')) ||
+		strings.Contains(s, "github_pat_") ||
+		strings.Contains(s, "AKIA") ||
+		strings.Contains(s, "ops_") ||
+		strings.Contains(s, "xox") ||
+		strings.Contains(s, "AIza")
+}
 
 // ScanConfig performs a strictly read-only security audit over local MCP client configurations.
 // When opts.Paths is non-empty and opts.HomeDir/opts.WorkspaceDir are empty, it scans ONLY opts.Paths
@@ -834,7 +863,7 @@ func isPlaintextSecretEntry(key, val string) bool {
 	if trimmed == "" || isSecretPlaceholder(trimmed) {
 		return false
 	}
-	if reKnownSecretValue.MatchString(trimmed) || reEmbeddedSecretValue.MatchString(trimmed) {
+	if hasConfigSecretCue(trimmed) && (getKnownSecretValueRe().MatchString(trimmed) || getEmbeddedSecretValueRe().MatchString(trimmed)) {
 		return true
 	}
 
@@ -869,8 +898,10 @@ func findSecretInArg(arg string) string {
 	if trimmed == "" || isSecretPlaceholder(trimmed) {
 		return ""
 	}
-	if m := reEmbeddedSecretValue.FindString(trimmed); m != "" {
-		return m
+	if hasConfigSecretCue(trimmed) {
+		if m := getEmbeddedSecretValueRe().FindString(trimmed); m != "" {
+			return m
+		}
 	}
 	// Check --token=..., --api-key=...
 	if eqIdx := strings.IndexByte(trimmed, '='); eqIdx > 0 {

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
@@ -32,65 +33,109 @@ type SecretLeakEvent struct {
 
 type secretPatternRule struct {
 	ruleID       string
-	re           *regexp.Regexp
+	expr         string
 	captureGroup int
+	once         sync.Once
+	re           *regexp.Regexp
 }
 
-var standardSecretPatterns = []secretPatternRule{
-	{
-		ruleID: "SECRET_PATTERN_AWS_AKIA",
-		re:     regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
-	},
-	{
-		ruleID: "SECRET_PATTERN_GITHUB_TOKEN",
-		re:     regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]{8,}`),
-	},
-	{
-		ruleID: "SECRET_PATTERN_GITHUB_PAT",
-		re:     regexp.MustCompile(`github_pat_[A-Za-z0-9_]{16,}`),
-	},
-	{
-		ruleID: "SECRET_PATTERN_API_SK",
-		re:     regexp.MustCompile(`sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{12,}`),
-	},
-	{
-		ruleID: "SECRET_PATTERN_ONEPASSWORD_SA",
-		re:     regexp.MustCompile(`ops_eyJ[A-Za-z0-9_-]{24,}`),
-	},
-	{
-		ruleID: "SECRET_PATTERN_SLACK_TOKEN",
-		re:     regexp.MustCompile(`xox[baprs]-[0-9A-Za-z-]{10,}`),
-	},
-	{
-		ruleID: "SECRET_PATTERN_GCP_API_KEY",
-		re:     regexp.MustCompile(`AIza[0-9A-Za-z_-]{33,}`),
-	},
-	{
-		ruleID: "SECRET_PATTERN_PEM_PRIVATE_KEY",
-		re:     regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:(?:(?:(?:\\r)?\\n|\r?\n|[ \t])+(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*|[A-Za-z0-9+/=]+))*(?:(?:\\r)?\\n|\r?\n|[ \t])*-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----|(?:(?:\\r)?\\n|\r?\n)[A-Za-z0-9+/=]{24,}(?:(?:(?:\\r)?\\n|\r?\n)[A-Za-z0-9+/=]+)*)`),
-	},
-	{
-		ruleID: "SECRET_PATTERN_JWT",
-		re:     regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{16,}\b`),
-	},
-	{
-		ruleID:       "SECRET_PATTERN_DB_URI",
-		re:           regexp.MustCompile(`(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^/\s:@]+:([^@\s]{6,})@[^\s/"']+`),
-		captureGroup: 1,
-	},
-	{
-		ruleID:       "SECRET_PATTERN_HIGH_ENTROPY_SECRET",
-		re:           regexp.MustCompile(`(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_-]{32,})["']?`),
-		captureGroup: 1,
-	},
+func (r *secretPatternRule) regex() *regexp.Regexp {
+	r.once.Do(func() {
+		r.re = regexp.MustCompile(r.expr)
+	})
+	return r.re
 }
 
 var (
-	pemBeginHeaderRe = regexp.MustCompile(`^-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----`)
-	pemEndFooterRe   = regexp.MustCompile(`-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----$`)
-	pemHeaderLineRe  = regexp.MustCompile(`^(?:Proc-Type|DEK-Info):[^\n]*`)
-	highEntropyKeyRe = regexp.MustCompile(`(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password)$`)
+	standardSecretPatternsOnce sync.Once
+	standardSecretPatternsVal  []*secretPatternRule
 )
+
+func getStandardSecretPatterns() []*secretPatternRule {
+	standardSecretPatternsOnce.Do(func() {
+		standardSecretPatternsVal = []*secretPatternRule{
+			{
+				ruleID: "SECRET_PATTERN_AWS_AKIA",
+				expr:   `AKIA[0-9A-Z]{16}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_GITHUB_TOKEN",
+				expr:   `gh[pousr]_[A-Za-z0-9_]{8,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_GITHUB_PAT",
+				expr:   `github_pat_[A-Za-z0-9_]{16,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_API_SK",
+				expr:   `sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{12,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_ONEPASSWORD_SA",
+				expr:   `ops_eyJ[A-Za-z0-9_-]{24,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_SLACK_TOKEN",
+				expr:   `xox[baprs]-[0-9A-Za-z-]{10,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_GCP_API_KEY",
+				expr:   `AIza[0-9A-Za-z_-]{33,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_PEM_PRIVATE_KEY",
+				expr:   `-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:(?:(?:(?:\\r)?\\n|\r?\n|[ \t])+(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*|[A-Za-z0-9+/=]+))*(?:(?:\\r)?\\n|\r?\n|[ \t])*-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----|(?:(?:\\r)?\\n|\r?\n)[A-Za-z0-9+/=]{24,}(?:(?:(?:\\r)?\\n|\r?\n)[A-Za-z0-9+/=]+)*)`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_JWT",
+				expr:   `\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{16,}\b`,
+			},
+			{
+				ruleID:       "SECRET_PATTERN_DB_URI",
+				expr:         `(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^/\s:@]+:([^@\s]{6,})@[^\s/"']+`,
+				captureGroup: 1,
+			},
+			{
+				ruleID:       "SECRET_PATTERN_HIGH_ENTROPY_SECRET",
+				expr:         `(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_-]{32,})["']?`,
+				captureGroup: 1,
+			},
+		}
+	})
+	return standardSecretPatternsVal
+}
+
+type pemHelperRegexes struct {
+	beginHeader *regexp.Regexp
+	endFooter   *regexp.Regexp
+	headerLine  *regexp.Regexp
+}
+
+var (
+	pemHelpersOnce sync.Once
+	pemHelpersVal  pemHelperRegexes
+
+	highEntropyKeyOnce sync.Once
+	highEntropyKeyVal  *regexp.Regexp
+)
+
+func getPEMHelpers() pemHelperRegexes {
+	pemHelpersOnce.Do(func() {
+		pemHelpersVal = pemHelperRegexes{
+			beginHeader: regexp.MustCompile(`^-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----`),
+			endFooter:   regexp.MustCompile(`-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----$`),
+			headerLine:  regexp.MustCompile(`^(?:Proc-Type|DEK-Info):[^\n]*`),
+		}
+	})
+	return pemHelpersVal
+}
+
+func getHighEntropyKeyRe() *regexp.Regexp {
+	highEntropyKeyOnce.Do(func() {
+		highEntropyKeyVal = regexp.MustCompile(`(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password)$`)
+	})
+	return highEntropyKeyVal
+}
 
 var benignPlaceholderSubstrings = []string{
 	"your_api_key",
@@ -152,8 +197,9 @@ func hasBenignPlaceholder(body string) bool {
 }
 
 func isBenignPEMMatch(matched string) bool {
-	body := pemBeginHeaderRe.ReplaceAllString(matched, "")
-	body = pemEndFooterRe.ReplaceAllString(body, "")
+	pem := getPEMHelpers()
+	body := pem.beginHeader.ReplaceAllString(matched, "")
+	body = pem.endFooter.ReplaceAllString(body, "")
 	body = strings.ReplaceAll(body, `\r`, "")
 	body = strings.ReplaceAll(body, `\n`, "\n")
 	body = strings.ReplaceAll(body, "\r", "")
@@ -165,7 +211,7 @@ func isBenignPEMMatch(matched string) bool {
 	b64.Grow(len(body))
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || pemHeaderLineRe.MatchString(trimmed) {
+		if trimmed == "" || pem.headerLine.MatchString(trimmed) {
 			continue
 		}
 		for i := 0; i < len(trimmed); i++ {
@@ -436,7 +482,7 @@ func isHighEntropySecretKey(k string) bool {
 	if lower == "" || isPaginationCursorKey(lower) {
 		return false
 	}
-	return highEntropyKeyRe.MatchString(lower)
+	return getHighEntropyKeyRe().MatchString(lower)
 }
 
 func extractMatchedAssignmentKey(input string, fullStart, valStart int) string {
@@ -754,12 +800,13 @@ func (r *Redactor) RedactString(serverID, sessionID, method, jsonPath, input str
 		}
 	}
 
-	for _, pat := range standardSecretPatterns {
+	for _, pat := range getStandardSecretPatterns() {
 		if !shouldScanSecretRule(pat.ruleID, input) {
 			continue
 		}
+		re := pat.regex()
 		if pat.captureGroup == 0 {
-			locs := pat.re.FindAllStringIndex(input, -1)
+			locs := re.FindAllStringIndex(input, -1)
 			for _, loc := range locs {
 				if isBenignSecretMatch(pat.ruleID, input[loc[0]:loc[1]]) {
 					continue
@@ -774,9 +821,9 @@ func (r *Redactor) RedactString(serverID, sessionID, method, jsonPath, input str
 		}
 		var subLocs [][]int
 		if pat.ruleID == "SECRET_PATTERN_HIGH_ENTROPY_SECRET" {
-			subLocs = findHighEntropySecretLocs(pat.re, input)
+			subLocs = findHighEntropySecretLocs(re, input)
 		} else {
-			subLocs = pat.re.FindAllStringSubmatchIndex(input, -1)
+			subLocs = re.FindAllStringSubmatchIndex(input, -1)
 		}
 		idxStart := pat.captureGroup * 2
 		idxEnd := idxStart + 1
@@ -908,6 +955,83 @@ func (r *Redactor) RedactJSONAtPath(serverID, sessionID, method, basePath string
 	return json.RawMessage(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), true, nil
 }
 
+var (
+	secretCueAKIA       = []byte("AKIA")
+	secretCueGHP        = []byte("ghp_")
+	secretCueGHO        = []byte("gho_")
+	secretCueGHU        = []byte("ghu_")
+	secretCueGHS        = []byte("ghs_")
+	secretCueGHR        = []byte("ghr_")
+	secretCueGitHubPAT  = []byte("github_pat_")
+	secretCueSK         = []byte("sk-")
+	secretCueOps        = []byte("ops_eyJ")
+	secretCueXox        = []byte("xox")
+	secretCueAIza       = []byte("AIza")
+	secretCuePrivateKey = []byte("PRIVATE KEY")
+	secretCueEyJ        = []byte("eyJ")
+	secretCueSchemeSep  = []byte("://")
+)
+
+func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
+	m := len(lowerNeedle)
+	if m == 0 {
+		return true
+	}
+	if len(haystack) < m {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first - ('a' - 'A')
+	limit := len(haystack) - m
+	for i := 0; i <= limit; i++ {
+		b := haystack[i]
+		if b != first && b != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < m; j++ {
+			c := haystack[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func mightContainSecretRaw(raw []byte) bool {
+	if bytes.IndexByte(raw, '\\') >= 0 {
+		return true
+	}
+	if bytes.Contains(raw, secretCueAKIA) ||
+		bytes.Contains(raw, secretCueGHP) ||
+		bytes.Contains(raw, secretCueGHO) ||
+		bytes.Contains(raw, secretCueGHU) ||
+		bytes.Contains(raw, secretCueGHS) ||
+		bytes.Contains(raw, secretCueGHR) ||
+		bytes.Contains(raw, secretCueGitHubPAT) ||
+		bytes.Contains(raw, secretCueSK) ||
+		bytes.Contains(raw, secretCueOps) ||
+		bytes.Contains(raw, secretCueXox) ||
+		bytes.Contains(raw, secretCueAIza) ||
+		bytes.Contains(raw, secretCuePrivateKey) ||
+		bytes.Contains(raw, secretCueEyJ) ||
+		bytes.Contains(raw, secretCueSchemeSep) {
+		return true
+	}
+	return containsFoldASCII(raw, "secret") ||
+		containsFoldASCII(raw, "token") ||
+		containsFoldASCII(raw, "key") ||
+		containsFoldASCII(raw, "password")
+}
+
 // RedactEnvelope scans and redacts Params, Result, Error, and Extra fields in env.
 func (r *Redactor) RedactEnvelope(serverID, sessionID, method string, env *protocol.JSONRPCEnvelope) (bool, error) {
 	if r == nil || env == nil {
@@ -917,9 +1041,10 @@ func (r *Redactor) RedactEnvelope(serverID, sessionID, method string, env *proto
 		method = env.Method
 	}
 
+	noManagedSecrets := r.ac.PatternCount() == 0
 	anyChanged := false
 
-	if len(bytes.TrimSpace(env.Params)) > 0 {
+	if trimmed := bytes.TrimSpace(env.Params); len(trimmed) > 0 && (!noManagedSecrets || mightContainSecretRaw(trimmed)) {
 		out, changed, err := r.RedactJSONAtPath(serverID, sessionID, method, "$.params", env.Params)
 		if err != nil {
 			return false, err
@@ -930,7 +1055,7 @@ func (r *Redactor) RedactEnvelope(serverID, sessionID, method string, env *proto
 		}
 	}
 
-	if len(bytes.TrimSpace(env.Result)) > 0 {
+	if trimmed := bytes.TrimSpace(env.Result); len(trimmed) > 0 && (!noManagedSecrets || mightContainSecretRaw(trimmed)) {
 		out, changed, err := r.RedactJSONAtPath(serverID, sessionID, method, "$.result", env.Result)
 		if err != nil {
 			return false, err
@@ -941,7 +1066,7 @@ func (r *Redactor) RedactEnvelope(serverID, sessionID, method string, env *proto
 		}
 	}
 
-	if len(bytes.TrimSpace(env.Error)) > 0 {
+	if trimmed := bytes.TrimSpace(env.Error); len(trimmed) > 0 && (!noManagedSecrets || mightContainSecretRaw(trimmed)) {
 		out, changed, err := r.RedactJSONAtPath(serverID, sessionID, method, "$.error", env.Error)
 		if err != nil {
 			return false, err
@@ -960,7 +1085,8 @@ func (r *Redactor) RedactEnvelope(serverID, sessionID, method string, env *proto
 		sort.Strings(keys)
 		for _, k := range keys {
 			raw := env.Extra[k]
-			if len(bytes.TrimSpace(raw)) == 0 {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 || (noManagedSecrets && !mightContainSecretRaw(trimmed)) {
 				continue
 			}
 			out, changed, err := r.RedactJSONAtPath(serverID, sessionID, method, appendJSONPathField("$", k), raw)

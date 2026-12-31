@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"sort"
+	"unicode/utf8"
 )
 
 // JSONRPCEnvelope preserves known JSON-RPC 2.0 fields as well as arbitrary
@@ -33,95 +34,111 @@ func (e *JSONRPCEnvelope) UnmarshalJSON(data []byte) error {
 	*e = JSONRPCEnvelope{}
 
 	for k, v := range rawMap {
-		cloned := append(json.RawMessage(nil), bytes.TrimSpace(v)...)
+		trimmed := bytes.TrimSpace(v)
 		switch k {
 		case "jsonrpc":
 			var ver string
-			if err := json.Unmarshal(cloned, &ver); err != nil {
+			if err := json.Unmarshal(trimmed, &ver); err != nil {
 				return &ProtocolError{Code: ErrInvalidRequest, Message: "invalid jsonrpc version field"}
 			}
 			e.JSONRPC = ver
 		case "id":
-			e.ID = cloned
+			e.ID = clipRawMessage(trimmed)
 		case "method":
 			var method string
-			if err := json.Unmarshal(cloned, &method); err != nil {
+			if err := json.Unmarshal(trimmed, &method); err != nil {
 				return &ProtocolError{Code: ErrInvalidRequest, Message: "invalid method field"}
 			}
 			e.Method = method
 		case "params":
-			e.Params = cloned
+			e.Params = clipRawMessage(trimmed)
 		case "result":
-			e.Result = cloned
+			e.Result = clipRawMessage(trimmed)
 		case "error":
-			e.Error = cloned
+			e.Error = clipRawMessage(trimmed)
 		default:
 			if e.Extra == nil {
 				e.Extra = make(map[string]json.RawMessage)
 			}
-			e.Extra[k] = cloned
+			e.Extra[k] = clipRawMessage(trimmed)
 		}
 	}
 
 	return nil
 }
 
+func clipRawMessage(trimmed []byte) json.RawMessage {
+	if len(trimmed) == 0 {
+		return nil
+	}
+	return json.RawMessage(trimmed[:len(trimmed):len(trimmed)])
+}
+
 // MarshalJSON serializes the envelope into compact single-line JSON without HTML escaping,
 // preserving all known and unknown fields losslessly.
 func (e JSONRPCEnvelope) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	buf.WriteByte('{')
+	capHint := 32 + len(e.JSONRPC) + len(e.Method) + len(e.ID) + len(e.Params) + len(e.Result) + len(e.Error)
+	buf := make([]byte, 0, capHint)
+	buf = append(buf, '{')
 	first := true
 
-	writeField := func(key string, raw json.RawMessage) error {
+	var compactBuf *bytes.Buffer
+
+	appendRawField := func(key string, raw json.RawMessage) error {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 {
 			return nil
 		}
 		if !first {
-			buf.WriteByte(',')
+			buf = append(buf, ',')
 		}
 		first = false
-		if err := writeJSONString(&buf, key); err != nil {
+		buf = appendJSONString(buf, key)
+		buf = append(buf, ':')
+		if bytes.IndexAny(trimmed, " \t\n\r") < 0 {
+			if !json.Valid(trimmed) {
+				var tmp bytes.Buffer
+				return json.Compact(&tmp, trimmed)
+			}
+			buf = append(buf, trimmed...)
+			return nil
+		}
+		if compactBuf == nil {
+			compactBuf = &bytes.Buffer{}
+		} else {
+			compactBuf.Reset()
+		}
+		if err := json.Compact(compactBuf, trimmed); err != nil {
 			return err
 		}
-		buf.WriteByte(':')
-		if err := json.Compact(&buf, trimmed); err != nil {
-			return err
-		}
+		buf = append(buf, compactBuf.Bytes()...)
 		return nil
 	}
 
-	writeStringField := func(key, val string) error {
+	appendStringField := func(key, val string) {
 		if !first {
-			buf.WriteByte(',')
+			buf = append(buf, ',')
 		}
 		first = false
-		if err := writeJSONString(&buf, key); err != nil {
-			return err
-		}
-		buf.WriteByte(':')
-		return writeJSONString(&buf, val)
+		buf = appendJSONString(buf, key)
+		buf = append(buf, ':')
+		buf = appendJSONString(buf, val)
 	}
 
-	if err := writeStringField("jsonrpc", e.JSONRPC); err != nil {
-		return nil, err
-	}
-	if err := writeField("id", e.ID); err != nil {
+	appendStringField("jsonrpc", e.JSONRPC)
+	if err := appendRawField("id", e.ID); err != nil {
 		return nil, err
 	}
 	if e.Method != "" {
-		if err := writeStringField("method", e.Method); err != nil {
-			return nil, err
-		}
+		appendStringField("method", e.Method)
 	}
-	if err := writeField("params", e.Params); err != nil {
+	if err := appendRawField("params", e.Params); err != nil {
 		return nil, err
 	}
-	if err := writeField("result", e.Result); err != nil {
+	if err := appendRawField("result", e.Result); err != nil {
 		return nil, err
 	}
-	if err := writeField("error", e.Error); err != nil {
+	if err := appendRawField("error", e.Error); err != nil {
 		return nil, err
 	}
 
@@ -137,14 +154,14 @@ func (e JSONRPCEnvelope) MarshalJSON() ([]byte, error) {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if err := writeField(k, e.Extra[k]); err != nil {
+			if err := appendRawField(k, e.Extra[k]); err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 // IsNotification returns true if the envelope is a JSON-RPC notification (method set, id omitted).
@@ -167,14 +184,72 @@ func (e *JSONRPCEnvelope) HasValidVersion() bool {
 	return e.JSONRPC == "2.0"
 }
 
-func writeJSONString(buf *bytes.Buffer, s string) error {
-	var tmp bytes.Buffer
-	enc := json.NewEncoder(&tmp)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		return err
+const hexChars = "0123456789abcdef"
+
+// appendJSONString encodes s as a JSON string literal implementing RFC 8259
+// and encoding/json (SetEscapeHTML(false)) escaping directly into dst.
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '"':
+				dst = append(dst, '\\', '"')
+			case '\\':
+				dst = append(dst, '\\', '\\')
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', hexChars[b>>4], hexChars[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			if c == '\u2028' {
+				dst = append(dst, `\u2028`...)
+			} else {
+				dst = append(dst, `\u2029`...)
+			}
+			i += size
+			start = i
+			continue
+		}
+		i += size
 	}
-	b := bytes.TrimSuffix(tmp.Bytes(), []byte("\n"))
-	buf.Write(b)
-	return nil
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	dst = append(dst, '"')
+	return dst
 }

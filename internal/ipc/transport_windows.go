@@ -27,10 +27,13 @@ var (
 	procGetNamedPipeClientProcessId = modKernel32.NewProc("GetNamedPipeClientProcessId")
 	procGetNamedPipeServerProcessId = modKernel32.NewProc("GetNamedPipeServerProcessId")
 	procWaitNamedPipeW              = modKernel32.NewProc("WaitNamedPipeW")
+
+	modNtdll                  = windows.NewLazySystemDLL("ntdll.dll")
+	procNtQuerySecurityObject = modNtdll.NewProc("NtQuerySecurityObject")
 )
 
 const (
-	pipeBufferSize = 64 * 1024
+	pipeBufferSize = 16 * 1024
 )
 
 type pipeAddr string
@@ -170,6 +173,11 @@ type pipeListener struct {
 	pipeNameUTF16 *uint16
 	sa            *windows.SecurityAttributes
 	closeEvent    windows.Handle
+	acceptEvent   windows.Handle
+
+	acceptMu    sync.Mutex
+	acceptOv    *windows.Overlapped
+	acceptDummy *uint32
 
 	mu        sync.Mutex
 	closed    bool
@@ -218,12 +226,21 @@ func Listen(stateDir string) (Listener, error) {
 		_ = windows.CloseHandle(firstPipe)
 		return nil, fmt.Errorf("CreateEvent: %w", err)
 	}
+	acceptEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(firstPipe)
+		_ = windows.CloseHandle(closeEv)
+		return nil, fmt.Errorf("CreateEvent accept: %w", err)
+	}
 
 	return &pipeListener{
 		pipeName:      pipeName,
 		pipeNameUTF16: nameUTF16,
 		sa:            sa,
 		closeEvent:    closeEv,
+		acceptEvent:   acceptEv,
+		acceptOv:      new(windows.Overlapped),
+		acceptDummy:   new(uint32),
 		nextPipe:      firstPipe,
 	}, nil
 }
@@ -235,10 +252,20 @@ func (l *pipeListener) Accept() (Conn, error) {
 		return nil, net.ErrClosed
 	}
 	l.opsWg.Add(1)
+	l.mu.Unlock()
+	defer l.opsWg.Done()
+
+	l.acceptMu.Lock()
+	defer l.acceptMu.Unlock()
+
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	pipe := l.nextPipe
 	l.nextPipe = windows.InvalidHandle
 	l.mu.Unlock()
-	defer l.opsWg.Done()
 
 	if pipe == windows.InvalidHandle {
 		var err error
@@ -254,27 +281,26 @@ func (l *pipeListener) Accept() (Conn, error) {
 		}
 	}
 
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
+	if err := windows.ResetEvent(l.acceptEvent); err != nil {
 		_ = windows.CloseHandle(pipe)
-		return nil, fmt.Errorf("CreateEvent accept: %w", err)
+		return nil, fmt.Errorf("ResetEvent accept: %w", err)
 	}
-	defer func() { _ = windows.CloseHandle(ev) }()
 
-	ov := new(windows.Overlapped)
-	ov.HEvent = ev
-	dummy := new(uint32)
+	ov := l.acceptOv
+	*ov = windows.Overlapped{HEvent: l.acceptEvent}
+	dummy := l.acceptDummy
+	*dummy = 0
 
 	var pinner runtime.Pinner
 	pinner.Pin(ov)
 	pinner.Pin(dummy)
 	defer pinner.Unpin()
 
-	err = windows.ConnectNamedPipe(pipe, ov)
+	err := windows.ConnectNamedPipe(pipe, ov)
 	switch {
 	case err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED):
 	case errors.Is(err, windows.ERROR_IO_PENDING):
-		waitRes, werr := windows.WaitForMultipleObjects([]windows.Handle{ev, l.closeEvent}, false, windows.INFINITE)
+		waitRes, werr := windows.WaitForMultipleObjects([]windows.Handle{l.acceptEvent, l.closeEvent}, false, windows.INFINITE)
 		if werr != nil {
 			_ = windows.CancelIoEx(pipe, ov)
 			_ = windows.GetOverlappedResult(pipe, ov, dummy, true)
@@ -349,6 +375,7 @@ func (l *pipeListener) Close() error {
 		_ = windows.SetEvent(l.closeEvent)
 		l.opsWg.Wait()
 		_ = windows.CloseHandle(l.closeEvent)
+		_ = windows.CloseHandle(l.acceptEvent)
 	})
 	return nil
 }
@@ -361,7 +388,21 @@ type tokenOwnerInfo struct {
 	Owner *windows.SID
 }
 
+var (
+	processSIDOnce sync.Once
+	cachedUserSID  *windows.SID
+	cachedOwnerSID *windows.SID
+	cachedSIDsErr  error
+)
+
 func currentProcessUserAndOwnerSIDs() (userSID, ownerSID *windows.SID, err error) {
+	processSIDOnce.Do(func() {
+		cachedUserSID, cachedOwnerSID, cachedSIDsErr = resolveCurrentProcessUserAndOwnerSIDs()
+	})
+	return cachedUserSID, cachedOwnerSID, cachedSIDsErr
+}
+
+func resolveCurrentProcessUserAndOwnerSIDs() (userSID, ownerSID *windows.SID, err error) {
 	var token windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token); err != nil {
 		return nil, nil, fmt.Errorf("OpenProcessToken: %w", err)
@@ -374,6 +415,11 @@ func currentProcessUserAndOwnerSIDs() (userSID, ownerSID *windows.SID, err error
 	}
 	if tu == nil || tu.User.Sid == nil {
 		return nil, nil, errors.New("GetTokenUser returned nil SID")
+	}
+
+	userCopy, cerr := tu.User.Sid.Copy()
+	if cerr != nil {
+		userCopy = tu.User.Sid
 	}
 
 	const ptrSize = unsafe.Sizeof(uintptr(0))
@@ -393,10 +439,10 @@ func currentProcessUserAndOwnerSIDs() (userSID, ownerSID *windows.SID, err error
 				ownerCopy, _ = to.Owner.Copy()
 			}
 			runtime.KeepAlive(buf)
-			return tu.User.Sid, ownerCopy, nil
+			return userCopy, ownerCopy, nil
 		}
 		if !errors.Is(gerr, windows.ERROR_INSUFFICIENT_BUFFER) || n <= byteLen {
-			return tu.User.Sid, nil, nil
+			return userCopy, nil, nil
 		}
 	}
 }
@@ -406,16 +452,49 @@ func verifyPipeServerSecurity(h windows.Handle, expectedUserSID, expectedOwnerSI
 		return fmt.Errorf("%w: invalid pipe handle or expected SID", ErrPermissionDenied)
 	}
 
-	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-	if err != nil {
-		return fmt.Errorf("%w: GetSecurityInfo(owner): %v", ErrPermissionDenied, err)
+	const (
+		statusSuccess        uint32 = 0x00000000
+		statusBufferTooSmall uint32 = 0xC0000023
+		maxSecDescBytes      uint32 = 64 * 1024
+		ptrSize                     = unsafe.Sizeof(uintptr(0))
+	)
+
+	bufSize := uint32(256)
+	var sdBuf []uintptr
+	for {
+		words := (uintptr(bufSize) + ptrSize - 1) / ptrSize
+		if words == 0 {
+			words = 1
+		}
+		sdBuf = make([]uintptr, words)
+		actualBufSize := uint32(len(sdBuf)) * uint32(ptrSize)
+		var needed uint32
+		r1, _, _ := procNtQuerySecurityObject.Call(
+			uintptr(h),
+			uintptr(windows.OWNER_SECURITY_INFORMATION),
+			uintptr(unsafe.Pointer(&sdBuf[0])),
+			uintptr(actualBufSize),
+			uintptr(unsafe.Pointer(&needed)),
+		)
+		status := uint32(r1)
+		if status == statusSuccess {
+			break
+		}
+		if status != statusBufferTooSmall || needed <= actualBufSize || needed > maxSecDescBytes {
+			return fmt.Errorf("%w: NtQuerySecurityObject(owner): NTSTATUS 0x%08x", ErrPermissionDenied, status)
+		}
+		bufSize = needed
 	}
+
+	sd := (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&sdBuf[0]))
 	pipeOwnerSID, _, err := sd.Owner()
 	if err != nil || pipeOwnerSID == nil {
+		runtime.KeepAlive(sdBuf)
 		return fmt.Errorf("%w: pipe security descriptor owner unavailable: %v", ErrPermissionDenied, err)
 	}
 	ownerMatched := windows.EqualSid(pipeOwnerSID, expectedUserSID) ||
 		(expectedOwnerSID != nil && windows.EqualSid(pipeOwnerSID, expectedOwnerSID))
+	runtime.KeepAlive(sdBuf)
 	if !ownerMatched {
 		return fmt.Errorf("%w: pipe owner SID mismatch", ErrPermissionDenied)
 	}
@@ -530,6 +609,8 @@ type pipeConn struct {
 	closeEvent       windows.Handle
 	readCancelEvent  windows.Handle
 	writeCancelEvent windows.Handle
+	readEvent        windows.Handle
+	writeEvent       windows.Handle
 
 	readDeadline  atomic.Int64
 	writeDeadline atomic.Int64
@@ -566,6 +647,21 @@ func newPipeConn(h windows.Handle, pipeName string, cred PeerCred) (*pipeConn, e
 		_ = windows.CloseHandle(readCancelEv)
 		return nil, fmt.Errorf("CreateEvent writeCancel: %w", err)
 	}
+	readEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(closeEv)
+		_ = windows.CloseHandle(readCancelEv)
+		_ = windows.CloseHandle(writeCancelEv)
+		return nil, fmt.Errorf("CreateEvent read: %w", err)
+	}
+	writeEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(closeEv)
+		_ = windows.CloseHandle(readCancelEv)
+		_ = windows.CloseHandle(writeCancelEv)
+		_ = windows.CloseHandle(readEv)
+		return nil, fmt.Errorf("CreateEvent write: %w", err)
+	}
 	return &pipeConn{
 		handle:           h,
 		pipeName:         pipeName,
@@ -573,6 +669,8 @@ func newPipeConn(h windows.Handle, pipeName string, cred PeerCred) (*pipeConn, e
 		closeEvent:       closeEv,
 		readCancelEvent:  readCancelEv,
 		writeCancelEvent: writeCancelEv,
+		readEvent:        readEv,
+		writeEvent:       writeEv,
 		readOv:           new(windows.Overlapped),
 		readN:            new(uint32),
 		readBuf:          make([]byte, pipeBufferSize),
@@ -640,11 +738,9 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	}
 
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return 0, fmt.Errorf("CreateEvent read: %w", err)
+	if err := windows.ResetEvent(c.readEvent); err != nil {
+		return 0, fmt.Errorf("ResetEvent read: %w", err)
 	}
-	defer func() { _ = windows.CloseHandle(ev) }()
 
 	readLen := len(p)
 	if readLen > len(c.readBuf) {
@@ -652,7 +748,7 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 	}
 	ioBuf := c.readBuf[:readLen]
 
-	*c.readOv = windows.Overlapped{HEvent: ev}
+	*c.readOv = windows.Overlapped{HEvent: c.readEvent}
 	*c.readN = 0
 
 	var pinner runtime.Pinner
@@ -661,10 +757,10 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 	pinner.Pin(&ioBuf[0])
 	defer pinner.Unpin()
 
-	err = windows.ReadFile(h, ioBuf, c.readN, c.readOv)
+	err := windows.ReadFile(h, ioBuf, c.readN, c.readOv)
 	if errors.Is(err, windows.ERROR_IO_PENDING) {
 		res, werr := windows.WaitForMultipleObjects(
-			[]windows.Handle{ev, c.closeEvent, c.readCancelEvent},
+			[]windows.Handle{c.readEvent, c.closeEvent, c.readCancelEvent},
 			false,
 			waitMs,
 		)
@@ -746,16 +842,14 @@ func (c *pipeConn) writeChunk(h windows.Handle, chunk []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	}
 
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return 0, fmt.Errorf("CreateEvent write: %w", err)
+	if err := windows.ResetEvent(c.writeEvent); err != nil {
+		return 0, fmt.Errorf("ResetEvent write: %w", err)
 	}
-	defer func() { _ = windows.CloseHandle(ev) }()
 
 	ioBuf := c.writeBuf[:len(chunk)]
 	copy(ioBuf, chunk)
 
-	*c.writeOv = windows.Overlapped{HEvent: ev}
+	*c.writeOv = windows.Overlapped{HEvent: c.writeEvent}
 	*c.writeN = 0
 
 	var pinner runtime.Pinner
@@ -764,10 +858,10 @@ func (c *pipeConn) writeChunk(h windows.Handle, chunk []byte) (int, error) {
 	pinner.Pin(&ioBuf[0])
 	defer pinner.Unpin()
 
-	err = windows.WriteFile(h, ioBuf, c.writeN, c.writeOv)
+	err := windows.WriteFile(h, ioBuf, c.writeN, c.writeOv)
 	if errors.Is(err, windows.ERROR_IO_PENDING) {
 		res, werr := windows.WaitForMultipleObjects(
-			[]windows.Handle{ev, c.closeEvent, c.writeCancelEvent},
+			[]windows.Handle{c.writeEvent, c.closeEvent, c.writeCancelEvent},
 			false,
 			waitMs,
 		)
@@ -816,6 +910,8 @@ func (c *pipeConn) Close() error {
 		_ = windows.CloseHandle(c.closeEvent)
 		_ = windows.CloseHandle(c.readCancelEvent)
 		_ = windows.CloseHandle(c.writeCancelEvent)
+		_ = windows.CloseHandle(c.readEvent)
+		_ = windows.CloseHandle(c.writeEvent)
 	})
 	return nil
 }

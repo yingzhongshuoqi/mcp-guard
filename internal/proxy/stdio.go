@@ -25,7 +25,10 @@ import (
 	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
-const reservedRevalIDPrefix = "__wardcage_reval_"
+const (
+	reservedRevalIDPrefix = "__wardcage_reval_"
+	defaultChildExitGrace = 2 * time.Second
+)
 
 // StdioOptions configures RunStdio for the MCP STDIO zero-trust wrapper.
 type StdioOptions struct {
@@ -292,6 +295,26 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	var promptRevalMu sync.Mutex
 	var revalSeq atomic.Uint64
 	var postCatalogFreed atomic.Bool
+	var postFirstCallFreed atomic.Bool
+	var idleTrimMu sync.Mutex
+	var idleTrimTimer *time.Timer
+	var idleTrimDone chan struct{}
+	var callsSinceTrim atomic.Int64
+	var lastInboundNano atomic.Int64
+	var stdioClosed atomic.Bool
+	defer func() {
+		stdioClosed.Store(true)
+		idleTrimMu.Lock()
+		if idleTrimTimer != nil {
+			idleTrimTimer.Stop()
+			idleTrimTimer = nil
+		}
+		done := idleTrimDone
+		idleTrimMu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}()
 
 	var controlPlaneLost atomic.Bool
 	var shuttingDown atomic.Bool
@@ -359,6 +382,61 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 	var inflightMu sync.Mutex
 	inflight := make(map[string]inflightEntry)
+
+	cancelIdleTrim := func() {
+		idleTrimMu.Lock()
+		if idleTrimTimer != nil {
+			idleTrimTimer.Stop()
+		}
+		idleTrimMu.Unlock()
+	}
+
+	scheduleIdleTrim := func() {
+		if stdioClosed.Load() {
+			return
+		}
+		idleTrimMu.Lock()
+		defer idleTrimMu.Unlock()
+		if stdioClosed.Load() {
+			return
+		}
+		if idleTrimTimer != nil {
+			idleTrimTimer.Reset(10 * time.Millisecond)
+			return
+		}
+		idleTrimTimer = time.AfterFunc(10*time.Millisecond, func() {
+			if stdioClosed.Load() {
+				return
+			}
+			idleTrimMu.Lock()
+			if stdioClosed.Load() || idleTrimDone != nil {
+				idleTrimMu.Unlock()
+				return
+			}
+			done := make(chan struct{})
+			idleTrimDone = done
+			idleTrimMu.Unlock()
+			defer func() {
+				close(done)
+				idleTrimMu.Lock()
+				if idleTrimDone == done {
+					idleTrimDone = nil
+				}
+				idleTrimMu.Unlock()
+			}()
+
+			inflightMu.Lock()
+			empty := len(inflight) == 0
+			inflightMu.Unlock()
+			if !empty || stdioClosed.Load() || time.Since(time.Unix(0, lastInboundNano.Load())) < 8*time.Millisecond {
+				return
+			}
+			if callsSinceTrim.Swap(0) > 0 {
+				runtime.GC()
+				debug.FreeOSMemory()
+			}
+		})
+	}
 
 	var internalMu sync.Mutex
 	internalInflight := make(map[string]chan *protocol.JSONRPCEnvelope)
@@ -715,6 +793,20 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 					return nil, false
 				}
 
+				if entry.meta.method == "tools/call" {
+					if postFirstCallFreed.CompareAndSwap(false, true) {
+						runtime.GC()
+						debug.FreeOSMemory()
+					} else if callsSinceTrim.Add(1) >= 4 {
+						inflightMu.Lock()
+						empty := len(inflight) == 0
+						inflightMu.Unlock()
+						if empty && !stdioClosed.Load() {
+							scheduleIdleTrim()
+						}
+					}
+				}
+
 				raw, merr := env.MarshalJSON()
 				if merr != nil {
 					return nil, false
@@ -744,7 +836,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	go func() {
 		defer close(childOutDone)
 		defer wakeInternalInflight()
-		br := bufio.NewReaderSize(childStdout, 64*1024)
+		br := bufio.NewReaderSize(childStdout, 16*1024)
 		for {
 			line, rerr := readBoundedLine(br, maxFrameBytes)
 			if rerr != nil {
@@ -1579,7 +1671,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	}
 
 	// Read client stdin frames until EOF or ctx cancellation.
-	stdinReader := bufio.NewReaderSize(stdin, 64*1024)
+	stdinReader := bufio.NewReaderSize(stdin, 16*1024)
 	for {
 		if ctx.Err() != nil {
 			break
@@ -1602,6 +1694,8 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		if len(trimmed) == 0 {
 			continue
 		}
+		lastInboundNano.Store(time.Now().UnixNano())
+		cancelIdleTrim()
 
 		// Parse frame (duplicate keys, depth, batch version matrix).
 		items, isBatch, perr := protocol.ParseFrame(trimmed, sm.NegotiatedVersion(), maxJSONDepth)
@@ -1733,7 +1827,21 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	}
 	<-monitorDone
 
-	waitErr := procHandle.Wait()
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- procHandle.Wait()
+	}()
+
+	var waitErr error
+	graceTimer := time.NewTimer(defaultChildExitGrace)
+	select {
+	case waitErr = <-waitDone:
+		graceTimer.Stop()
+	case <-graceTimer.C:
+		_ = procHandle.Kill()
+		waitErr = <-waitDone
+	}
+
 	if sm.SessionState() == protocol.SessionStateKilled || controlPlaneLost.Load() || ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -1889,20 +1997,75 @@ func runFailClosedLoop(ctx context.Context, stdin io.Reader, stdout io.Writer, s
 	}
 }
 
+var readLineScratchPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 16*1024)
+		return &b
+	},
+}
+
 // readBoundedLine reads one '\n'-terminated line up to maxBytes without unbounded memory growth.
 // If a line exceeds maxBytes, it drains until '\n' or EOF and returns -32002 (ErrFrameLimitExceeded).
+// The returned slice is always independently owned by the caller.
 func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = config.DefaultMaxFrameBytes
 	}
-	var buf []byte
-	exceeded := false
+	frag, err := r.ReadSlice('\n')
+	if err == nil {
+		if len(frag) > maxBytes {
+			return nil, &protocol.ProtocolError{
+				Code:    protocol.ErrFrameLimitExceeded,
+				Message: fmt.Sprintf("frame exceeds max_frame_bytes (%d)", maxBytes),
+			}
+		}
+		trimmed := bytes.TrimRight(frag, "\r\n")
+		out := make([]byte, len(trimmed))
+		copy(out, trimmed)
+		return out, nil
+	}
+	if errors.Is(err, io.EOF) {
+		if len(frag) == 0 {
+			return nil, io.EOF
+		}
+		if len(frag) > maxBytes {
+			return nil, &protocol.ProtocolError{
+				Code:    protocol.ErrFrameLimitExceeded,
+				Message: fmt.Sprintf("frame exceeds max_frame_bytes (%d)", maxBytes),
+			}
+		}
+		trimmed := bytes.TrimRight(frag, "\r\n")
+		out := make([]byte, len(trimmed))
+		copy(out, trimmed)
+		return out, nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return nil, err
+	}
+
+	exceeded := len(frag) > maxBytes
+	var (
+		scratchPtr *[]byte
+		buf        []byte
+	)
+	if !exceeded {
+		scratchPtr = readLineScratchPool.Get().(*[]byte)
+		buf = (*scratchPtr)[:0]
+		buf = append(buf, frag...)
+		defer func() {
+			if cap(buf) <= 1<<20 {
+				*scratchPtr = buf[:0]
+				readLineScratchPool.Put(scratchPtr)
+			}
+		}()
+	}
+
 	for {
-		frag, err := r.ReadSlice('\n')
+		frag, err = r.ReadSlice('\n')
 		if !exceeded {
 			if len(buf)+len(frag) > maxBytes {
 				exceeded = true
-				buf = nil
+				buf = buf[:0]
 			} else if len(frag) > 0 {
 				buf = append(buf, frag...)
 			}
@@ -1914,7 +2077,10 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 					Message: fmt.Sprintf("frame exceeds max_frame_bytes (%d)", maxBytes),
 				}
 			}
-			return bytes.TrimRight(buf, "\r\n"), nil
+			trimmed := bytes.TrimRight(buf, "\r\n")
+			out := make([]byte, len(trimmed))
+			copy(out, trimmed)
+			return out, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
@@ -1932,7 +2098,10 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 			if len(buf) == 0 {
 				return nil, io.EOF
 			}
-			return bytes.TrimRight(buf, "\r\n"), nil
+			trimmed := bytes.TrimRight(buf, "\r\n")
+			out := make([]byte, len(trimmed))
+			copy(out, trimmed)
+			return out, nil
 		}
 		return nil, err
 	}

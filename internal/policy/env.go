@@ -107,8 +107,11 @@ func looksLikeSecretValue(val string) bool {
 	if trimmed == "" || IsEnvPlaceholder(trimmed) {
 		return false
 	}
-	for _, pat := range standardSecretPatterns {
-		locs := pat.re.FindAllStringIndex(trimmed, -1)
+	for _, pat := range getStandardSecretPatterns() {
+		if !shouldScanSecretRule(pat.ruleID, trimmed) {
+			continue
+		}
+		locs := pat.regex().FindAllStringIndex(trimmed, -1)
 		for _, loc := range locs {
 			if !isBenignSecretMatch(pat.ruleID, trimmed[loc[0]:loc[1]]) {
 				return true

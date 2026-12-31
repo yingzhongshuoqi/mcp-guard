@@ -593,7 +593,50 @@ func decodeArgumentsWithNumber(raw json.RawMessage) (any, error) {
 	return val, nil
 }
 
+func isPlainASCIIForCEL(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func canReuseMapForCEL(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return isPlainASCIIForCEL(x)
+	case bool, nil, int64, float64:
+		return true
+	case json.Number:
+		return false
+	case []any:
+		for _, elem := range x {
+			if !canReuseMapForCEL(elem) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		for k, val := range x {
+			if !isPlainASCIIForCEL(k) || !canReuseMapForCEL(val) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func normalizeValuesForCEL(v any) (any, error) {
+	if canReuseMapForCEL(v) {
+		return v, nil
+	}
+	return normalizeValuesForCELSlow(v)
+}
+
+func normalizeValuesForCELSlow(v any) (any, error) {
 	switch x := v.(type) {
 	case json.Number:
 		if i, err := x.Int64(); err == nil {
@@ -607,6 +650,17 @@ func normalizeValuesForCEL(v any) (any, error) {
 		return protocol.NormalizeNFKCStripCf(x), nil
 	case map[string]any:
 		out := make(map[string]any, len(x))
+		if len(x) <= 1 {
+			for k, val := range x {
+				normKey := protocol.NormalizeNFKCStripCf(k)
+				normVal, err := normalizeValuesForCELSlow(val)
+				if err != nil {
+					return nil, err
+				}
+				out[normKey] = normVal
+			}
+			return out, nil
+		}
 		keys := make([]string, 0, len(x))
 		for k := range x {
 			keys = append(keys, k)
@@ -617,7 +671,7 @@ func normalizeValuesForCEL(v any) (any, error) {
 			if _, exists := out[normKey]; exists {
 				return nil, fmt.Errorf("duplicate normalized argument key %q", normKey)
 			}
-			normVal, err := normalizeValuesForCEL(x[k])
+			normVal, err := normalizeValuesForCELSlow(x[k])
 			if err != nil {
 				return nil, err
 			}
@@ -627,7 +681,7 @@ func normalizeValuesForCEL(v any) (any, error) {
 	case []any:
 		out := make([]any, len(x))
 		for i, elem := range x {
-			normElem, err := normalizeValuesForCEL(elem)
+			normElem, err := normalizeValuesForCELSlow(elem)
 			if err != nil {
 				return nil, err
 			}

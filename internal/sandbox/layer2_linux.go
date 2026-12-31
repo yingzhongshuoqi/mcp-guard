@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -343,43 +344,101 @@ func clampToMax(val, max uint64) uint64 {
 	return val
 }
 
+func isASCIIPID(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseFirstASCIIInt(b []byte) (int, bool) {
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	if i >= len(b) || b[i] < '0' || b[i] > '9' {
+		return 0, false
+	}
+	val := 0
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		val = val*10 + int(b[i]-'0')
+		i++
+	}
+	return val, true
+}
+
 // countUIDTasks scans /proc/*/status to count active threads/tasks owned by uid.
 func countUIDTasks(uid int) int {
+	if uid < 0 {
+		return 0
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return 0
 	}
 	total := 0
+	uid32 := uint32(uid)
+	buf := make([]byte, 0, 4096)
+	var st unix.Stat_t
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() || len(name) == 0 || name[0] < '0' || name[0] > '9' {
+		if !entry.IsDir() || !isASCIIPID(name) {
 			continue
 		}
-		if _, err := strconv.Atoi(name); err != nil {
+		procDir := "/proc/" + name
+		if err := unix.Stat(procDir, &st); err != nil || st.Uid != uid32 {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join("/proc", name, "status"))
+		f, err := os.Open(procDir + "/status")
 		if err != nil {
 			continue
 		}
-		var (
-			realUID = -1
-			threads = 1
-		)
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "Uid:") {
-				fields := strings.Fields(line[4:])
-				if len(fields) >= 1 {
-					if v, err := strconv.Atoi(fields[0]); err == nil {
-						realUID = v
-					}
+		buf = buf[:0]
+		readFailed := false
+		for {
+			if len(buf) == cap(buf) {
+				if cap(buf) >= 64*1024 {
+					break
 				}
-			} else if strings.HasPrefix(line, "Threads:") {
-				fields := strings.Fields(line[8:])
-				if len(fields) >= 1 {
-					if v, err := strconv.Atoi(fields[0]); err == nil && v > 0 {
-						threads = v
-					}
+				grown := make([]byte, len(buf), cap(buf)*2)
+				copy(grown, buf)
+				buf = grown
+			}
+			n, rerr := f.Read(buf[len(buf):cap(buf)])
+			buf = buf[:len(buf)+n]
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					readFailed = true
+				}
+				break
+			}
+		}
+		_ = f.Close()
+		if readFailed {
+			continue
+		}
+		realUID := -1
+		threads := 1
+		foundUID := false
+		foundThreads := false
+		rem := buf
+		for len(rem) > 0 && (!foundUID || !foundThreads) {
+			line, rest, _ := bytes.Cut(rem, []byte{'\n'})
+			rem = rest
+			if bytes.HasPrefix(line, []byte("Uid:")) {
+				if v, ok := parseFirstASCIIInt(line[4:]); ok {
+					realUID = v
+					foundUID = true
+				}
+			} else if bytes.HasPrefix(line, []byte("Threads:")) {
+				if v, ok := parseFirstASCIIInt(line[8:]); ok && v > 0 {
+					threads = v
+					foundThreads = true
 				}
 			}
 		}

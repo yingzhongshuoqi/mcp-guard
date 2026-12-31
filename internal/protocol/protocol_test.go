@@ -694,3 +694,172 @@ func TestHITLSuspensionRefCountingAndTerminalPreservation(t *testing.T) {
 		t.Fatalf("state after Close+Resume = %s, want CLOSED", smClose.SessionState())
 	}
 }
+
+func TestJSONRPCEnvelope_MarshalJSON_EscapingAndRoundTrip(t *testing.T) {
+	// Include control chars, quotes/backslash, HTML chars < & >, U+2028/U+2029,
+	// multibyte UTF-8, and invalid UTF-8 bytes in Method, Extra key, and Extra value.
+	specialMethod := "tools/call\x00\x01\b\f\n\r\t\x1b\"\\<>&\u2028\u2029中文\xff\x80"
+	env := JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("  7  "),
+		Method:  specialMethod,
+		Params:  json.RawMessage("{\n  \"k\": 1,\n  \"s\": \"a b\"\n}"),
+		Extra: map[string]json.RawMessage{
+			"k\b\f\n\u2028<>&\xff": json.RawMessage(`"v"`),
+			"empty_ws":              json.RawMessage("   \t\n "),
+		},
+	}
+
+	out, err := env.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON failed: %v", err)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("MarshalJSON produced invalid JSON: %s", out)
+	}
+	if bytes.Contains(out, []byte("\n")) {
+		t.Fatalf("expected single-line JSON, got: %s", out)
+	}
+
+	outStr := string(out)
+	// Verify RFC 8259 escapes & SetEscapeHTML(false) semantics.
+	for _, mustContain := range []string{
+		`\u0000`, `\u0001`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u001b`, `\"`, `\\`,
+		`<>&`, `\u2028`, `\u2029`, `中文`, `\ufffd`,
+	} {
+		if !strings.Contains(outStr, mustContain) {
+			t.Fatalf("MarshalJSON output missing %q: %s", mustContain, outStr)
+		}
+	}
+	for _, forbidden := range []string{`\u003c`, `\u003e`, `\u0026`, `\a`, `\v`, `\x1b`, `\'`} {
+		if strings.Contains(outStr, forbidden) {
+			t.Fatalf("MarshalJSON output must not contain %q: %s", forbidden, outStr)
+		}
+	}
+	if strings.Contains(outStr, "empty_ws") {
+		t.Fatalf("whitespace-only RawMessage should be omitted: %s", outStr)
+	}
+
+	// Verify round-trip equivalence with encoding/json (SetEscapeHTML(false)).
+	var gotDecoded map[string]any
+	if err := json.Unmarshal(out, &gotDecoded); err != nil {
+		t.Fatalf("json.Unmarshal(MarshalJSON) failed: %v", err)
+	}
+
+	var refBuf bytes.Buffer
+	refEnc := json.NewEncoder(&refBuf)
+	refEnc.SetEscapeHTML(false)
+	refObj := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  specialMethod,
+		"params":  map[string]any{"k": 1, "s": "a b"},
+		"k\b\f\n\u2028<>&\ufffd": "v",
+	}
+	if err := refEnc.Encode(refObj); err != nil {
+		t.Fatalf("refEnc.Encode failed: %v", err)
+	}
+	var wantDecoded map[string]any
+	if err := json.Unmarshal(refBuf.Bytes(), &wantDecoded); err != nil {
+		t.Fatalf("json.Unmarshal(ref) failed: %v", err)
+	}
+
+	gotMethod, _ := gotDecoded["method"].(string)
+	wantMethod, _ := wantDecoded["method"].(string)
+	if gotMethod != wantMethod {
+		t.Fatalf("round-trip method mismatch:\ngot:  %q\nwant: %q", gotMethod, wantMethod)
+	}
+	if gotDecoded["k\b\f\n\u2028<>&\ufffd"] != "v" {
+		t.Fatalf("round-trip extra key mismatch: %#v", gotDecoded)
+	}
+
+	// Invalid RawMessage must fail MarshalJSON rather than silently emitting corrupt JSON.
+	badEnv := JSONRPCEnvelope{JSONRPC: "2.0", Params: json.RawMessage(`{invalid`)}
+	if _, err := badEnv.MarshalJSON(); err == nil {
+		t.Fatal("expected MarshalJSON error for invalid Params RawMessage")
+	}
+}
+
+func TestCanonicalizeJSON_SinglePassEdgeCases(t *testing.T) {
+	// Empty / whitespace-only -> -32600.
+	for _, raw := range [][]byte{nil, []byte(""), []byte("  \t\n ")} {
+		_, err := CanonicalizeJSON(raw, 64)
+		if pe, ok := AsProtocolError(err); !ok || pe.Code != ErrInvalidRequest {
+			t.Fatalf("CanonicalizeJSON(%q) = %v, want -32600", raw, err)
+		}
+	}
+
+	// Duplicate keys at root, nested object, array element, and with null value -> -32600.
+	for _, raw := range []string{
+		`{"a":1,"a":2}`,
+		`{"a":null,"a":1}`,
+		`{"outer":{"x":1,"x":2}}`,
+		`{"arr":[{"k":1},{"k":1,"k":2}]}`,
+	} {
+		_, err := CanonicalizeJSON([]byte(raw), 64)
+		if pe, ok := AsProtocolError(err); !ok || pe.Code != ErrInvalidRequest {
+			t.Fatalf("CanonicalizeJSON(%s) = %v, want -32600", raw, err)
+		}
+	}
+
+	// Trailing tokens -> -32600.
+	for _, raw := range []string{
+		`{"a":1}{"b":2}`,
+		`{"a":1} 123`,
+		`[1] trailing`,
+	} {
+		_, err := CanonicalizeJSON([]byte(raw), 64)
+		if pe, ok := AsProtocolError(err); !ok || pe.Code != ErrInvalidRequest {
+			t.Fatalf("CanonicalizeJSON(%s) = %v, want -32600", raw, err)
+		}
+	}
+
+	// MaxDepth boundary (exact 4 succeeds, 5 fails with -32002, 10000 fails without stack overflow).
+	makeNested := func(depth int) []byte {
+		var b bytes.Buffer
+		for i := 0; i < depth; i++ {
+			b.WriteString(`{"n":`)
+		}
+		b.WriteString("1")
+		for i := 0; i < depth; i++ {
+			b.WriteByte('}')
+		}
+		return b.Bytes()
+	}
+	if got, err := CanonicalizeJSON(makeNested(4), 4); err != nil || string(got) != `{"n":{"n":{"n":{"n":1}}}}` {
+		t.Fatalf("depth 4 failed: got=%s err=%v", got, err)
+	}
+	if _, err := CanonicalizeJSON(makeNested(5), 4); err == nil {
+		if pe, ok := AsProtocolError(err); !ok || pe.Code != ErrFrameLimitExceeded {
+			t.Fatalf("depth 5 want -32002, got %v", err)
+		}
+	} else if pe, ok := AsProtocolError(err); !ok || pe.Code != ErrFrameLimitExceeded {
+		t.Fatalf("depth 5 want -32002, got %v", err)
+	}
+	if _, err := CanonicalizeJSON(makeNested(10000), 64); err == nil {
+		t.Fatal("depth 10000 should fail")
+	} else if pe, ok := AsProtocolError(err); !ok || pe.Code != ErrFrameLimitExceeded {
+		t.Fatalf("depth 10000 want -32002, got %v", err)
+	}
+
+	// Empty containers, scalars, key sorting, < >& unescaped, json.Number fidelity.
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`{  }`, `{}`},
+		{`[  ]`, `[]`},
+		{`null`, `null`},
+		{`9007199254740993`, `9007199254740993`},
+		{`{ "z": [], "a": {}, "m": "x<y>&z", "n": 9007199254740993 }`, `{"a":{},"m":"x<y>&z","n":9007199254740993,"z":[]}`},
+	}
+	for _, tc := range cases {
+		got, err := CanonicalizeJSON([]byte(tc.in), 64)
+		if err != nil {
+			t.Fatalf("CanonicalizeJSON(%s) failed: %v", tc.in, err)
+		}
+		if string(got) != tc.want {
+			t.Fatalf("CanonicalizeJSON(%s) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+}

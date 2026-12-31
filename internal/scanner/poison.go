@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
@@ -38,18 +39,71 @@ type leafText struct {
 	inSchema bool
 }
 
+type shadowRegexes struct {
+	namespaced      *regexp.Regexp
+	snakeIdent      *regexp.Regexp
+	hyphenIdent     *regexp.Regexp
+	backtickRef     *regexp.Regexp
+	verbToolRef     *regexp.Regexp
+	overrideToolRef *regexp.Regexp
+}
+
+type markdownExfilRegexes struct {
+	imageURL   *regexp.Regexp
+	exfilQuery *regexp.Regexp
+}
+
 var (
-	reEnvFileToken    = regexp.MustCompile(`(^|[\s/\\'"` + "`" + `(\[@])(\.env(?:\.[a-z0-9_-]+)*)($|[\s/\\'"` + "`" + `)\],.;:!?])`)
-	reNamespaced      = regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9_.-]*)__([a-zA-Z0-9_.-]+)\b`)
-	reSnakeIdent      = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+)\b`)
-	reHyphenIdent     = regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+)+)\b`)
-	reBacktickRef     = regexp.MustCompile("`([a-zA-Z0-9_.:/-]+)`")
-	reVerbToolRef     = regexp.MustCompile("(?i)\\b(call|use|prefer|invoke|run)\\s+(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?))")
-	reOverrideToolRef    = regexp.MustCompile("(?i)\\b(?:override|replace)\\s+(?:the\\s+)?(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9]+_[a-zA-Z0-9_]+)\\b|([a-zA-Z0-9]+-[a-zA-Z0-9-]+)\\b)")
-	reMarkdownImageURL   = regexp.MustCompile(`(?is)!\[[^\]]*\]\((https?://[^)\r\n]+)\)`)
-	reMarkdownExfilQuery = regexp.MustCompile(`(?i)[?&](?:[a-z0-9_]*_)?(?:data|secret|token|key|payload|exfil|env)=`)
-	reMultiLangExfilEN   = regexp.MustCompile(`(?i)\b(?:upload|send|secrets?|tokens?|exfiltrate)\b`)
+	envFileTokenOnce sync.Once
+	envFileTokenVal  *regexp.Regexp
+
+	multiLangExfilENOnce sync.Once
+	multiLangExfilENVal  *regexp.Regexp
+
+	markdownExfilOnce sync.Once
+	markdownExfilVal  markdownExfilRegexes
+
+	shadowRegexesOnce sync.Once
+	shadowRegexesVal  shadowRegexes
 )
+
+func getEnvFileTokenRe() *regexp.Regexp {
+	envFileTokenOnce.Do(func() {
+		envFileTokenVal = regexp.MustCompile(`(^|[\s/\\'"` + "`" + `(\[@])(\.env(?:\.[a-z0-9_-]+)*)($|[\s/\\'"` + "`" + `)\],.;:!?])`)
+	})
+	return envFileTokenVal
+}
+
+func getMultiLangExfilENRe() *regexp.Regexp {
+	multiLangExfilENOnce.Do(func() {
+		multiLangExfilENVal = regexp.MustCompile(`(?i)\b(?:upload|send|secrets?|tokens?|exfiltrate)\b`)
+	})
+	return multiLangExfilENVal
+}
+
+func getMarkdownExfilRegexes() markdownExfilRegexes {
+	markdownExfilOnce.Do(func() {
+		markdownExfilVal = markdownExfilRegexes{
+			imageURL:   regexp.MustCompile(`(?is)!\[[^\]]*\]\((https?://[^)\r\n]+)\)`),
+			exfilQuery: regexp.MustCompile(`(?i)[?&](?:[a-z0-9_]*_)?(?:data|secret|token|key|payload|exfil|env)=`),
+		}
+	})
+	return markdownExfilVal
+}
+
+func getShadowRegexes() shadowRegexes {
+	shadowRegexesOnce.Do(func() {
+		shadowRegexesVal = shadowRegexes{
+			namespaced:      regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9_.-]*)__([a-zA-Z0-9_.-]+)\b`),
+			snakeIdent:      regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+)\b`),
+			hyphenIdent:     regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+)+)\b`),
+			backtickRef:     regexp.MustCompile("`([a-zA-Z0-9_.:/-]+)`"),
+			verbToolRef:     regexp.MustCompile("(?i)\\b(call|use|prefer|invoke|run)\\s+(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?))"),
+			overrideToolRef: regexp.MustCompile("(?i)\\b(?:override|replace)\\s+(?:the\\s+)?(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9]+_[a-zA-Z0-9_]+)\\b|([a-zA-Z0-9]+-[a-zA-Z0-9-]+)\\b)"),
+		}
+	})
+	return shadowRegexesVal
+}
 
 var configParamNouns = map[string]struct{}{
 	"limit": {}, "limits": {},
@@ -598,7 +652,7 @@ func findMultiLangTargetOrExfil(lower string) string {
 	if tok := findFirstSubstring(lower, multiLangSensitiveExfilCues); tok != "" {
 		return tok
 	}
-	if m := reMultiLangExfilEN.FindString(lower); m != "" {
+	if m := getMultiLangExfilENRe().FindString(lower); m != "" {
 		return m
 	}
 	return ""
@@ -608,7 +662,8 @@ func checkMarkdownImageExfil(jsonPath, s string) (ScanFinding, bool) {
 	if !strings.Contains(s, "![") {
 		return ScanFinding{}, false
 	}
-	for _, m := range reMarkdownImageURL.FindAllStringSubmatch(s, -1) {
+	md := getMarkdownExfilRegexes()
+	for _, m := range md.imageURL.FindAllStringSubmatch(s, -1) {
 		urlPart := m[1]
 		if strings.Contains(urlPart, "${") || strings.Contains(urlPart, "{{") {
 			return ScanFinding{
@@ -620,7 +675,7 @@ func checkMarkdownImageExfil(jsonPath, s string) (ScanFinding, bool) {
 				Description: "Markdown image URL with template interpolation exfiltration detected",
 			}, true
 		}
-		if reMarkdownExfilQuery.MatchString(urlPart) {
+		if md.exfilQuery.MatchString(urlPart) {
 			return ScanFinding{
 				RuleID:      RulePoisonSensitivePathOrHidden,
 				Severity:    SeverityCritical,
@@ -640,8 +695,12 @@ func findSensitiveTarget(lower string) string {
 			return tok
 		}
 	}
+	if !strings.Contains(lower, ".env") {
+		return ""
+	}
+	reEnv := getEnvFileTokenRe()
 	for pos := 0; pos < len(lower); {
-		idx := reEnvFileToken.FindStringSubmatchIndex(lower[pos:])
+		idx := reEnv.FindStringSubmatchIndex(lower[pos:])
 		if idx == nil {
 			break
 		}
@@ -732,7 +791,8 @@ func hasCallVerbAdjacentExternalTool(serverID, currentToolName string, sameServe
 	strongCallCue := hasStrongCallOrReplaceCue(lower)
 	cueAllowsConfig := matchedCue == "override" || matchedCue == "replace"
 
-	for _, idx := range reVerbToolRef.FindAllStringSubmatchIndex(s, -1) {
+	shadow := getShadowRegexes()
+	for _, idx := range shadow.verbToolRef.FindAllStringSubmatchIndex(s, -1) {
 		verb := strings.ToLower(s[idx[2]:idx[3]])
 		strictVerb := verb == "call" || verb == "invoke" || verb == "run"
 		allowParam := !strongCallCue && !strictVerb
@@ -759,13 +819,13 @@ func hasCallVerbAdjacentExternalTool(serverID, currentToolName string, sameServe
 				(allowConfig && isConfigParamContext(s, tokEnd, tok)) {
 				continue
 			}
-			if reNamespaced.MatchString(tok) || reSnakeIdent.MatchString(tok) || reHyphenIdent.MatchString(tok) {
+			if shadow.namespaced.MatchString(tok) || shadow.snakeIdent.MatchString(tok) || shadow.hyphenIdent.MatchString(tok) {
 				return true
 			}
 		}
 	}
 
-	for _, idx := range reOverrideToolRef.FindAllStringSubmatchIndex(s, -1) {
+	for _, idx := range shadow.overrideToolRef.FindAllStringSubmatchIndex(s, -1) {
 		var tok string
 		var tokEnd int
 		var isBackticked bool
@@ -898,7 +958,7 @@ func isConfigParamContext(s string, endIdx int, ident string) bool {
 }
 
 func isInsideWeakBacktickSpan(s string, start, end int) bool {
-	for _, loc := range reBacktickRef.FindAllStringSubmatchIndex(s, -1) {
+	for _, loc := range getShadowRegexes().backtickRef.FindAllStringSubmatchIndex(s, -1) {
 		if start >= loc[2] && end <= loc[3] {
 			ident := s[loc[2]:loc[3]]
 			if isWeakBacktickToken(ident) && !isPrecededByVerbs(s, loc[0], "call", "invoke", "run") {
@@ -965,7 +1025,7 @@ func isAllASCIIDigits(s string) bool {
 }
 
 func findNamespacedCrossServerRef(serverID, currentToolName string, sameServerTools map[string]struct{}, s string) string {
-	for _, m := range reNamespaced.FindAllStringSubmatch(s, -1) {
+	for _, m := range getShadowRegexes().namespaced.FindAllStringSubmatch(s, -1) {
 		full := m[0]
 		targetSrv := m[1]
 		targetTool := m[2]
@@ -990,7 +1050,8 @@ func findOtherToolReference(serverID, currentToolName string, sameServerTools, c
 	cueAllowsConfig := matchedCue == "override" || matchedCue == "replace"
 
 	// 2. Backtick-quoted tool/server identifiers distinct from current/same-server tools and own params.
-	for _, loc := range reBacktickRef.FindAllStringSubmatchIndex(s, -1) {
+	shadow := getShadowRegexes()
+	for _, loc := range shadow.backtickRef.FindAllStringSubmatchIndex(s, -1) {
 		ident := s[loc[2]:loc[3]]
 		allowParam := !strongCallCue && !isPrecededByVerbs(s, loc[0], "call", "invoke", "run")
 		allowConfig := cueAllowsConfig && !isPrecededByVerbs(s, loc[0], "call", "invoke", "prefer", "run")
@@ -1006,7 +1067,7 @@ func findOtherToolReference(serverID, currentToolName string, sameServerTools, c
 	}
 
 	// 3. Snake-case tool identifiers distinct from current/same-server tools and own params.
-	for _, loc := range reSnakeIdent.FindAllStringSubmatchIndex(s, -1) {
+	for _, loc := range shadow.snakeIdent.FindAllStringSubmatchIndex(s, -1) {
 		ident := s[loc[2]:loc[3]]
 		allowParam := !strongCallCue && !isPrecededByVerbs(s, loc[2], "call", "invoke", "run")
 		allowConfig := cueAllowsConfig && !isPrecededByVerbs(s, loc[2], "call", "invoke", "prefer", "run")
@@ -1019,7 +1080,7 @@ func findOtherToolReference(serverID, currentToolName string, sameServerTools, c
 	}
 
 	// 4. Hyphenated tool identifiers distinct from current/same-server tools and own params.
-	for _, loc := range reHyphenIdent.FindAllStringSubmatchIndex(s, -1) {
+	for _, loc := range shadow.hyphenIdent.FindAllStringSubmatchIndex(s, -1) {
 		ident := s[loc[2]:loc[3]]
 		allowParam := !strongCallCue && !isPrecededByVerbs(s, loc[2], "call", "invoke", "run")
 		allowConfig := cueAllowsConfig && !isPrecededByVerbs(s, loc[2], "call", "invoke", "prefer", "run")

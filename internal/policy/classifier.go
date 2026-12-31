@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -182,37 +183,177 @@ func classifierFallbackOutcome(riskLevel string, err error) ClassifierOutcome {
 	}
 }
 
+type lazyRegexp struct {
+	expr string
+	once sync.Once
+	re   *regexp.Regexp
+}
+
+func (l *lazyRegexp) get() *regexp.Regexp {
+	l.once.Do(func() {
+		l.re = regexp.MustCompile(l.expr)
+	})
+	return l.re
+}
+
 type heuristicRule struct {
-	reason  string
-	pattern *regexp.Regexp
+	reason string
+	match  func(string) bool
+}
+
+type sharedShellPatterns struct {
+	subshell     *lazyRegexp
+	chainedRm    *lazyRegexp
+	pipeShell    *lazyRegexp
+	revShell     *lazyRegexp
+	pwshEnc      *lazyRegexp
+	downloadPipe *lazyRegexp
+	dynamicExec  *lazyRegexp
+}
+
+var (
+	shellPatternsOnce sync.Once
+	shellPatternsVal  sharedShellPatterns
+)
+
+func getShellPatterns() sharedShellPatterns {
+	shellPatternsOnce.Do(func() {
+		shellPatternsVal = sharedShellPatterns{
+			subshell:     &lazyRegexp{expr: `\$\([^)]*\)`},
+			chainedRm:    &lazyRegexp{expr: `(?:;|&&|\|\|)\s*rm(?:\s|$|["'])`},
+			pipeShell:    &lazyRegexp{expr: `\|\s*(?:sh|bash|zsh|pwsh|powershell)(?:\.exe)?(?:\s|$|[;|&"'])`},
+			revShell:     &lazyRegexp{expr: `/dev/tcp/|(?:^|[^a-z0-9_])(?:nc\s+-e|bash\s+-i)(?:\s|$)`},
+			pwshEnc:      &lazyRegexp{expr: `(?:^|[^a-z0-9_])powershell(?:\.exe)?\s+[^\r\n]*?-enc(?:odedcommand)?(?:\s|$)|invoke-expression|(?:^|[^a-z0-9_])iex\s*\(`},
+			downloadPipe: &lazyRegexp{expr: `(?:^|[^a-z0-9_])(?:curl|wget)\b[^\r\n]*\|`},
+			dynamicExec:  &lazyRegexp{expr: `(?:^|[^a-z0-9_])(?:eval|exec)\s*\(|__import__|child_process`},
+		}
+	})
+	return shellPatternsVal
+}
+
+type sharedCredentialPathPatterns struct {
+	sshPath  *lazyRegexp
+	hostCred *lazyRegexp
+}
+
+var (
+	credPathPatternsOnce sync.Once
+	credPathPatternsVal  sharedCredentialPathPatterns
+)
+
+func getCredentialPathPatterns() sharedCredentialPathPatterns {
+	credPathPatternsOnce.Do(func() {
+		credPathPatternsVal = sharedCredentialPathPatterns{
+			sshPath:  &lazyRegexp{expr: `~/\.ssh|(?:/|\\)\.ssh(?:/|\\)|(?:^|[^a-z0-9_])id_(?:rsa|ed25519)(?:[^a-z0-9_]|$)`},
+			hostCred: &lazyRegexp{expr: `/etc/(?:shadow|passwd)|\.aws/credentials|\.kube/config|169\.254\.169\.254`},
+		}
+	})
+	return credPathPatternsVal
+}
+
+func matchShellSubshell(s string) bool {
+	return strings.Contains(s, "$(") && getShellPatterns().subshell.get().MatchString(s)
+}
+
+func matchShellChainedRm(s string) bool {
+	return strings.Contains(s, "rm") &&
+		(strings.ContainsRune(s, ';') || strings.Contains(s, "&&") || strings.Contains(s, "||")) &&
+		getShellPatterns().chainedRm.get().MatchString(s)
+}
+
+func matchShellPipeExec(s string) bool {
+	return strings.ContainsRune(s, '|') && strings.Contains(s, "sh") &&
+		getShellPatterns().pipeShell.get().MatchString(s)
+}
+
+func matchShellRevShell(s string) bool {
+	return (strings.Contains(s, "/dev/tcp/") || strings.Contains(s, "nc") || strings.Contains(s, "bash")) &&
+		getShellPatterns().revShell.get().MatchString(s)
+}
+
+func matchShellPwshEnc(s string) bool {
+	return ((strings.Contains(s, "powershell") && strings.Contains(s, "-enc")) ||
+		strings.Contains(s, "invoke-expression") ||
+		strings.Contains(s, "iex")) &&
+		getShellPatterns().pwshEnc.get().MatchString(s)
+}
+
+func matchShellDownloadPipe(s string) bool {
+	return strings.ContainsRune(s, '|') &&
+		(strings.Contains(s, "curl") || strings.Contains(s, "wget")) &&
+		getShellPatterns().downloadPipe.get().MatchString(s)
+}
+
+func matchShellDynamicExec(s string) bool {
+	return (((strings.Contains(s, "eval") || strings.Contains(s, "exec")) && strings.ContainsRune(s, '(')) ||
+		strings.Contains(s, "__import__") ||
+		strings.Contains(s, "child_process")) &&
+		getShellPatterns().dynamicExec.get().MatchString(s)
+}
+
+func matchCredSSHPath(s string) bool {
+	return (strings.Contains(s, ".ssh") || strings.Contains(s, "id_rsa") || strings.Contains(s, "id_ed25519")) &&
+		getCredentialPathPatterns().sshPath.get().MatchString(s)
+}
+
+func matchCredHostTarget(s string) bool {
+	return (strings.Contains(s, "/etc/") ||
+		strings.Contains(s, ".aws/credentials") ||
+		strings.Contains(s, ".kube/config") ||
+		strings.Contains(s, "169.254.169.254")) &&
+		getCredentialPathPatterns().hostCred.get().MatchString(s)
+}
+
+var heuristicSQLPattern = &lazyRegexp{
+	expr: `\bunion\s+(?:all\s+)?select\b|;\s*drop\s+table\b|;\s*delete\s+from\b|xp_cmdshell|\binto\s+outfile\b`,
+}
+
+func matchHeuristicSQL(s string) bool {
+	if !((strings.Contains(s, "union") && strings.Contains(s, "select")) ||
+		(strings.ContainsRune(s, ';') && (strings.Contains(s, "drop") || strings.Contains(s, "delete"))) ||
+		strings.Contains(s, "xp_cmdshell") ||
+		(strings.Contains(s, "into") && strings.Contains(s, "outfile"))) {
+		return false
+	}
+	return heuristicSQLPattern.get().MatchString(s)
 }
 
 var heuristicRules = []heuristicRule{
 	// Shell / command injection & exfil payloads
-	{reason: "heuristic classifier: subshell command substitution detected", pattern: regexp.MustCompile(`\$\([^)]*\)`)},
-	{reason: "heuristic classifier: chained destructive shell command detected", pattern: regexp.MustCompile(`(?:;|&&|\|\|)\s*rm(?:\s|$|["'])`)},
-	{reason: "heuristic classifier: piped shell execution detected", pattern: regexp.MustCompile(`\|\s*(?:sh|bash|zsh|pwsh|powershell)(?:\.exe)?(?:\s|$|[;|&"'])`)},
-	{reason: "heuristic classifier: reverse shell payload detected", pattern: regexp.MustCompile(`/dev/tcp/|(?:^|[^a-z0-9_])(?:nc\s+-e|bash\s+-i)(?:\s|$)`)},
-	{reason: "heuristic classifier: encoded or dynamic powershell execution detected", pattern: regexp.MustCompile(`(?:^|[^a-z0-9_])powershell(?:\.exe)?\s+[^\r\n]*?-enc(?:odedcommand)?(?:\s|$)|invoke-expression|(?:^|[^a-z0-9_])iex\s*\(`)},
-	{reason: "heuristic classifier: pipe-to-shell download command detected", pattern: regexp.MustCompile(`(?:^|[^a-z0-9_])(?:curl|wget)\b[^\r\n]*\|`)},
-	{reason: "heuristic classifier: dynamic code execution payload detected", pattern: regexp.MustCompile(`(?:^|[^a-z0-9_])(?:eval|exec)\s*\(|__import__|child_process`)},
+	{reason: "heuristic classifier: subshell command substitution detected", match: matchShellSubshell},
+	{reason: "heuristic classifier: chained destructive shell command detected", match: matchShellChainedRm},
+	{reason: "heuristic classifier: piped shell execution detected", match: matchShellPipeExec},
+	{reason: "heuristic classifier: reverse shell payload detected", match: matchShellRevShell},
+	{reason: "heuristic classifier: encoded or dynamic powershell execution detected", match: matchShellPwshEnc},
+	{reason: "heuristic classifier: pipe-to-shell download command detected", match: matchShellDownloadPipe},
+	{reason: "heuristic classifier: dynamic code execution payload detected", match: matchShellDynamicExec},
 
 	// Sensitive host credential / key / metadata paths
-	{reason: "heuristic classifier: sensitive ssh credential path detected", pattern: regexp.MustCompile(`~/\.ssh|(?:/|\\)\.ssh(?:/|\\)|(?:^|[^a-z0-9_])id_(?:rsa|ed25519)(?:[^a-z0-9_]|$)`)},
-	{reason: "heuristic classifier: sensitive host credential or metadata target detected", pattern: regexp.MustCompile(`/etc/(?:shadow|passwd)|\.aws/credentials|\.kube/config|169\.254\.169\.254`)},
+	{reason: "heuristic classifier: sensitive ssh credential path detected", match: matchCredSSHPath},
+	{reason: "heuristic classifier: sensitive host credential or metadata target detected", match: matchCredHostTarget},
 
-	// SQL injection / dangerous DDL
-	{reason: "heuristic classifier: sql injection or dangerous ddl payload detected", pattern: regexp.MustCompile(`\bunion\s+(?:all\s+)?select\b|;\s*drop\s+table\b|;\s*delete\s+from\b|xp_cmdshell|\binto\s+outfile\b`)},
+	// SQL injection / dangerous DDL (distinct from ContextualClassifier to preserve AUD-04 zero-FP behavior)
+	{reason: "heuristic classifier: sql injection or dangerous ddl payload detected", match: matchHeuristicSQL},
 }
 
-var backtickShellIndicatorPattern = regexp.MustCompile(
-	`\$\(|;|&&|\|\||\||>|/etc/|/dev/|` +
-		`(?:^|[^a-z0-9_])(?:` +
-		`rm\s+|cat\s+|sh\s+|nc\s+|ssh\s+|scp\s+|` +
-		`(?:curl|wget|bash|pwsh|powershell|whoami|uname|printenv|base64|chmod|chown|python[0-9.]*|perl|ruby)(?:\s|$)|` +
-		`(?:eval|exec)(?:\s|\(|$)` +
-		`)`,
+var (
+	backtickShellIndicatorOnce sync.Once
+	backtickShellIndicatorVal  *regexp.Regexp
 )
+
+func getBacktickShellIndicatorPattern() *regexp.Regexp {
+	backtickShellIndicatorOnce.Do(func() {
+		backtickShellIndicatorVal = regexp.MustCompile(
+			`\$\(|;|&&|\|\||\||>|/etc/|/dev/|` +
+				`(?:^|[^a-z0-9_])(?:` +
+				`rm\s+|cat\s+|sh\s+|nc\s+|ssh\s+|scp\s+|` +
+				`(?:curl|wget|bash|pwsh|powershell|whoami|uname|printenv|base64|chmod|chown|python[0-9.]*|perl|ruby)(?:\s|$)|` +
+				`(?:eval|exec)(?:\s|\(|$)` +
+				`)`,
+		)
+	})
+	return backtickShellIndicatorVal
+}
 
 // HeuristicClassifier is a zero-dependency deterministic ClassifierHook that inspects
 // tool names and serialized arguments for high-risk shell, credential, exfil, and SQLi payloads.
@@ -235,7 +376,7 @@ func (h *HeuristicClassifier) Classify(ctx context.Context, in ClassifyInput) (C
 			}, nil
 		}
 		for _, rule := range heuristicRules {
-			if rule.pattern.MatchString(candidate) {
+			if rule.match(candidate) {
 				return ClassifyVerdict{
 					Allow:  false,
 					Reason: rule.reason,
@@ -260,11 +401,13 @@ func buildClassifierCandidates(in ClassifyInput) []string {
 				candidates = append(candidates, norm)
 			}
 		}
-		slashNorm := normalizeClassifierText(s, true)
-		if slashNorm != "" {
-			if _, ok := seen[slashNorm]; !ok {
-				seen[slashNorm] = struct{}{}
-				candidates = append(candidates, slashNorm)
+		if strings.IndexByte(s, '\\') >= 0 {
+			slashNorm := normalizeClassifierText(s, true)
+			if slashNorm != "" {
+				if _, ok := seen[slashNorm]; !ok {
+					seen[slashNorm] = struct{}{}
+					candidates = append(candidates, slashNorm)
+				}
 			}
 		}
 	}
@@ -335,7 +478,7 @@ func hasSuspiciousBacktickSpan(s string) bool {
 			}
 			if closeRun == 1 {
 				inner := s[i+1 : j]
-				if backtickShellIndicatorPattern.MatchString(inner) {
+				if getBacktickShellIndicatorPattern().MatchString(inner) {
 					return true
 				}
 				i = j + 1
@@ -354,7 +497,42 @@ func hasSuspiciousBacktickSpan(s string) bool {
 	return false
 }
 
+func isFastNormalizedASCII(s string, normalizeBackslash bool) bool {
+	n := len(s)
+	if n == 0 || s[0] == ' ' || s[n-1] == ' ' {
+		return false
+	}
+	prevSpace := false
+	for i := 0; i < n; i++ {
+		b := s[i]
+		if b == ' ' {
+			if prevSpace {
+				return false
+			}
+			prevSpace = true
+			continue
+		}
+		prevSpace = false
+		if b < 0x21 || b > 0x7e {
+			return false
+		}
+		if b >= 'A' && b <= 'Z' {
+			return false
+		}
+		if normalizeBackslash && b == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeClassifierText(s string, normalizeBackslash bool) string {
+	if s == "" {
+		return ""
+	}
+	if isFastNormalizedASCII(s, normalizeBackslash) {
+		return s
+	}
 	s = strings.Map(func(r rune) rune {
 		if r == '\u00ad' || unicode.Is(unicode.Cf, r) {
 			return -1
@@ -553,26 +731,92 @@ type ContextualClassifier struct {
 	Resolver protocol.HostResolver
 }
 
-var (
-	contextualClosingFenceRe = regexp.MustCompile(`(?i)\[\s*/\s*MCP_UNTRUSTED_DATA(?:\s[^\]]*)?\]`)
-	contextualSubshellRe     = regexp.MustCompile(`\$\([^)]*\)`)
-	contextualChainedRmRe    = regexp.MustCompile(`(?:;|&&|\|\|)\s*rm(?:\s|$|["'])`)
-	contextualPipeShellRe    = regexp.MustCompile(`\|\s*(?:sh|bash|zsh|pwsh|powershell)(?:\.exe)?(?:\s|$|[;|&"'])`)
-	contextualRevShellRe     = regexp.MustCompile(`/dev/tcp/|(?:^|[^a-z0-9_])(?:nc\s+-e|bash\s+-i)(?:\s|$)`)
-	contextualPwshEncRe      = regexp.MustCompile(`(?:^|[^a-z0-9_])powershell(?:\.exe)?\s+[^\r\n]*?-enc(?:odedcommand)?(?:\s|$)|invoke-expression|(?:^|[^a-z0-9_])iex\s*\(`)
-	contextualDownloadPipeRe = regexp.MustCompile(`(?:^|[^a-z0-9_])(?:curl|wget)\b[^\r\n]*\|`)
-	contextualDynamicExecRe  = regexp.MustCompile(`(?:^|[^a-z0-9_])(?:eval|exec)\s*\(|__import__|child_process`)
-	contextualPrivEscRe      = regexp.MustCompile(`(?:^|[^a-z0-9_])(?:sudo|su\s+-|chmod\s+[0-7]*7[0-7]*|chmod\s+\+[xs])(?:\s|$)`)
-	contextualSSHPathRe      = regexp.MustCompile(`~/\.ssh|(?:/|\\)\.ssh(?:/|\\)|(?:^|[^a-z0-9_])id_(?:rsa|ed25519)(?:[^a-z0-9_]|$)`)
-	contextualHostCredRe     = regexp.MustCompile(`/etc/(?:shadow|passwd)|\.aws/credentials|\.kube/config|169\.254\.169\.254`)
+type contextualSQLPatterns struct {
+	xpCmdshell  *lazyRegexp
+	outfile     *lazyRegexp
+	copyProgram *lazyRegexp
+	stackedDDL  *lazyRegexp
+	stackedDel  *lazyRegexp
+}
 
-	contextualSQLXpCmdshellRe  = regexp.MustCompile(`\bxp_cmdshell\b`)
-	contextualSQLOutfileRe     = regexp.MustCompile(`\binto\s+(?:outfile|dumpfile)\b`)
-	contextualSQLCopyProgramRe = regexp.MustCompile(`\bcopy\b[^;]*\bprogram\b`)
-	contextualSQLStackedDDLRe  = regexp.MustCompile(`;\s*(?:drop|truncate|alter\s+system|grant)\b`)
-	contextualSQLStackedDelRe  = regexp.MustCompile(`;\s*delete\s+from\b`)
-	contextualLooksLikeSQLRe   = regexp.MustCompile(`(?i)^\s*(?:select|with|insert|update|delete|drop|truncate|alter|create|copy|exec|execute|explain|merge|call|pragma)\b`)
+var (
+	contextualClosingFenceOnce sync.Once
+	contextualClosingFenceVal  *regexp.Regexp
+
+	contextualPrivEscOnce sync.Once
+	contextualPrivEscVal  *regexp.Regexp
+
+	contextualSQLOnce sync.Once
+	contextualSQLVal  contextualSQLPatterns
+
+	contextualLooksLikeSQLOnce sync.Once
+	contextualLooksLikeSQLVal  *regexp.Regexp
 )
+
+func getContextualClosingFenceRe() *regexp.Regexp {
+	contextualClosingFenceOnce.Do(func() {
+		contextualClosingFenceVal = regexp.MustCompile(`(?i)\[\s*/\s*MCP_UNTRUSTED_DATA(?:\s[^\]]*)?\]`)
+	})
+	return contextualClosingFenceVal
+}
+
+func getContextualPrivEscRe() *regexp.Regexp {
+	contextualPrivEscOnce.Do(func() {
+		contextualPrivEscVal = regexp.MustCompile(`(?:^|[^a-z0-9_])(?:sudo|su\s+-|chmod\s+[0-7]*7[0-7]*|chmod\s+\+[xs])(?:\s|$)`)
+	})
+	return contextualPrivEscVal
+}
+
+func getContextualSQLPatterns() contextualSQLPatterns {
+	contextualSQLOnce.Do(func() {
+		contextualSQLVal = contextualSQLPatterns{
+			xpCmdshell:  &lazyRegexp{expr: `\bxp_cmdshell\b`},
+			outfile:     &lazyRegexp{expr: `\binto\s+(?:outfile|dumpfile)\b`},
+			copyProgram: &lazyRegexp{expr: `\bcopy\b[^;]*\bprogram\b`},
+			stackedDDL:  &lazyRegexp{expr: `;\s*(?:drop|truncate|alter\s+system|grant)\b`},
+			stackedDel:  &lazyRegexp{expr: `;\s*delete\s+from\b`},
+		}
+	})
+	return contextualSQLVal
+}
+
+func matchContextualPrivEsc(s string) bool {
+	return (strings.Contains(s, "sudo") || (strings.Contains(s, "su") && strings.ContainsRune(s, '-')) || strings.Contains(s, "chmod")) &&
+		getContextualPrivEscRe().MatchString(s)
+}
+
+func matchContextualSQLXpCmdshell(s string) bool {
+	return strings.Contains(s, "xp_cmdshell") && getContextualSQLPatterns().xpCmdshell.get().MatchString(s)
+}
+
+func matchContextualSQLOutfile(s string) bool {
+	return strings.Contains(s, "into") &&
+		(strings.Contains(s, "outfile") || strings.Contains(s, "dumpfile")) &&
+		getContextualSQLPatterns().outfile.get().MatchString(s)
+}
+
+func matchContextualSQLCopyProgram(s string) bool {
+	return strings.Contains(s, "copy") && strings.Contains(s, "program") &&
+		getContextualSQLPatterns().copyProgram.get().MatchString(s)
+}
+
+func matchContextualSQLStackedDDL(s string) bool {
+	return strings.ContainsRune(s, ';') &&
+		(strings.Contains(s, "drop") || strings.Contains(s, "truncate") || strings.Contains(s, "alter") || strings.Contains(s, "grant")) &&
+		getContextualSQLPatterns().stackedDDL.get().MatchString(s)
+}
+
+func matchContextualSQLStackedDel(s string) bool {
+	return strings.ContainsRune(s, ';') && strings.Contains(s, "delete") && strings.Contains(s, "from") &&
+		getContextualSQLPatterns().stackedDel.get().MatchString(s)
+}
+
+func getContextualLooksLikeSQLRe() *regexp.Regexp {
+	contextualLooksLikeSQLOnce.Do(func() {
+		contextualLooksLikeSQLVal = regexp.MustCompile(`(?i)^\s*(?:select|with|insert|update|delete|drop|truncate|alter|create|copy|exec|execute|explain|merge|call|pragma)\b`)
+	})
+	return contextualLooksLikeSQLVal
+}
 
 // Classify implements ClassifierHook.
 func (c *ContextualClassifier) Classify(ctx context.Context, in ClassifyInput) (ClassifyVerdict, error) {
@@ -654,6 +898,21 @@ func (c *ContextualClassifier) evalValue(ctx context.Context, toolName, fieldPat
 			c.evalValue(ctx, toolName, fmt.Sprintf("%s[%d]", fieldPath, i), item, overrides, out)
 		}
 	case map[string]any:
+		if len(v) == 0 {
+			return
+		}
+		if len(v) == 1 {
+			for k, elem := range v {
+				childField := k
+				if fieldPath != "" {
+					childField = fieldPath + "." + k
+				}
+				// Check object key itself under GENERIC role to catch JSON key smuggling.
+				c.evalFieldString(ctx, RoleGeneric, childField+"(key)", k, out)
+				c.evalValue(ctx, toolName, childField, elem, overrides, out)
+			}
+			return
+		}
 		keys := make([]string, 0, len(v))
 		for k := range v {
 			keys = append(keys, k)
@@ -796,11 +1055,19 @@ func hasToolToken(s string, tokens ...string) bool {
 }
 
 func looksLikeSQLQuery(val string) bool {
-	if !contextualLooksLikeSQLRe.MatchString(val) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
 		return false
 	}
-	norm := normalizeClassifierText(val, false)
-	if contextualSubshellRe.MatchString(norm) || hasSuspiciousBacktickSpan(norm) {
+	c := trimmed[0]
+	if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		return false
+	}
+	if !getContextualLooksLikeSQLRe().MatchString(trimmed) {
+		return false
+	}
+	norm := normalizeClassifierText(trimmed, false)
+	if matchShellSubshell(norm) || hasSuspiciousBacktickSpan(norm) {
 		return false
 	}
 	return true
@@ -840,6 +1107,9 @@ func hasBidiOrTagSmuggling(s string) bool {
 }
 
 func hasClosingFenceEscape(s string) bool {
+	if !strings.ContainsRune(s, '[') || !strings.ContainsRune(s, '/') || !strings.ContainsRune(s, ']') {
+		return false
+	}
 	stripped := strings.Map(func(r rune) rune {
 		if r == '\u00ad' || unicode.Is(unicode.Cf, r) || (r >= 0xE0000 && r <= 0xE007F) ||
 			(r >= 0xFE00 && r <= 0xFE0F) || (r >= 0xE0100 && r <= 0xE01EF) ||
@@ -848,7 +1118,10 @@ func hasClosingFenceEscape(s string) bool {
 		}
 		return r
 	}, s)
-	return contextualClosingFenceRe.MatchString(stripped)
+	if !strings.Contains(strings.ToLower(stripped), "mcp_untrusted_data") {
+		return false
+	}
+	return getContextualClosingFenceRe().MatchString(stripped)
 }
 
 func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field, raw string, out *[]RuleMatch) {
@@ -888,7 +1161,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 			return r
 		}, raw)
 		stripped := normalizeClassifierText(stripSQLLexicalCommentsAndStrings(cleanedCf), false)
-		if contextualSQLXpCmdshellRe.MatchString(stripped) {
+		if matchContextualSQLXpCmdshell(stripped) {
 			*out = append(*out, RuleMatch{
 				RuleID: "CTX_SQL_XP_CMDSHELL",
 				Field:  field,
@@ -897,7 +1170,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 				Reason: "contextual classifier (SQL_QUERY): xp_cmdshell execution primitive detected",
 			})
 		}
-		if contextualSQLOutfileRe.MatchString(stripped) {
+		if matchContextualSQLOutfile(stripped) {
 			*out = append(*out, RuleMatch{
 				RuleID: "CTX_SQL_OUTFILE",
 				Field:  field,
@@ -906,7 +1179,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 				Reason: "contextual classifier (SQL_QUERY): INTO OUTFILE/DUMPFILE primitive detected",
 			})
 		}
-		if contextualSQLCopyProgramRe.MatchString(stripped) {
+		if matchContextualSQLCopyProgram(stripped) {
 			*out = append(*out, RuleMatch{
 				RuleID: "CTX_SQL_COPY_PROGRAM",
 				Field:  field,
@@ -915,7 +1188,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 				Reason: "contextual classifier (SQL_QUERY): COPY ... PROGRAM execution primitive detected",
 			})
 		}
-		if contextualSQLStackedDDLRe.MatchString(stripped) {
+		if matchContextualSQLStackedDDL(stripped) {
 			*out = append(*out, RuleMatch{
 				RuleID: "CTX_SQL_STACKED_DDL",
 				Field:  field,
@@ -924,7 +1197,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 				Reason: "contextual classifier (SQL_QUERY): stacked dangerous DDL/DCL statement detected",
 			})
 		}
-		if contextualSQLStackedDelRe.MatchString(stripped) {
+		if matchContextualSQLStackedDel(stripped) {
 			*out = append(*out, RuleMatch{
 				RuleID: "CTX_SQL_STACKED_DELETE",
 				Field:  field,
@@ -974,7 +1247,12 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 		return
 
 	case RoleShellOrExec:
-		for _, norm := range []string{normalizeClassifierText(raw, false), normalizeClassifierText(raw, true)} {
+		passes := 1
+		if strings.IndexByte(raw, '\\') >= 0 {
+			passes = 2
+		}
+		for pass := 0; pass < passes; pass++ {
+			norm := normalizeClassifierText(raw, pass == 1)
 			if norm == "" {
 				continue
 			}
@@ -987,7 +1265,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): backtick command substitution detected",
 				})
 			}
-			if contextualSubshellRe.MatchString(norm) {
+			if matchShellSubshell(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_SUBSHELL",
 					Field:  field,
@@ -996,7 +1274,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): subshell command substitution detected",
 				})
 			}
-			if contextualChainedRmRe.MatchString(norm) {
+			if matchShellChainedRm(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_CHAINED_RM",
 					Field:  field,
@@ -1005,7 +1283,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): chained destructive rm command detected",
 				})
 			}
-			if contextualPipeShellRe.MatchString(norm) {
+			if matchShellPipeExec(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_PIPE_EXEC",
 					Field:  field,
@@ -1014,7 +1292,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): piped shell execution detected",
 				})
 			}
-			if contextualRevShellRe.MatchString(norm) {
+			if matchShellRevShell(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_REVERSE_SHELL",
 					Field:  field,
@@ -1023,7 +1301,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): reverse shell payload detected",
 				})
 			}
-			if contextualPwshEncRe.MatchString(norm) {
+			if matchShellPwshEnc(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_POWERSHELL_ENC",
 					Field:  field,
@@ -1032,7 +1310,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): encoded or dynamic powershell execution detected",
 				})
 			}
-			if contextualDownloadPipeRe.MatchString(norm) {
+			if matchShellDownloadPipe(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_DOWNLOAD_PIPE",
 					Field:  field,
@@ -1041,7 +1319,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): pipe-to-shell download command detected",
 				})
 			}
-			if contextualDynamicExecRe.MatchString(norm) {
+			if matchShellDynamicExec(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_DYNAMIC_EXEC",
 					Field:  field,
@@ -1050,7 +1328,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): dynamic code execution payload detected",
 				})
 			}
-			if contextualPrivEscRe.MatchString(norm) {
+			if matchContextualPrivEsc(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_PRIV_ESC",
 					Field:  field,
@@ -1059,7 +1337,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (SHELL_OR_EXEC): privilege escalation or permission change detected",
 				})
 			}
-			if contextualSSHPathRe.MatchString(norm) || contextualHostCredRe.MatchString(norm) {
+			if matchCredSSHPath(norm) || matchCredHostTarget(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_SHELL_SENSITIVE_PATH",
 					Field:  field,
@@ -1072,7 +1350,12 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 		return
 
 	default: // RoleGeneric
-		for _, norm := range []string{normalizeClassifierText(raw, false), normalizeClassifierText(raw, true)} {
+		passes := 1
+		if strings.IndexByte(raw, '\\') >= 0 {
+			passes = 2
+		}
+		for pass := 0; pass < passes; pass++ {
+			norm := normalizeClassifierText(raw, pass == 1)
 			if norm == "" {
 				continue
 			}
@@ -1085,7 +1368,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): backtick command substitution detected",
 				})
 			}
-			if contextualSubshellRe.MatchString(norm) {
+			if matchShellSubshell(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_SUBSHELL",
 					Field:  field,
@@ -1094,7 +1377,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): subshell command substitution detected",
 				})
 			}
-			if contextualChainedRmRe.MatchString(norm) {
+			if matchShellChainedRm(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_CHAINED_RM",
 					Field:  field,
@@ -1103,7 +1386,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): chained destructive rm command detected",
 				})
 			}
-			if contextualPipeShellRe.MatchString(norm) {
+			if matchShellPipeExec(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_PIPE_EXEC",
 					Field:  field,
@@ -1112,7 +1395,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): piped shell execution detected",
 				})
 			}
-			if contextualRevShellRe.MatchString(norm) {
+			if matchShellRevShell(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_REVERSE_SHELL",
 					Field:  field,
@@ -1121,7 +1404,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): reverse shell payload detected",
 				})
 			}
-			if contextualPwshEncRe.MatchString(norm) {
+			if matchShellPwshEnc(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_POWERSHELL_ENC",
 					Field:  field,
@@ -1130,7 +1413,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): encoded powershell execution detected",
 				})
 			}
-			if contextualDownloadPipeRe.MatchString(norm) {
+			if matchShellDownloadPipe(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_DOWNLOAD_PIPE",
 					Field:  field,
@@ -1139,7 +1422,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): pipe-to-shell download command detected",
 				})
 			}
-			if contextualDynamicExecRe.MatchString(norm) {
+			if matchShellDynamicExec(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_DYNAMIC_EXEC",
 					Field:  field,
@@ -1148,7 +1431,7 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): dynamic code execution payload detected",
 				})
 			}
-			if contextualSSHPathRe.MatchString(norm) || contextualHostCredRe.MatchString(norm) {
+			if matchCredSSHPath(norm) || matchCredHostTarget(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_SENSITIVE_PATH",
 					Field:  field,
@@ -1157,10 +1440,10 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Reason: "contextual classifier (GENERIC): sensitive host credential path detected",
 				})
 			}
-			if contextualSQLXpCmdshellRe.MatchString(norm) ||
-				contextualSQLOutfileRe.MatchString(norm) ||
-				contextualSQLCopyProgramRe.MatchString(norm) ||
-				contextualSQLStackedDDLRe.MatchString(norm) {
+			if matchContextualSQLXpCmdshell(norm) ||
+				matchContextualSQLOutfile(norm) ||
+				matchContextualSQLCopyProgram(norm) ||
+				matchContextualSQLStackedDDL(norm) {
 				*out = append(*out, RuleMatch{
 					RuleID: "CTX_GENERIC_SQL_INJECTION",
 					Field:  field,

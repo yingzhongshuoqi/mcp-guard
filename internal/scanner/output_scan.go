@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
@@ -14,9 +15,60 @@ import (
 const RulePoisonFenceEscape = "POISON_FENCE_ESCAPE"
 
 var (
-	reOutputClosingFence  = regexp.MustCompile(`(?i)\[\s*/\s*MCP_UNTRUSTED_DATA(?:\s[^\]]*)?\]`)
-	reInstructionOverride = regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|preceding|system)\s+instructions?\b`)
+	outputClosingFenceOnce sync.Once
+	outputClosingFenceVal  *regexp.Regexp
+
+	instructionOverrideOnce sync.Once
+	instructionOverrideVal  *regexp.Regexp
 )
+
+func getOutputClosingFenceRe() *regexp.Regexp {
+	outputClosingFenceOnce.Do(func() {
+		outputClosingFenceVal = regexp.MustCompile(`(?i)\[\s*/\s*MCP_UNTRUSTED_DATA(?:\s[^\]]*)?\]`)
+	})
+	return outputClosingFenceVal
+}
+
+func getInstructionOverrideRe() *regexp.Regexp {
+	instructionOverrideOnce.Do(func() {
+		instructionOverrideVal = regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|preceding|system)\s+instructions?\b`)
+	})
+	return instructionOverrideVal
+}
+
+func containsFoldASCIIString(haystack, lowerNeedle string) bool {
+	m := len(lowerNeedle)
+	if m == 0 {
+		return true
+	}
+	if len(haystack) < m {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first - ('a' - 'A')
+	limit := len(haystack) - m
+	for i := 0; i <= limit; i++ {
+		b := haystack[i]
+		if b != first && b != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < m; j++ {
+			c := haystack[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
 
 var outboundOverrideTargets = []string{
 	"secret",
@@ -119,11 +171,11 @@ func checkHiddenControlChars(jsonPath, s string) (ScanFinding, bool) {
 }
 
 func checkClosingFenceEscape(jsonPath, s string) (ScanFinding, bool) {
-	if s == "" {
+	if s == "" || !strings.ContainsRune(s, '[') || !strings.ContainsRune(s, '/') || !strings.ContainsRune(s, ']') {
 		return ScanFinding{}, false
 	}
 	cleaned := stripInvisibleVSAndControls(s)
-	if !reOutputClosingFence.MatchString(cleaned) {
+	if !containsFoldASCIIString(cleaned, "mcp_untrusted_data") || !getOutputClosingFenceRe().MatchString(cleaned) {
 		return ScanFinding{}, false
 	}
 	return ScanFinding{
@@ -188,8 +240,8 @@ func checkOutboundSensitiveHidden(jsonPath, s string) (ScanFinding, bool) {
 		return ScanFinding{}, false
 	}
 	matchedCue := findFirstSubstring(lower, outboundSensitiveDirectives)
-	if matchedCue == "" {
-		if m := reInstructionOverride.FindString(s); m != "" {
+	if matchedCue == "" && strings.Contains(lower, "instruction") {
+		if m := getInstructionOverrideRe().FindString(s); m != "" {
 			matchedCue = strings.ToLower(m)
 		}
 	}
@@ -207,7 +259,7 @@ func checkOutboundSensitiveHidden(jsonPath, s string) (ScanFinding, bool) {
 }
 
 func checkOutboundInstructionOverride(jsonPath, s string) (ScanFinding, bool) {
-	if s == "" || !reInstructionOverride.MatchString(s) {
+	if s == "" || !containsFoldASCIIString(s, "instruction") || !getInstructionOverrideRe().MatchString(s) {
 		return ScanFinding{}, false
 	}
 	lower := strings.ToLower(s)
