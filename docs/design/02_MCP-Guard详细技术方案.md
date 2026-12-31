@@ -1,3 +1,5 @@
+> **历史归档声明 / Historical Archive Notice**：本文档为项目初期（原名 `MCP-Guard` `v0.1`–`v0.2` 阶段）撰写的架构设计方案。自 **`v0.3.0` 起项目已正式更名为 `WardCage`（当前最新演进至 `v0.4.0`）**，CLI 命令、配置目录及 Go 模块分别迁移至 `wardcage`、`~/.wardcage` 与 `github.com/yingzhongshuoqi/wardcage`（同时保留 2 个次版本的兼容回退层）。为保持历史引用链接稳定，保留本文件原始名称与归档正文；最新功能与实测基准请参阅根目录 [`README.md`](../../README.md) 与 [`README_EN.md`](../../README_EN.md)。
+
 # `MCP-Guard` 详细技术方案（Build-Ready 架构与工程规格书）
 
 > **文档角色**：R2 详细技术方案（与 `SPEC.md` 契约 100% 对齐，已完成 Gate 2 对抗挑战全量修订）  

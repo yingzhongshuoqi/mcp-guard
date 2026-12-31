@@ -1,0 +1,43 @@
+{
+  "name": "wardcage",
+  "version": "0.4.0",
+  "description": "Zero-trust local MCP security gateway and policy control plane for AI coding agents",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yingzhongshuoqi/wardcage.git"
+  },
+  "homepage": "https://github.com/yingzhongshuoqi/wardcage#readme",
+  "bugs": {
+    "url": "https://github.com/yingzhongshuoqi/wardcage/issues"
+  },
+  "keywords": [
+    "mcp",
+    "security",
+    "zero-trust",
+    "ai",
+    "claude",
+    "cursor",
+    "codex",
+    "firewall",
+    "sandbox"
+  ],
+  "bin": {
+    "wardcage": "bin/wardcage.js"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@wardcage/cli-darwin-arm64": "0.4.0",
+    "@wardcage/cli-darwin-x64": "0.4.0",
+    "@wardcage/cli-linux-arm64": "0.4.0",
+    "@wardcage/cli-linux-x64": "0.4.0",
+    "@wardcage/cli-win32-arm64": "0.4.0",
+    "@wardcage/cli-win32-x64": "0.4.0"
+  }
+}

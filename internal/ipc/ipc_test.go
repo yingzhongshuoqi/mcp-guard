@@ -1592,7 +1592,7 @@ func TestPhase2B_RuntimeInfoAndLifecycleRPCs(t *testing.T) {
 		PID:         12345,
 		HTTPAddr:    "127.0.0.1:8788",
 		IPCAddr:     `\\.\pipe\wardcage-test`,
-		Version:     "0.3.0",
+		Version:     "0.4.0",
 		IdleTimeout: "15m",
 		StartedAt:   "2026-12-30T15:00:00Z",
 	}

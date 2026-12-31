@@ -1,19 +1,19 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: Yingzhongshuoqi.WardCage
-PackageVersion: 0.3.0
+PackageVersion: 0.4.0
 InstallerType: portable
 Commands:
   - wardcage
-ReleaseDate: 2026-12-30
+ReleaseDate: 2026-12-31
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.3.0/wardcage_v0.3.0_windows_amd64.exe
-    # TODO(v0.3.0): replace placeholder SHA256 with actual hash from SHA256SUMS.txt on release
+    InstallerUrl: https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.4.0/wardcage_v0.4.0_windows_amd64.exe
+    # TODO(v0.4.0): replace placeholder SHA256 with actual hash from SHA256SUMS.txt on release
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
   - Architecture: arm64
-    InstallerUrl: https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.3.0/wardcage_v0.3.0_windows_arm64.exe
-    # TODO(v0.3.0): replace placeholder SHA256 with actual hash from SHA256SUMS.txt on release
+    InstallerUrl: https://github.com/yingzhongshuoqi/wardcage/releases/download/v0.4.0/wardcage_v0.4.0_windows_arm64.exe
+    # TODO(v0.4.0): replace placeholder SHA256 with actual hash from SHA256SUMS.txt on release
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.6.0

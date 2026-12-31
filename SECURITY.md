@@ -8,9 +8,10 @@
 
 | Version | Brand | Status | Security Support |
 | :--- | :--- | :--- | :--- |
-| **`0.3.x`** | **WardCage** | Active | Full security fixes, release provenance attestations, and patch releases |
-| `0.2.x` | MCP-Guard (legacy) | Transition | 2-minor-version compatibility guidance; please upgrade to `0.3.x` (`wardcage`) |
-| `< 0.2.0` | MCP-Guard (legacy) | End of Life | No longer supported; upgrade to `0.3.x` |
+| **`0.4.x`** | **WardCage** | Active | Full security fixes, release provenance attestations, and patch releases |
+| `0.3.x` | WardCage | Maintenance | Security fixes and upgrade path to `0.4.x` (`wardcage`) |
+| `0.2.x` | MCP-Guard (legacy) | Transition | 2-minor-version compatibility guidance; please upgrade to `0.4.x` (`wardcage`) |
+| `< 0.2.0` | MCP-Guard (legacy) | End of Life | No longer supported; upgrade to `0.4.x` |
 
 ---
 

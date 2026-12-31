@@ -38,7 +38,7 @@ import (
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
-var version = "0.3.0"
+var version = "0.4.0"
 
 // Injectable hooks for Windows Explorer double-click UX (overridden only in unit tests).
 var (
@@ -206,6 +206,12 @@ func runWithArgv0(ctx context.Context, argv0 string, args []string, stdin io.Rea
 	case "policy":
 		return runPolicyCommand(ctx, rest, stdout, stderr)
 
+	case "demo":
+		return runDemo(ctx, rest, globalLangFlag, stdout, stderr)
+
+	case "top":
+		return runTop(ctx, rest, globalLangFlag, stdin, stdout, stderr)
+
 	case "daemon":
 		return runDaemon(ctx, rest, stdout, stderr)
 
@@ -225,7 +231,7 @@ func runWithArgv0(ctx context.Context, argv0 string, args []string, stdin io.Rea
 		return runTrust(ctx, rest, globalLangFlag, stdout, stderr)
 
 	case "scan":
-		return runScanCommand(rest, stdout, stderr)
+		return runScanCommandWithLang(rest, globalLangFlag, stdout, stderr)
 
 	case "wrap-config":
 		return runWrapConfigCommand(rest, stdout, stderr)
@@ -308,6 +314,10 @@ func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout
 		return runDisableCommand(context.Background(), []string{"--help"}, stdout, stderr)
 	case "policy":
 		return runPolicyCommand(context.Background(), []string{"--help"}, stdout, stderr)
+	case "demo":
+		return runDemo(context.Background(), []string{"--help"}, globalLangFlag, stdout, stderr)
+	case "top":
+		return runTop(context.Background(), []string{"--help"}, globalLangFlag, strings.NewReader(""), stdout, stderr)
 	case "daemon":
 		return runDaemon(context.Background(), []string{"--help"}, stdout, stderr)
 	case "wrap":
@@ -321,7 +331,7 @@ func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout
 	case "trust":
 		return runTrust(context.Background(), []string{"--help"}, globalLangFlag, stdout, stderr)
 	case "scan":
-		return runScanCommand([]string{"--help"}, stdout, stderr)
+		return runScanCommandWithLang([]string{"--help"}, globalLangFlag, stdout, stderr)
 	case "wrap-config":
 		return runWrapConfigCommand([]string{"--help"}, stdout, stderr)
 	case "unwrap":
@@ -349,14 +359,16 @@ func printTopLevelUsage(w io.Writer, lang i18n.Lang) {
   doctor       7 项系统健康检查与自愈（--fix 修复包装路径，--probe 实时握手探测）
   rollback     按 SHA-256 事务快照原子回滚配置变更（--list, --tx, --dry-run, --force）
   disable      无损解除客户端包装与原生 Hook 注入（保留策略与审计账本）
-  policy       基于运行时观测生成或收敛最小权限策略（suggest / converge）
+  policy       策略运维与签名管理（suggest / converge / keygen / bundle / verify / pins）
+  demo         零配置离线 3 幕安全攻防交互演示（不触碰真实配置）
+  top          实时终端监控面板（Daemon 状态、PID 树、RPS 与拦截统计）
   init         生成零信任入门配置 wardcage.yaml 及客户端接入片段（不修改本机配置）
   version      输出版本号与运行平台信息
   daemon       启动或管理控制面守护进程（支持 stop / resume 与防 CSRF HTTP 控制台）
   wrap         零侵入包装本地 STDIO MCP Server
   proxy        启动 Streamable HTTP POST/GET SSE 代理 (/mcp/{server_id})
   trust        晋升 PENDING_TRUST（或 --force 确认 DRIFT_BLOCKED）工具指纹；--diff 预览语义差异
-  scan         只读安全体检本机 9 大客户端 / 工作区 MCP 配置（支持 --summary、--format sarif、--fail-on、--workspace、--paths）
+  scan         只读安全体检本机 9 大客户端 / 工作区 MCP 配置（支持 --card、--summary、--format sarif、--fail-on、--workspace、--paths）
   wrap-config  原子、可逆地批量包装本地或工作区 MCP 客户端配置（支持 --dry-run 与自动备份）
   unwrap       确定性还原被 wrap-config 包装的客户端配置（支持 --from-backup）
   hook         原生 IDE 生命周期 Hook 评估模式（支持 claude-code / cursor，纯 JSON 标准输出）
@@ -383,14 +395,16 @@ Commands:
   doctor       Run 7 runtime health checks (--fix repairs paths, --probe runs live handshakes)
   rollback     Atomically restore a SHA-256 transaction snapshot (--list, --tx, --dry-run, --force)
   disable      Reversibly unwrap client configs and remove WardCage hooks (keeps policy & ledger)
-  policy       Suggest or converge least-privilege policies from observations (suggest / converge)
+  policy       Policy operations & Ed25519 bundles (suggest / converge / keygen / bundle / verify / pins)
+  demo         Zero-config offline 3-act interactive security walkthrough
+  top          Real-time terminal dashboard for daemon status, PID trees, RPS, and blocks
   init         Generate a starter wardcage.yaml and client integration snippets
   version      Print version and runtime information
   daemon       Run or manage the control-plane daemon (supports stop / resume)
   wrap         Wrap a local STDIO MCP server over zero-trust stdio proxy
   proxy        Run the Streamable HTTP POST proxy (/mcp/{server_id})
   trust        Promote PENDING_TRUST (or --force DRIFT_BLOCKED) tool pins; --diff previews semantic diff
-  scan         Audit local 9-client / workspace MCP configs (--summary, --format sarif, --fail-on, --workspace, --paths)
+  scan         Audit local 9-client / workspace MCP configs (--card, --summary, --format sarif, --fail-on, --workspace, --paths)
   wrap-config  Atomically wrap bare MCP client configs with reversible backups (--dry-run supported)
   unwrap       Deterministically restore wrapped client configs (or --from-backup)
   hook         Native IDE lifecycle hook evaluator (claude-code / cursor, pure JSON stdout)
@@ -790,9 +804,12 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		return 2
 	}
 
+	if os.Getenv("GOMAXPROCS") == "" {
+		runtime.GOMAXPROCS(2)
+	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(8 << 20)
-		debug.SetGCPercent(20)
+		debug.SetMemoryLimit(3 << 20)
+		debug.SetGCPercent(10)
 	}
 
 	tracker := newCompatNoticeTracker(stderr)
@@ -863,6 +880,9 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		Stderr:                  stderr,
 	}
 
+	runtime.GC()
+	debug.FreeOSMemory()
+
 	if err := proxy.RunStdio(ctx, opts); err != nil {
 		fmt.Fprintf(stderr, "wardcage wrap: %v\n", err)
 		return 1
@@ -910,6 +930,12 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	if err := applyDaemonEnvOverrides(cfg, visited["listen"], tracker); err != nil {
 		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
+		return 1
+	}
+
+	mcpAuthToken, err := config.ResolveConfigEnvValue(cfg.Daemon.MCPAuthToken)
+	if err != nil {
+		fmt.Fprintf(stderr, "wardcage proxy: resolve daemon.mcp_auth_token: %v\n", err)
 		return 1
 	}
 
@@ -1054,6 +1080,7 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		StateDir:        stateDir,
 		Standalone:      standalone,
 		StrictDaemon:    effectiveStrict,
+		MCPAuthToken:    mcpAuthToken,
 		IsDaemonKilled:  isDaemonKilled,
 		IPCClient:       ipcClient,
 		PinStore:        pinStore,

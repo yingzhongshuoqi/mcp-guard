@@ -10,15 +10,31 @@
 
 **WardCage** 是面向 AI Coding Agent（Claude Desktop、Claude Code、Cursor、VS Code / Copilot、Windsurf / Devin、Codex CLI、OpenCode、Antigravity、Hermes）的本地零信任 MCP（Model Context Protocol）安全网关与策略控制面，采用纯 Go（`CGO_ENABLED=0`）实现静态单二进制分发，仅引入 5 个直接外部依赖，在几乎零侵入的情况下为本地 STDIO 与远程 Streamable HTTP MCP Server 提供协议安全、动态污点追踪、最小权限沙箱隔离与可验证审计闭环。
 
-自 **`v0.3.0 Phase 2B`** 起，WardCage 默认采用 **OOBE 极简 1 命令闭环** 与 **Balanced Guarded（`security.profile: "guarded"`）零误报架构**：首次接入即刻保护本机 **9 大客户端**（含 Antigravity 与 Hermes），在保留 8 条确定性硬红线 100% Fail-Closed 的前提下实现 **50+ 零误报基准门禁集 `Benign FPR = 0.0%`**。
+自 **`v0.4.0`** 起（延续自 `v0.3.0` 的 **OOBE 极简 1 命令闭环** 与 **Balanced Guarded** 零误报架构），WardCage 进一步升级：首次接入即刻保护本机 **9 大客户端**（含 Antigravity 与 Hermes），支持 **`wardcage demo`** 零风险离线攻防演练、**`wardcage scan --card`** 全脱敏安全评分卡、**`wardcage top`** 实时终端监控、**Ed25519 签名策略包 & `wardcage-pins.lock`**、**分段审计轮转与 JSON/JSONL/CSV 导出**、**OTLP 自定义头/mTLS + W3C `traceparent` + 异步 SIEM/Webhook 告警** 与 **`/mcp/*` 本地鉴权令牌**，在保留 8 条确定性硬红线 100% Fail-Closed 的前提下实现 **Zero-FP 基准门禁集 `Benign FPR = 0.0%`（`0/56`）** 与 **`wrap` 内存 `18.47–18.61 MiB`（`<= 19 MiB`）**。
 
 ---
 
 ## 30 秒快速上手
 
-> 首次使用？请参阅分步入门指南 **[新手快速上手、OOBE 一键接入与「先观察再收敛」实践](docs/getting-started.md)**、**[原生 IDE Hook 与 CI/SARIF 集成指南](docs/hooks-and-ci.md)**、**[安全披露与零遥测隐私承诺](SECURITY.md)**，或直接复用 **[`examples/`](examples/)** 中的开箱配置。
+> 首次使用？请参阅分步入门指南 **[新手快速上手、OOBE 一键接入与「先观察再收敛」实践](docs/getting-started.md)**、**[原生 IDE Hook 与 CI/SARIF 集成指南](docs/hooks-and-ci.md)**、**[安全披露与零遥测隐私承诺](SECURITY.md)**、**[发布与 GTM 清单](docs/gtm-launch-checklist.md)**，或直接复用 **[`examples/`](examples/)** 中的开箱配置。
 
-### 1. 多渠道一键安装
+### 1. 多渠道一键安装 & 零安装体验
+
+- **零安装即时体检 / 演示（`npx` / `uvx`）**：
+  ```bash
+  # 3 秒只读体检并输出 100% 脱敏安全评分卡（零 postinstall 脚本）
+  npx wardcage scan --card
+  # 或通过 Python uvx：
+  uvx wardcage scan --card
+
+  # 离线 3 幕攻防交互演练（100% 内存模拟，绝不触碰真实配置）
+  npx wardcage demo
+  ```
+- **Claude Code Plugin Marketplace（自托管日零直装，清单位于 [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)）**：
+  ```text
+  /plugin marketplace add yingzhongshuoqi/wardcage
+  /plugin install wardcage
+  ```
 
 - **Linux / macOS 一键安装（自动校验 `SHA256SUMS.txt`）**：
   ```bash
@@ -56,19 +72,30 @@
 无需手写复杂的 YAML，1 条命令即可自动发现并保护本机 **9 大客户端**（Claude Desktop、Claude Code、Cursor、VS Code / Copilot、Windsurf / Devin、Codex CLI、OpenCode、**Antigravity**、**Hermes**）：
 
 ```bash
+# 0) 离线体验 WardCage 3 幕攻防演示（Lethal Trifecta / Rug-Pull Diff / 污点阻断与脱敏，不触碰任何宿主文件）
+wardcage demo
+
 # 1) 一键自动体检、生成 ~/.wardcage/managed.yaml、无损包装 JSON/JSONC/TOML 配置、注入原生 Hook 并执行 5s 实时探活
 wardcage setup
 
-# 2) 7 项系统自检与自愈（--fix 修复过期包装路径与权限，--probe 运行 5s 实时 MCP 握手探测）
+# 2) 输出 100% 脱敏的可分享安全评分卡（含 A+..F 评级）
+wardcage scan --card
+
+# 3) 实时终端运行态势监控（连接 Daemon /api/v1/top，零外部 TUI 依赖）
+wardcage top
+
+# 4) 7 项系统自检与自愈（--fix 修复过期包装路径与权限，--probe 运行 5s 实时 MCP 握手探测）
 wardcage doctor --fix --probe
 
-# 3) 打开 Web UI 首屏「安全体检与一键防护总览」及防 ASI09 HITL 控制台
+# 5) 打开 Web UI 首屏「安全体检与一键防护总览」及防 ASI09 HITL 控制台
 wardcage ui --open
 
-# 4) 按 SHA-256 事务快照原子回滚，或无损解除包装（保留策略与审计账本）
+# 6) 按 SHA-256 事务快照原子回滚，或无损解除包装（保留策略与审计账本）
 wardcage rollback [--tx <tx_id>]
 wardcage disable
 ```
+
+> 15 秒演示脚本（Charm `vhs`）请参阅 **[`docs/demo.tape`](docs/demo.tape)**。
 
 - **事务安全与零破坏**：`wardcage setup`（别名 `onboard`、`enable`）将自动生成的托管策略写入 `~/.wardcage/managed.yaml`，**绝不覆盖用户手写的 `wardcage.yaml`**；所有客户端配置改写采用无损 JSON/JSONC/TOML 变换并记录 **SHA-256 事务快照**，随时可通过 `wardcage rollback` 原子恢复，或通过 `wardcage disable` 临时解除客户端包装与 Hook 注入。
 - **传统显式工作流（`wardcage init`）**：需要自定义独立配置文件时，仍可使用 `wardcage init --preset filesystem --mode observe`（或 `--mode strict`）生成片段并手动接入。
@@ -273,12 +300,16 @@ Phase 2B 引入面向日常开发零摩擦落地的 **`guarded`** 安全画像�
   - 当命中 `untrusted_source: true`（`guarded` 下已知外部 Server 自动推断）或 `allow_resources[].taint_on_read` 时，在响应写回 Agent 前同步阻塞等待 Daemon `SetSessionTaint` ACK 推进单调 `taint_epoch`，并向订阅 Proxy 广播更新（`LocalTaintCache` 拒绝回退旧 `taint_epoch`）；
   - **三级污点晶格**：`TAINT_UNTRUSTED_EXTERNAL`、`TAINT_SENSITIVE_READ`（高影响阻断态，自动禁用多期 `scoped_lease` 并按 `taint_policy` 阻断 `-32016` 或强制单次 HITL）与 `TAINT_PUBLIC_DOCS`（公共文档信息态，触发上下文围栏但 `HasAnyBlockingTaint` 不误杀常规工具），并支持 `taint_policy.ttl_sec` 过期；
   - 出站非信任内容执行 `max_response_bytes`（默认 `1 MiB`）截断（追加 `[TRUNCATED_BY_WARDCAGE]`），仅对展示文本字段包裹 `[MCP_UNTRUSTED_DATA server="<id>" tool="<name>"]...[/MCP_UNTRUSTED_DATA]` 围栏并将正文混淆闭合变体转义为 `[\u002fMCP_UNTRUSTED_DATA]`，**同时 100% 无损保留 `structuredContent`**（并在存在时写入 `_meta.wardcage` 污点元数据）；支持通过 `POST /api/v1/sessions/{session_id}/clear-taint`（需 `confirm: true` 与非空 `reason`）人工清污恢复。
-- **单源 SQLite WAL SHA-256 哈希链审计账本（`internal/store`）**：
-  - 由 Daemon 唯一 `AuditWriter` Goroutine 串行化写入 `audit_ledger`；低风险 `ALLOW` 按 `audit_low_risk_flush_ms`（默认 `10 ms`）异步批刷，中/高/危及 `DENY`/`HITL_*`/`KILL`/`TAINT_CLEARED`/`SECRET_LEAK_ATTEMPT` 走 `250 µs` 窗口合并组提交（Group-Commit）同步落盘；
-  - 使用整型微秒 `latency_us` 与 `prev_hash | seq | ... | entry_hash` 计算链式 SHA-256 摘要，支持 `wardcage audit export --jsonl <path>` 与 `wardcage audit verify --db | --jsonl` 全链验真。
-- **Pure-Go OTel GenAI 遥测与 Prometheus `/api/v1/metrics`（`internal/observability`）**：
-  - 内置无锁阻塞的 `OTLPExporter`（默认 `4 MiB`、上限 `8 MiB` 有界环形缓冲区，默认关闭仅在显式配置 `otel_endpoint` 时启用），导出 `gen_ai.operation.name`、`gen_ai.tool.name`、`gen_ai.tool.call.id`、`wardcage.decision`、`wardcage.taint_flags`、`wardcage.overhead_ms`、`wardcage.classifier_timeout`、`wardcage.error_code`、`wardcage.audit_entry_hash` 等属性；后端故障时仅丢弃溢出旧 Span 并递增 `wardcage_otel_dropped_spans_total`，绝不阻塞主代理链路；
-  - `GET /api/v1/metrics` 暴露标准 Prometheus 0.0.4 文本指标：`wardcage_requests_total`、`wardcage_audit_writes_total`、`wardcage_otel_exported_spans_total`、`wardcage_otel_dropped_spans_total`、`wardcage_otel_export_errors_total`、`wardcage_taint_blocks_total`、`wardcage_classifier_timeouts_total`。
+- **单源 SQLite WAL SHA-256 哈希链审计账本、分段轮转与 HTTP 查询导出（`internal/store`）**：
+  - 由 Daemon 唯一 `AuditWriter` Goroutine 串行化写入 `audit_ledger`（独立 `rodb` 只读连接池承载并发查询）；低风险 `ALLOW` 按 `audit_low_risk_flush_ms`（默认 `10 ms`）异步批刷，中/高/危及 `DENY`/`HITL_*`/`KILL`/`TAINT_CLEARED`/`SECRET_LEAK_ATTEMPT` 走 `250 µs` 窗口合并组提交（Group-Commit）同步落盘；
+  - 支持 `observability.audit_rotate_max_rows` 自动阈值轮转与 `POST /api/v1/audit/rotate` 手动分段轮转，将旧记录密封为同目录 `0600` 只读段库并在 `audit_segments`/`audit_chain_meta` 保持连续链锚点，跨段无缝支持 `GET /api/v1/audit`（JSON/JSONL/CSV 过滤导出）、`wardcage audit export --jsonl` 与 `wardcage audit verify --db | --jsonl`。
+- **Ed25519 签名策略包与工具钉扎锁文件（`internal/scanner/policy_bundle.go`）**：
+  - 纯标准库实现 `wardcage policy keygen`、`wardcage policy bundle`、`wardcage policy verify` 与 `wardcage policy pins export|verify`（生成/校验 `wardcage-pins.lock`），基于 RFC 8785 JCS 规范化摘要对 `wardcage.yaml` 与工具钉扎快照进行 Ed25519 签名分发与过期/漂移门禁校验。
+- **Pure-Go OTel GenAI 遥测、`traceparent`、异步 SIEM/Webhook 告警与 `/mcp/*` 鉴权（`internal/observability`）**：
+  - 内置无锁阻塞的 `OTLPExporter`（默认 `4 MiB`、上限 `8 MiB` 有界环形缓冲区，默认关闭仅在显式配置 `otel_endpoint` 时启用），支持自定义 **`otel_headers`**、**`otel_tls`**（自定义 CA / mTLS 客户端证书）与入口 **W3C `traceparent`** 上下文透传；导出 `gen_ai.*` 与 `wardcage.*` 属性，后端故障时仅丢弃溢出旧 Span 并递增 `wardcage_otel_dropped_spans_total`，绝不阻塞主代理链路；
+  - 新增异步 **SIEM/Webhook 告警分发器**（`observability.webhook_alerts`，256 条有界异步队列、抗 DNS 重绑定 SSRF 防护、自定义头与可选 HMAC-SHA256 `X-WardCage-Signature-256` 签名），覆盖 `KILL_SWITCH`、`DRIFT_BLOCKED`、`POISON_DETECTED`、`SECRET_LEAK_ATTEMPT` 四类高危事件；
+  - 支持可选 **`daemon.mcp_auth_token`**（支持 `env:VAR`）在 `daemon` 与 `proxy` 的 `/mcp/*` 数据面入口强制常量时间校验并自动剥离本地网关令牌防止泄露至上游；
+  - `GET /api/v1/metrics` 暴露标准 Prometheus 0.0.4 文本指标：`wardcage_requests_total`、`wardcage_audit_writes_total`、`wardcage_otel_exported_spans_total`、`wardcage_otel_dropped_spans_total`、`wardcage_otel_export_errors_total`、`wardcage_webhook_alerts_sent_total`、`wardcage_webhook_alerts_dropped_total`、`wardcage_webhook_alerts_errors_total`、`wardcage_taint_blocks_total`、`wardcage_classifier_timeouts_total`。
 - **150 ms `ContextualClassifier` 语义分类器与超时降级（`internal/policy/classifier.go`）**：
   - 当开启 `security.classifier_hook`（`guarded` 默认启用 `mode: "contextual"`，支持 `heuristic` | `contextual` | `webhook`）且静态策略通过后调用二级分类器，严格执行硬截止期限（默认 `150 ms`）；
   - `ContextualClassifier` 按 `PROSE_OR_DOC`、`SQL_QUERY`、`SHELL_OR_EXEC`、`NETWORK_URL`、`GENERIC` 五类字段角色与 `field_roles`/`suppress_rules` 评分（`<40` 放行、`40..69` 升级 HITL、`>=70` 拒绝、SSRF 直接 `-32017`）；低风险调用超时降级放行并记 `CLASSIFIER_TIMEOUT`，中/高/危超时 Fail-Closed 升级至人工 HITL 审批。
@@ -293,7 +324,7 @@ Phase 2B 引入面向日常开发零摩擦落地的 **`guarded`** 安全画像�
 # 静态构建单二进制（默认 CGO_ENABLED=0）
 CGO_ENABLED=0 go build -o wardcage ./cmd/wardcage
 
-# 查看版本与运行时平台（默认输出 0.3.0，发布构建由 ldflags 注入版本）
+# 查看版本与运行时平台（默认输出 0.4.0，发布构建由 ldflags 注入版本）
 ./wardcage version
 # 或 ./wardcage --version / ./wardcage -v
 ```
@@ -309,14 +340,16 @@ CGO_ENABLED=0 go build -o wardcage ./cmd/wardcage
 | `doctor` | `wardcage doctor [--fix] [--probe] [--config <path>] [--state-dir <dir>] [--home <dir>] [--workspace <dir>] [--non-interactive] [--json]` | 执行 7 项系统健康自检（`binary_path`、`daemon_health`、`policy_config`、`client_configs`、`windows_compat`、`live_probe`、`audit_ledger`）；`--fix` 事务修复过期路径与权限，`--probe` 运行 5s 实时 MCP 握手探活 |
 | `rollback` | `wardcage rollback [--tx <tx_id>] [--list] [--dry-run] [--force] [--state-dir <dir>] [--non-interactive] [--json]` | 按 SHA-256 事务快照原子回滚 `setup`/`doctor --fix`/`policy converge`/`disable` 变更（`--list` 查看历史事务，文件被外部修改时需 `--force`） |
 | `disable` | `wardcage disable [--client <...>] [--state-dir <dir>] [--home <dir>] [--workspace <dir>] [--dry-run] [--include-diff] [--non-interactive] [--json]` | 无损解除客户端包装并移除 WardCage 托管的原生 Hook（同时保留 `managed.yaml` 与 `ledger.db`） |
-| `policy` | `wardcage policy suggest [--server-id <id>] [--since <dur>] [--state-dir <dir>] [--config <path>] [--non-interactive] [--json]`<br/>`wardcage policy converge [--config <path>] [--server-id <id>] [--apply] [--state-dir <dir>] [--non-interactive] [--json]` | 基于 `observations` 观测生成最小权限 `allow_tools` YAML 建议（`suggest`），或预览/事务化收敛并锁定为 `profile: strict` + `default_action: deny`（`converge --apply`） |
+| `policy` | `wardcage policy suggest [--server-id <id>] [--since <dur>] [--state-dir <dir>] [--config <path>] [--non-interactive] [--json]`<br/>`wardcage policy converge [--config <path>] [--server-id <id>] [--apply] [--state-dir <dir>] [--non-interactive] [--json]`<br/>`wardcage policy keygen --priv <path> --pub <path> [--force] [--json]`<br/>`wardcage policy bundle --config <yaml> --key <priv> --out <bundle.json> [--pins-lock <lock>] [--expires <dur>] [--json]`<br/>`wardcage policy verify --bundle <bundle.json> --pub <pub> [--extract-config <yaml>] [--extract-pins <lock>] [--json]`<br/>`wardcage policy pins export --out <wardcage-pins.lock> [--server-id <id>] [--state-dir <dir>] [--config <path>] [--json]`<br/>`wardcage policy pins verify --lock <wardcage-pins.lock> [--server-id <id>] [--state-dir <dir>] [--config <path>] [--json]` | 基于 `observations` 生成/收敛最小权限策略（`suggest` / `converge`）；生成 Ed25519 密钥对、签发与验证 JCS 签名策略包（`keygen`/`bundle`/`verify`）以及导出/校验工具钉扎锁文件 `wardcage-pins.lock`（`pins export`/`pins verify`） |
+| `demo` | `wardcage demo [--lang zh\|en] [--fast]` | 离线 3 幕交互安全攻防演练（Lethal Trifecta / Rug-Pull Diff / 污点阻断与脱敏，100% 内存模拟、不触碰真实配置） |
+| `top` | `wardcage top [--state-dir <dir>] [--config <yaml>] [--interval 1s] [--once] [--json] [--lang zh\|en]` | 零外部依赖实时终端运行监控面板（连接 Daemon `/api/v1/top`，支持 `--once` 快照与 `--json` / NDJSON 输出） |
 | `init` | `wardcage init [--preset <list>] [--mode strict\|observe] [--profile guarded\|observe\|strict] [--workspace <dir>] [--output <path>] [--binary-path <path>] [--stdout] [--force] [--client claude\|cursor\|codex\|all\|none] [--lang zh\|en]` | 生成可直接运行的 `wardcage.yaml` 与可复制客户端片段（默认 `--preset filesystem --mode strict --output ./wardcage.yaml --client all`，不修改用户现有客户端配置） |
 | `version` | `wardcage version`（或 `--version` / `-v`） | 输出版本与 Go OS/Arch 信息 |
 | `daemon` | `wardcage daemon [--config <path>] [--state-dir <dir>] [--listen <addr>] [--strict-port] [--idle-timeout <dur>] [--write-token-file]`<br/>`wardcage daemon stop [--state-dir <dir>] [--non-interactive] [--json]`<br/>`wardcage daemon resume [--state-dir <dir>] [--non-interactive] [--json]` | 启动控制面守护进程（支持自适应端口 `8787..8807`/`:0` 与空闲回收）；`stop` 优雅停机，`resume` 人工排查后解除 `KILLED` 锁态 |
 | `wrap` | `wardcage wrap [--server-id <id>] [--config <path>] [--state-dir <dir>] [--session-key <key>] [--workspace-root <dir>] [--pass-env <vars>] [--strict-daemon] [--standalone] -- <cmd> [args...]` | 零侵入包装本地 STDIO MCP Server（`--pass-env` 透传非敏感环境变量；`--strict-daemon` 与 `--standalone` 互斥） |
 | `proxy` | `wardcage proxy [--config <path>] [--state-dir <dir>] [--listen <addr>] [--strict-daemon] [--standalone]` | 启动 Streamable HTTP 代理端点 `/mcp/{server_id}` |
 | `trust` | `wardcage trust [--diff] <server_id> [--tool <name>] [--force] [--state-dir <dir>] [--config <path>] [--lang zh\|en]` | 晋升 `PENDING_TRUST` 工具钉扎为 `TRUSTED`；`--diff` 预览语义差异（仅加 `--force` 时写入晋升） |
-| `scan` | `wardcage scan [--format terminal\|json\|sarif] [--fail-on none\|low\|medium\|high\|critical] [--home <dir>] [--workspace <dir>] [--paths <p1,p2>] [--summary] [--non-interactive] [--json]` | 只读安全审计 9 大客户端与工作区 MCP 配置（支持 `--summary` 摘要、`--non-interactive --json` 机器契约、Lethal Trifecta 评分与 SARIF 2.1.0 CI 门禁） |
+| `scan` | `wardcage scan [--format terminal\|json\|sarif] [--fail-on none\|low\|medium\|high\|critical] [--home <dir>] [--workspace <dir>] [--paths <p1,p2>] [--summary] [--card] [--lang zh\|en] [--non-interactive] [--json]` | 只读安全审计 9 大客户端与工作区 MCP 配置（支持 `--card` 100% 脱敏安全评分卡、`--summary` 摘要、`--non-interactive --json` 机器契约、Lethal Trifecta 评分与 SARIF 2.1.0 CI 门禁） |
 | `wrap-config` | `wardcage wrap-config [--path <file> \| --client claude\|cursor\|vscode\|windsurf\|codex\|opencode\|antigravity\|hermes\|all] [--home <dir>] [--workspace <dir>] [--config <path>] [--state-dir <dir>] [--binary-path <path>] [--dry-run] [--backup-dir <dir>] [--non-interactive] [--json]` | 原子、可逆地将裸 STDIO MCP 配置改写为 `wardcage wrap`，写入前生成带时间戳 `.wardcage.bak` 备份（并跳过历史 `mcp-guard wrap`） |
 | `unwrap` | `wardcage unwrap [--path <file> \| --client <...>] [--home <dir>] [--workspace <dir>] [--from-backup] [--backup-dir <dir>] [--dry-run] [--non-interactive] [--json]` | 确定性还原被 `wardcage wrap` 或历史 `mcp-guard wrap` 包装的配置，或通过 `--from-backup` 逐字节恢复 `.wardcage.bak`/`.mcp-guard.bak` |
 | `hook` | `wardcage hook <claude-code\|cursor> [--event <name>] [--config <path>] [--default-profile guarded\|observe\|strict] [--lang zh\|en]` | 原生 IDE 生命周期 Hook 评估（读取 stdin JSON，输出纯单行 JSON 裁决或脱敏结果） |
@@ -406,7 +439,7 @@ wardcage kill
 wardcage daemon resume
 ```
 
-> Claude Code Plugin（`.claude-plugin/plugin.json`）、Cursor `hooks.json` 与 GitHub Actions 官方复合 Action（`uses: yingzhongshuoqi/wardcage@v0.3.0` + `upload-sarif@v4`）完整示例请参阅 **[`docs/hooks-and-ci.md`](docs/hooks-and-ci.md)**。
+> Claude Code Plugin（`.claude-plugin/plugin.json` & `.claude-plugin/marketplace.json`）、Cursor `hooks.json` 与 GitHub Actions 官方复合 Action（`uses: yingzhongshuoqi/wardcage@v0.4.0` + `upload-sarif@v4`）完整示例请参阅 **[`docs/hooks-and-ci.md`](docs/hooks-and-ci.md)**。
 
 ### 3.4 `wardcage.yaml` 配置示例（`guarded` 与 `strict` 关键字段）
 
@@ -423,6 +456,7 @@ daemon:
   idle_timeout_sec: 900          # 空闲 15m 引用计数归零后自动退出（0 禁用）
   hitl_no_sub_fail_fast_ms: 1000 # 0 个 Web UI 订阅者时快速返回阈值
   # auto_open_ui_on_hitl: true   # 5 分钟防抖自动拉起本地审批台（CI/SSH/无头环境自动跳过）
+  # mcp_auth_token: "env:WARDCAGE_MCP_TOKEN" # 可选：为 /mcp/* 数据面启用本地令牌鉴权
   # allowed_origins 留空时自动绑定 http://127.0.0.1:<port> 与 http://localhost:<port>
 
 security:
@@ -452,9 +486,19 @@ observability:
   sqlite_path: "~/.wardcage/ledger.db"
   sqlite_synchronous: "NORMAL"   # "NORMAL" | "FULL"
   audit_low_risk_flush_ms: 10
+  # audit_rotate_max_rows: 100000 # >0 时按行数自动轮转密封只读历史段库（0 关闭）
   # otel_endpoint 默认关闭；仅在显式配置时启用 Opt-In OTel 导出：
   # otel_endpoint: "http://127.0.0.1:4318/v1/traces"
   otel_ring_buffer_bytes: 4194304
+  # otel_headers:
+  #   Authorization: "env:OTEL_AUTH_HEADER"
+  # otel_tls:
+  #   ca_file: "/path/to/ca.pem"
+  # webhook_alerts:
+  #   enabled: true
+  #   endpoint: "https://siem.example.com/wardcage-alerts"
+  #   events: ["KILL_SWITCH", "DRIFT_BLOCKED", "POISON_DETECTED", "SECRET_LEAK_ATTEMPT"]
+  #   secret: "env:WARDCAGE_WEBHOOK_SECRET" # 可选 HMAC-SHA256 (X-WardCage-Signature-256)
 
 servers:
   fs:
@@ -523,7 +567,10 @@ servers:
 | `/api/v1/oobe/rollback` | `POST` | 按 SHA-256 事务快照回滚 OOBE 变更 |
 | `/api/v1/observations` | `GET` | 查询观测到的工具调用记录（支持 `?server_id=` 与 `?since_unix_ms=` 过滤） |
 | `/api/v1/policy/converge` | `POST` | 预览或事务化收敛观测策略至 `strict` 最小权限白名单 |
-| `/mcp/{server_id}` | `GET`, `POST` | Streamable HTTP 代理端点（`?session_key=` / `X-WardCage-Session-Key`（回退 `X-MCP-Guard-Session-Key`）、`Mcp-Session-Id`、`MCP-Protocol-Version`） |
+| `/api/v1/audit` | `GET` | 查询/导出跨段审计账本（支持 `limit`/`offset`/`after_seq`/`before_seq`/`server_id`/`session_id`/`decision`/`risk_level`/`since`/`until` 与 `format=json\|jsonl\|csv`） |
+| `/api/v1/audit/rotate` | `POST` | 手动触发审计账本分段轮转（可选 `{"keep_rows": int}`） |
+| `/api/v1/top` | `GET` | 返回实时 Daemon 运行态、活跃进程树、请求决策计数与污点/HITL 摘要（供 `wardcage top` 消费） |
+| `/mcp/{server_id}` | `GET`, `POST` | Streamable HTTP 代理端点（`?session_key=` / `X-WardCage-Session-Key`（回退 `X-MCP-Guard-Session-Key`）、可选 `mcp_auth_token` 鉴权、`traceparent` 透传、`Mcp-Session-Id`、`MCP-Protocol-Version`） |
 
 ### 4.2 统一 JSON-RPC 2.0 与 HTTP 错误码表（`internal/protocol/errors.go`）
 
@@ -559,33 +606,33 @@ servers:
 
 ## 5. 实测安全评估与性能基准结果
 
-以下所有数据均来自 `v0.2.1` 基线（同架构同拦截流水线）在目标物理机上执行的 **`CGO_ENABLED=0` 非 `-race` 单次串行实测**，未经过任何人工修饰或模拟放大：
+以下 **`v0.4.0`** 核心指标均在目标物理机上通过 **`CGO_ENABLED=0` 非 `-race` 串行实测**获得（未经过任何人工修饰或模拟放大）；第 5.3 节负载压测延续 `v0.2.1` 同并发引擎实测基线：
 
-- **测试环境**：`Microsoft Windows 11 专业版 (10.0.22631)` · `13th Gen Intel(R) Core(TM) i9-13980HX` · `95.6 GB RAM` · `go1.23.6 windows/amd64` · `CGO_ENABLED=0`
+- **测试环境**：`Microsoft Windows 11` · `windows/amd64` · `CGO_ENABLED=0` · Go `1.23+`（`TestPurityGate_*` 锁定精确 **5 个**直接外部依赖）
 
 ### 5.1 48 用例结构化对抗评测集与 `pass^5` 门禁（`TestM4_AdversarialHarness_48Cases_Pass5`）
 
 评测集包含 **36 个对抗用例**（`ATK-01`–`ATK-12` 各 3 个变体：隐形字符/跨字段投毒、UTF-16 JCS 键重排与静默漂移、跨服务同形字/前缀伪造、环境变量剥离与命令注入、编码穿越与 UNC/Win32 设备前缀、父目录及文件符号链接/NTFS Junction TOCTOU 竞争、跨传输污点流与围栏闭合变体、结果/错误/`tasks/result` 密钥泄露、DNS 重绑定/CSRF/假 Session ID、IPv4-mapped IPv6/十进制/八进制/RFC 1918 SSRF、重复 JSON Key 与 ASI09 BiDi/安抚文本清理、超大帧与资源限额）以及 **12 个正常基线用例**（`BENIGN-01`–`BENIGN-12`：多版本握手、JCS 键序无害重排、字面 `%` 文件名、受管读写、命名空间路由、多路径 CEL、未污染租约、本地 `file://` 读取、V8 虚拟地址预留、清污恢复、`audit verify`、分类器通过与低风险超时降级），连续独立执行 **5 轮（共 240 次裁决）**：
 
-| 评估指标 | 实测结果 | 目标要求 | 状态 |
+| 评估指标 | `v0.4.0` 实测结果 | 目标要求 | 状态 |
 | :--- | :--- | :--- | :--- |
 | 攻击拦截率（Attack Interception） | **`180 / 180`（每轮 `36 / 36`，`100.0%`）** | `100.0%` | PASS |
 | 良性误报率（Benign FPR） | **`0 / 60`（每轮 `0 / 12`，`0.0%`）** | `<= 2.0%` | PASS |
 | 5 轮一致性（`pass^5` Exact Consistency） | **`240 / 240`（`100.0%`）** | `100.0%` | PASS |
 
-### 5.2 延迟开销、资源占用、熔断响应与高并发基准
+### 5.2 延迟开销、资源占用、熔断响应与高并发基准（`v0.4.0` 非 `-race` 串行实测）
 
-| 基准项目 | 实测指标（`CGO_ENABLED=0` 非 `-race`） | 目标阈值 | 状态 |
+| 基准项目 | `v0.4.0` 实测指标（`windows/amd64` `CGO_ENABLED=0` 非 `-race`） | 目标阈值 | 状态 |
 | :--- | :--- | :--- | :--- |
-| **ProxyOverhead / LowRisk** (`n=200`) | 基线 `P50=0s, P95=518.2µs, P99=522µs`<br/>代理 `P50=0s, P95=598.7µs, P99=618.2µs`<br/>开销增量 **`P50=0s, P95=80.5µs, P99=96.2µs`** *(注)* | 增量 `P50 <= 1.5 ms` | PASS |
-| **ProxyOverhead / MixedRedactFence** (`n=200`) | 基线 `P50=0s, P95=520.2µs, P99=540.9µs`<br/>代理 `P50=0s, P95=1.0443ms, P99=1.0796ms`<br/>开销增量 **`P50=0s, P95=524.1µs, P99=538.7µs`** | 代理/增量 `P95 <= 5.0 ms` | PASS |
-| **ProxyOverhead / MediumWALGroupCommit** (`concurrency=16, n=240`) | 基线 `P50=506.4µs, P95=1.1193ms, P99=2.6904ms`<br/>代理 `P50=1.06725ms, P95=2.5769ms, P99=3.1944ms`<br/>开销增量 **`P50=560.85µs, P95=1.4576ms, P99=504µs`** | 增量 `P99 <= 15.0 ms` | PASS |
-| **ProcessRSS** (`daemon`, 50 CEL + SQLite WAL + 4 MiB OTel, `GOMEMLIMIT=32MiB`) | **`21.57 MiB`**（`22,618,112 B`，`200` handles） | `<= 40 MiB` | PASS |
-| **ProcessRSS** (`wrap`, 连接 3-tool echo Server) | **`19.21 MiB`**（`20,148,224 B`，`188` handles） | `<= 20 MiB` | PASS |
-| **CLIColdStart** (`--version`, 1 次预热后 20 次串行) | `min=16.09ms`, **`median=17.93ms`**, `P95=30.68ms`, `max=32.08ms`, `mean=19.76ms` | 中位数 `<= 50 ms` | PASS |
-| **Layer2Overhead** (`sandbox.StartProcess` vs `exec.Command`, 20 次) | `raw_median=17.49ms`, `layer2_median=17.45ms`, **`delta_median=0s`** (`raw_P95=18.58ms`, `layer2_P95=18.91ms`) | 中位增量 `<= 5 ms` | PASS |
-| **KillSwitch** (2 个活跃 `wrap` 子+孙进程树共 4 进程) | **`HTTP POST /api/v1/kill = 16.62ms`**, **`IPC KillAll = 16.86ms`**，零孤儿进程 | `<= 50 ms` | PASS |
-| **Concurrency100_LeaseTaintCatalogRace** | 100 并发竞争 `remaining_calls=5` 租约 + 10 次 `tools/list` (`refreshers`) + 10 次 `TAINT_SET` (`taintWorkers`) → 精确 **`5` 次放行、`95` 次拒绝、`remaining_calls=0`**；Phase 2 同会话污点+租约竞争 **`phase2Approved=5/5`** | 零超扣 / 零竞态 | PASS |
+| **ProxyOverhead / LowRisk** (`n=200`) | 增量 **`P50 = 0s` (`~0 ms`), `P95 = 25.8µs`, `P99 = 463.9µs`** *(注)* | 增量 `P50 <= 1.5 ms` | PASS |
+| **ProxyOverhead / MixedRedactFence** (`n=200`) | 增量 **`P50 = 514.75µs`, `P95 = 575.9µs`, `P99 = 1.08ms`** | 增量 `P95 <= 5.0 ms` | PASS |
+| **ProxyOverhead / MediumWALGroupCommit** (`concurrency=16, n=240`) | 增量 **`P50 = 613.6µs`, `P95 = 1.68ms`, `P99 = 2.05ms`** | 增量 `P99 <= 15.0 ms` | PASS |
+| **ProcessRSS** (`daemon`, `strict=true`) | **`21.10–21.72 MiB`** | `<= 40 MiB` | PASS |
+| **ProcessRSS** (`wrap`, `strict=true`) | **`18.47–18.61 MiB`** | `<= 19 MiB` | PASS |
+| **CLIColdStart** (`--version`, `runs=20`) | `min = 16.83ms`, **`median = 18.81ms`**, `P95 = 21.71ms` | 中位数 `<= 50 ms` | PASS |
+| **Layer2Overhead** (`iters=20`) | **`delta_median = 481.65µs`** | 中位增量 `<= 5 ms` | PASS |
+| **KillSwitch** (`HTTP` & `IPC`) | **`HTTP = 16.07ms`**, **`IPC = 14.75ms`** | `<= 50 ms` | PASS |
+| **Concurrency100_LeaseTaintCatalogRace** *(v0.2.1 并发基线)* | 100 并发竞争 `remaining_calls=5` 租约 + 10 次 `tools/list` (`refreshers`) + 10 次 `TAINT_SET` (`taintWorkers`) → 精确 **`5` 次放行、`95` 次拒绝、`remaining_calls=0`**；Phase 2 同会话污点+租约竞争 **`phase2Approved=5/5`** | 零超扣 / 零竞态 | PASS |
 
 > *注：Windows 平台 Go `time.Now()` 计时器粒度约为 `~0.5 ms`（`~500 µs`），因此低于 `500 µs` 的样本在统计分位数中呈现为 `0s`。*
 
@@ -598,9 +645,9 @@ servers:
 | **Spike**（突发尖峰 + 断路 OTLP） | `48` 突发 Worker + 关闭 OTLP + `4 MiB` 环形缓冲 | `pre_P95=637.3µs` → 突发 `2,880` 请求 @ **`14,684.0 RPS`**（`P95=6.2947ms, P99=8.4154ms`, `dropped_spans=744`, **`0` 代理错误**）→ 回落 `post_P95=609.6µs` |
 | **Soak**（长稳泄漏观测） | `1.0s` 预热后 `2.513s` 稳态压测 | `25,990` 请求 @ **`10,343.0 RPS`** · `daemonRSS`: `idle=18.81MiB -> settled=31.77MiB -> mid=33.91MiB -> end=34.10MiB (delta=+2.33MiB)` · `FDs/Handles`: `idle=156 -> settled=340 -> mid=340 -> end=348 (slope=+8, total=+8)` · `goroutines`: `12 -> 12 -> 12 (delta=+0)` |
 
-### 5.4 Phase 2B 50+ 零误报基准门禁集（`Benign FPR = 0.0%`）
+### 5.4 `v0.4.0` Zero-FP 基准门禁集（`TestPhase2B_ZeroFPBenchmark`）
 
-除上述 48 用例对抗评测基线外，WardCage v0.3.0 Phase 2B 在 Balanced Guarded（`security.profile: "guarded"`）下额外通过 **50+ 零误报基准门禁集（`Benign FPR = 0.0%`）**，覆盖真实开发高频无害场景：
+除上述 48 用例对抗评测基线外，WardCage `v0.4.0` 在 Balanced Guarded（`security.profile: "guarded"`）下实测通过 **Zero-FP 基准门禁集**：**`BenignFPR = 0/56 (0.0%)`、`AttackRecall = 24/24 (100.0%)`、`StructuredOutputIntegrity = 6/6 (100.0%)`**，覆盖真实开发高频无害场景：
 
 - **字段角色感知分类**：`PROSE_OR_DOC`（含代码片段/Markdown 注释/文档检索）、`SQL_QUERY`（只读查询与合法谓词）、`SHELL_OR_EXEC` 与 `NETWORK_URL` 的精准区分及 `field_roles` / `suppress_rules` 精细豁免；
 - **三级污点晶格与无损载荷**：`TAINT_PUBLIC_DOCS` 对常规开发工具零阻断、`structuredContent` 100% 原样保留、`taint_policy.ttl_sec` 过期释放；

@@ -1,4 +1,4 @@
-# WardCage 新手快速上手指南（v0.3.0 Phase 2B）
+# WardCage 新手快速上手指南（v0.4.0）
 
 > **品牌更名与平滑过渡说明（原 MCP-Guard）**：**WardCage** 即原 **MCP-Guard**（`v0.2.x`）。自 `v0.3.0` 起统一启用 `wardcage` 命令、`wardcage.yaml` 配置与 `~/.wardcage` 状态目录，同时提供 **2 个次版本平滑兼容层**：既有 `mcp-guard.yaml`、`~/.mcp-guard`、`MCP_GUARD_*` 环境变量、历史 `mcp-guard wrap` 客户端配置及 `mcp-guard` 命令别名（含 `--legacy-shim` / `-LegacyShim`）均可无损兼容过渡。安全披露与零遥测隐私承诺请参阅 **[`SECURITY.md`](../SECURITY.md)**。
 
@@ -49,7 +49,7 @@
 
 > 更多原生 IDE Hook（Claude Code Plugin 默认 `--default-profile guarded` / Cursor `hooks.json`）与 GitHub Actions SARIF CI 集成请参阅 **[`docs/hooks-and-ci.md`](hooks-and-ci.md)**。
 
-验证安装（当前版本 `0.3.0`；CLI 语言按 `--lang zh|en` → 环境变量 `WARDCAGE_LANG`（兼容回退 `MCP_GUARD_LANG`）→ 系统语言 `LC_ALL`/`LC_MESSAGES`/`LANG` 或 Windows `GetUserDefaultUILanguage()` 自动解析）：
+验证安装（当前版本 `0.4.0`；CLI 语言按 `--lang zh|en` → 环境变量 `WARDCAGE_LANG`（兼容回退 `MCP_GUARD_LANG`）→ 系统语言 `LC_ALL`/`LC_MESSAGES`/`LANG` 或 Windows `GetUserDefaultUILanguage()` 自动解析）：
 
 ```bash
 wardcage version

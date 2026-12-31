@@ -43,7 +43,7 @@ This repository ships [`.claude-plugin/plugin.json`](../.claude-plugin/plugin.js
 ```json
 {
   "name": "wardcage",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "hooks": {
     "PreToolUse": [
       {
@@ -51,7 +51,7 @@ This repository ships [`.claude-plugin/plugin.json`](../.claude-plugin/plugin.js
         "hooks": [
           {
             "type": "command",
-            "command": "wardcage hook claude-code --event PreToolUse"
+            "command": "wardcage hook claude-code --event PreToolUse --default-profile guarded"
           }
         ]
       }
@@ -62,7 +62,7 @@ This repository ships [`.claude-plugin/plugin.json`](../.claude-plugin/plugin.js
         "hooks": [
           {
             "type": "command",
-            "command": "wardcage hook claude-code --event PostToolUse"
+            "command": "wardcage hook claude-code --event PostToolUse --default-profile guarded"
           }
         ]
       }
@@ -208,7 +208,7 @@ jobs:
 
       - name: Scan MCP configs with WardCage
         id: mcp-scan
-        uses: yingzhongshuoqi/wardcage@v0.3.0
+        uses: yingzhongshuoqi/wardcage@v0.4.0
         with:
           sarif-file: wardcage.sarif
           fail-on: high
@@ -225,7 +225,7 @@ jobs:
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `version` | `latest` | Release tag (`v0.3.0`), `latest`, or `source` (builds from the action repository). |
+| `version` | `latest` | Release tag (`v0.4.0`), `latest`, or `source` (builds from the action repository). |
 | `sarif-file` | `wardcage.sarif` | Output path for the OASIS SARIF 2.1.0 report. |
 | `fail-on` | `high` | Fail threshold: `none`, `low`, `medium`, `high`, or `critical`. |
 | `workspace` | `.` | Workspace root scanned for project-local MCP configs (isolated from host home). |

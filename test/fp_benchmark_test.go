@@ -574,7 +574,7 @@ func TestPhase2B_ZeroFPBenchmark(t *testing.T) {
 	structuredIntegrity := 100.0 * float64(structuredOK) / float64(structuredCount)
 
 	var tbl strings.Builder
-	fmt.Fprintf(&tbl, "\n=== WardCage v0.3.0 Phase 2B Zero-FP Benchmark (%s %s/%s) ===\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(&tbl, "\n=== WardCage v0.4.0 Phase 2B Zero-FP Benchmark (%s %s/%s) ===\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&tbl, "%-14s | %-20s | %-6s | %-6s | %s\n", "SAMPLE_ID", "CATEGORY", "KIND", "STATUS", "DETAIL")
 	fmt.Fprintf(&tbl, "%s\n", strings.Repeat("-", 96))
 	for _, o := range outcomes {

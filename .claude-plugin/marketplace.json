@@ -1,0 +1,33 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "wardcage-marketplace",
+  "owner": {
+    "name": "yingzhongshuoqi",
+    "url": "https://github.com/yingzhongshuoqi"
+  },
+  "metadata": {
+    "description": "Self-hosted Claude Code plugin marketplace for WardCage zero-trust MCP security hooks and gateway.",
+    "version": "0.4.0"
+  },
+  "plugins": [
+    {
+      "name": "wardcage",
+      "source": "./",
+      "description": "Zero-trust MCP security gateway hooks for Claude Code (PreToolUse policy, path, and secret checks; PostToolUse redaction, invisible-character stripping, and poisoning fencing).",
+      "version": "0.4.0",
+      "author": {
+        "name": "yingzhongshuoqi"
+      },
+      "license": "Apache-2.0",
+      "repository": "https://github.com/yingzhongshuoqi/wardcage",
+      "keywords": [
+        "mcp",
+        "security",
+        "zero-trust",
+        "hooks",
+        "prompt-injection"
+      ],
+      "category": "security"
+    }
+  ]
+}

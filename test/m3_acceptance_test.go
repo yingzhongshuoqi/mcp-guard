@@ -720,8 +720,13 @@ func TestM3_TC11_OtelCollectorDownNonBlockingAndRecovery(t *testing.T) {
 	p95 := latencies[(totalRequests*95)/100]
 	p99 := latencies[(totalRequests*99)/100]
 	t.Logf("TC-11 1,000 concurrent calls with OTLP down: P50=%s P95=%s P99=%s", p50, p95, p99)
-	if p99 > 500*time.Millisecond {
-		t.Fatalf("P99 latency %s exceeded non-blocking bound (500ms)", p99)
+	_, raceEnabled := m4BenchIsStrictMode()
+	p99Bound := 500 * time.Millisecond
+	if raceEnabled {
+		p99Bound = 1500 * time.Millisecond
+	}
+	if p99 > p99Bound {
+		t.Fatalf("P99 latency %s exceeded non-blocking bound (%s)", p99, p99Bound)
 	}
 
 	// Verify Prometheus 0.0.4 metrics endpoint (Bearer auth required).

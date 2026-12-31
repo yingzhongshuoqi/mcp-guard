@@ -1,12 +1,12 @@
 name: 'WardCage Scan'
-description: 'Audit MCP client and workspace configurations (7 clients + Lethal Trifecta) and emit OASIS SARIF 2.1.0 for GitHub Code Scanning.'
+description: 'Audit MCP client and workspace configurations (9 clients + Lethal Trifecta) and emit OASIS SARIF 2.1.0 for GitHub Code Scanning.'
 branding:
   icon: 'shield'
   color: 'blue'
 
 inputs:
   version:
-    description: "wardcage version to run: release tag (e.g. 'v0.3.0'), 'latest', or 'source' (builds from the action repository)"
+    description: "wardcage version to run: release tag (e.g. 'v0.4.0'), 'latest', or 'source' (builds from the action repository)"
     required: false
     default: 'latest'
   sarif-file:

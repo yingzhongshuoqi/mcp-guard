@@ -480,7 +480,7 @@ func TestWardCageCompat_Argv0ShimBehavior(t *testing.T) {
 
 	t.Run("Version", func(t *testing.T) {
 		code, out, errOut := runWardCageCompatCLI(t, aliasPath, workDir, "", nil, "--version")
-		if code != 0 || !strings.Contains(out, "wardcage 0.3.0") {
+		if code != 0 || !strings.Contains(out, "wardcage 0.4.0") {
 			t.Fatalf("argv0 --version failed: code=%d out=%q err=%q", code, out, errOut)
 		}
 		assertSingleLineDeprecation(t, out, errOut)
@@ -492,7 +492,7 @@ func TestWardCageCompat_Argv0ShimBehavior(t *testing.T) {
 			t.Fatalf("write uppercase argv0 alias binary: %v", err)
 		}
 		code, out, errOut := runWardCageCompatCLI(t, upperPath, workDir, "", nil, "--version")
-		if code != 0 || !strings.Contains(out, "wardcage 0.3.0") {
+		if code != 0 || !strings.Contains(out, "wardcage 0.4.0") {
 			t.Fatalf("uppercase argv0 --version failed: code=%d out=%q err=%q", code, out, errOut)
 		}
 		assertSingleLineDeprecation(t, out, errOut)
@@ -834,7 +834,7 @@ func TestWardCageCompat_TrustBaselineAndManifests(t *testing.T) {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			t.Fatalf("unmarshal plugin.json: %v", err)
 		}
-		if doc.Name != "wardcage" || doc.Version != "0.3.0" || doc.License != "Apache-2.0" {
+		if doc.Name != "wardcage" || doc.Version != "0.4.0" || doc.License != "Apache-2.0" {
 			t.Fatalf("unexpected plugin.json metadata: %+v", doc)
 		}
 		if !strings.Contains(string(raw), "wardcage hook ") {

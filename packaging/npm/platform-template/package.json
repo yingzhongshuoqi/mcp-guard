@@ -1,0 +1,24 @@
+{
+  "name": "@wardcage/cli-{{NPM_OS}}-{{NPM_ARCH}}",
+  "version": "{{VERSION}}",
+  "description": "Prebuilt WardCage native binary for {{NPM_OS}} ({{NPM_ARCH}})",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yingzhongshuoqi/wardcage.git"
+  },
+  "homepage": "https://github.com/yingzhongshuoqi/wardcage#readme",
+  "bugs": {
+    "url": "https://github.com/yingzhongshuoqi/wardcage/issues"
+  },
+  "os": [
+    "{{OS}}"
+  ],
+  "cpu": [
+    "{{CPU}}"
+  ],
+  "files": [
+    "bin/"
+  ],
+  "preferUnplugged": true
+}

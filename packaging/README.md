@@ -14,8 +14,8 @@
    - 正式 Tag 发布阶段会紧接执行 `actions/attest-build-provenance@v2`（基于 `id-token: write` 与 `attestations: write`），为 `dist/SHA256SUMS.txt` 生成 SLSA Build Provenance 证明。
 2. **发布命令**：
    ```bash
-   git tag -a v0.3.0 -m "release: v0.3.0"
-   git push origin v0.3.0
+   git tag -a v0.4.0 -m "release: v0.4.0"
+   git push origin v0.4.0
    ```
    推送 `v*` 标签后，GitHub Actions 会自动执行 `go vet ./...`、`CGO_ENABLED=0 go build ./...`、`CGO_ENABLED=0 go build ./cmd/wardcage`，再调用 `goreleaser/goreleaser-action@v6` 发布 GitHub Release 并签名校验和。
 3. **可选外部渠道 Token 与安全降级**：
@@ -34,7 +34,7 @@
 
 ## 2. Homebrew Tap (`yingzhongshuoqi/homebrew-tap`)
 
-- 仓库内参考清单：`packaging/homebrew/wardcage.rb`（版本 `0.3.0`，安装 `wardcage` 并附带 `mcp-guard` 兼容软链）。
+- 仓库内参考清单：`packaging/homebrew/wardcage.rb`（版本 `0.4.0`，安装 `wardcage` 并附带 `mcp-guard` 兼容软链）。
 - 首次启用自动同步步骤：
   1. 创建公开仓库 `https://github.com/yingzhongshuoqi/homebrew-tap`（默认分支 `main`）；
   2. 将 `packaging/homebrew/wardcage.rb` 放入该仓库的 `Formula/wardcage.rb`；
@@ -54,7 +54,7 @@
 
 ## 3. Scoop Bucket (`yingzhongshuoqi/scoop-bucket`)
 
-- 仓库内参考清单：`packaging/scoop/wardcage.json`（含 `0.3.0` 模板、`wardcage` 与 `mcp-guard` 兼容 shim、`checkver` 与 `autoupdate`）。
+- 仓库内参考清单：`packaging/scoop/wardcage.json`（含 `0.4.0` 模板、`wardcage` 与 `mcp-guard` 兼容 shim、`checkver` 与 `autoupdate`）。
 - 首次启用自动同步步骤：
   1. 创建公开仓库 `https://github.com/yingzhongshuoqi/scoop-bucket`（默认分支 `main`）；
   2. 将 `packaging/scoop/wardcage.json` 放入该仓库的 `bucket/wardcage.json`；
@@ -79,7 +79,7 @@
      ```text
      manifests/y/Yingzhongshuoqi/WardCage/<version>/
      ```
-     （例如 `manifests/y/Yingzhongshuoqi/WardCage/0.3.0/`）；
+     （例如 `manifests/y/Yingzhongshuoqi/WardCage/0.4.0/`）；
   3. 在 Windows 本机使用官方 CLI 校验格式与可执行性：
      ```powershell
      winget validate --manifest packaging\winget

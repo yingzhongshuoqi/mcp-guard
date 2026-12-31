@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
 	"github.com/yingzhongshuoqi/wardcage/internal/oobe"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 )
@@ -44,7 +45,23 @@ func parseFailOnThreshold(raw string) (int, error) {
 	}
 }
 
+func isWriterTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
 func runScanCommand(args []string, stdout, stderr io.Writer) int {
+	return runScanCommandWithLang(args, "", stdout, stderr)
+}
+
+func runScanCommandWithLang(args []string, defaultLangFlag string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	var (
 		formatFlag     string
@@ -53,6 +70,8 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 		workspaceFlag  string
 		pathsFlag      string
 		summaryFlag    bool
+		cardFlag       bool
+		langFlag       string
 		nonInteractive bool
 		jsonFlag       bool
 	)
@@ -62,6 +81,8 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&workspaceFlag, "workspace", "", "Scan project-local MCP configs under workspace root")
 	fs.StringVar(&pathsFlag, "paths", "", "Comma-separated list of explicit config file paths to scan")
 	fs.BoolVar(&summaryFlag, "summary", false, "Print a concise <=5-line scan summary")
+	fs.BoolVar(&cardFlag, "card", false, "Print a 100%-redacted, shareable security scorecard")
+	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language for --card: zh or en (defaults to WARDCAGE_LANG or OS locale)")
 	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
@@ -91,7 +112,22 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	_ = nonInteractive
+
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "wardcage scan: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "scan",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		} else {
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage scan [flags]", fs))
+		}
+		return 2
+	}
 
 	format := strings.ToLower(strings.TrimSpace(formatFlag))
 	if format != "terminal" && format != "json" && format != "sarif" {
@@ -133,6 +169,27 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	if cardFlag && jsonFlag {
+		msg := "--card cannot be combined with --json"
+		fmt.Fprintf(stderr, "wardcage scan: %s\n", msg)
+		_ = writeAgentEnvelope(stdout, agentEnvelope{
+			Command:  "scan",
+			OK:       false,
+			ExitCode: 2,
+			Errors:   []string{msg},
+		})
+		return 2
+	}
+	if cardFlag && (format == "json" || format == "sarif") {
+		msg := fmt.Sprintf("--card cannot be combined with --format %s", format)
+		fmt.Fprintf(stderr, "wardcage scan: %s\n", msg)
+		return 2
+	}
+	if cardFlag && summaryFlag {
+		msg := "--card cannot be combined with --summary"
+		fmt.Fprintf(stderr, "wardcage scan: %s\n", msg)
+		return 2
+	}
 
 	failRank, err := parseFailOnThreshold(failOnFlag)
 	if err != nil {
@@ -164,12 +221,13 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 		localAppData = filepath.Join(filepath.Clean(homeDir), "AppData", "Local")
 	}
 
-	report, err := scanner.ScanConfig(scanner.ConfigScanOptions{
+	scanOpts := scanner.ConfigScanOptions{
 		HomeDir:      homeDir,
 		LocalAppData: localAppData,
 		WorkspaceDir: workspaceFlag,
 		Paths:        paths,
-	})
+	}
+	report, err := scanner.ScanConfig(scanOpts)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage scan: %v\n", err)
 		if jsonFlag {
@@ -225,6 +283,17 @@ func runScanCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch {
+	case cardFlag:
+		var clients []string
+		if targets, derr := scanner.DiscoverClientConfigs(scanOpts, "all"); derr == nil && len(targets) > 0 {
+			clients = make([]string, 0, len(targets))
+			for _, t := range targets {
+				clients = append(clients, t.Client)
+			}
+		}
+		card := scanner.BuildSecurityCard(report, clients)
+		color := !nonInteractive && isWriterTTY(stdout) && os.Getenv("NO_COLOR") == ""
+		fmt.Fprint(stdout, scanner.FormatSecurityCard(card, string(lang), color))
 	case summaryFlag:
 		fmt.Fprint(stdout, scanner.FormatReportSummary(report))
 	case format == "json":

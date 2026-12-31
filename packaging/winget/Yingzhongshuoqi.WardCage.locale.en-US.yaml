@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 
 PackageIdentifier: Yingzhongshuoqi.WardCage
-PackageVersion: 0.3.0
+PackageVersion: 0.4.0
 PackageLocale: en-US
 Publisher: yingzhongshuoqi
 PublisherUrl: https://github.com/yingzhongshuoqi
@@ -26,6 +26,6 @@ Tags:
   - gateway
   - proxy
   - zero-trust
-ReleaseNotesUrl: https://github.com/yingzhongshuoqi/wardcage/releases/tag/v0.3.0
+ReleaseNotesUrl: https://github.com/yingzhongshuoqi/wardcage/releases/tag/v0.4.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

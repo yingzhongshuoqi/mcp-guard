@@ -55,11 +55,14 @@ type m4BenchLatencyStats struct {
 }
 
 func m4BenchIsStrictMode() (strict bool, raceEnabled bool) {
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range bi.Settings {
-			if s.Key == "-race" && s.Value == "true" {
-				raceEnabled = true
-				break
+	raceEnabled = m4BenchRaceBuild
+	if !raceEnabled {
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			for _, s := range bi.Settings {
+				if s.Key == "-race" && s.Value == "true" {
+					raceEnabled = true
+					break
+				}
 			}
 		}
 	}
@@ -1103,14 +1106,14 @@ servers:
 
 	const (
 		daemonLimitBytes = 40 * 1024 * 1024
-		wrapLimitBytes   = 20 * 1024 * 1024
+		wrapLimitBytes   = 19 * 1024 * 1024
 	)
 	if strict {
 		if daemonMetrics.RSSBytes > daemonLimitBytes {
 			t.Errorf("daemon RSS %.2f MiB (%d B) exceeded NFR <= 40 MiB", daemonMB, daemonMetrics.RSSBytes)
 		}
 		if wrapMetrics.RSSBytes > wrapLimitBytes {
-			t.Errorf("wrap RSS %.2f MiB (%d B) exceeded NFR <= 20 MiB", wrapMB, wrapMetrics.RSSBytes)
+			t.Errorf("wrap RSS %.2f MiB (%d B) exceeded NFR <= 19 MiB", wrapMB, wrapMetrics.RSSBytes)
 		}
 	} else {
 		if daemonMetrics.RSSBytes > 80*1024*1024 {

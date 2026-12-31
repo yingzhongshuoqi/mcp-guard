@@ -160,7 +160,7 @@ func ProbeSTDIOServer(ctx context.Context, serverID, command string, args []stri
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "wardcage-probe",
-			"version": "0.3.0",
+			"version": "0.4.0",
 		},
 	})
 	if err != nil {
@@ -295,7 +295,7 @@ func ProbeHTTPServer(ctx context.Context, serverID, rawURL string, headers map[s
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "wardcage-probe",
-			"version": "0.3.0",
+			"version": "0.4.0",
 		},
 	})
 	if err != nil {

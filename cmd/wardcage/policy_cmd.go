@@ -37,6 +37,14 @@ func runPolicyCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 				return runPolicySuggest(ctx, []string{"--help"}, stdout, stderr)
 			case "converge":
 				return runPolicyConverge(ctx, []string{"--help"}, stdout, stderr)
+			case "keygen":
+				return runPolicyKeygen([]string{"--help"}, stdout, stderr)
+			case "bundle":
+				return runPolicyBundle([]string{"--help"}, stdout, stderr)
+			case "verify":
+				return runPolicyVerify([]string{"--help"}, stdout, stderr)
+			case "pins":
+				return runPolicyPins(ctx, rest[1:], stdout, stderr, true)
 			default:
 				fmt.Fprintf(stderr, "wardcage policy help: unknown subcommand %q\n\n", rest[0])
 				printPolicyUsage(stderr)
@@ -49,6 +57,14 @@ func runPolicyCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 		return runPolicySuggest(ctx, rest, stdout, stderr)
 	case "converge":
 		return runPolicyConverge(ctx, rest, stdout, stderr)
+	case "keygen":
+		return runPolicyKeygen(rest, stdout, stderr)
+	case "bundle":
+		return runPolicyBundle(rest, stdout, stderr)
+	case "verify":
+		return runPolicyVerify(rest, stdout, stderr)
+	case "pins":
+		return runPolicyPins(ctx, rest, stdout, stderr, false)
 	default:
 		fmt.Fprintf(stderr, "wardcage policy: unknown subcommand %q\n\n", sub)
 		printPolicyUsage(stderr)
@@ -62,6 +78,10 @@ func printPolicyUsage(w io.Writer) {
 Subcommands:
   suggest    Generate least-privilege allow_tools YAML suggestions from observed tool calls
   converge   Preview or atomically apply observed least-privilege rules to a policy YAML file
+  keygen     Generate an Ed25519 keypair for signing and verifying policy bundles
+  bundle     Create a signed Ed25519 policy bundle (wardcage-policy.bundle.json)
+  verify     Verify an Ed25519 signed policy bundle and optionally extract config/pins
+  pins       Export or verify deterministic tool pin lockfiles (export | verify)
 
 Run "wardcage policy <subcommand> --help" for subcommand flags.
 `)

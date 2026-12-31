@@ -141,7 +141,7 @@ func FormatReportSARIF(r *ConfigScanReport, toolVersion string) ([]byte, error) 
 	}
 	ver := strings.TrimSpace(toolVersion)
 	if ver == "" {
-		ver = "0.3.0"
+		ver = "0.4.0"
 	}
 
 	results := make([]sarifResult, 0, len(r.Findings))
