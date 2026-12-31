@@ -171,7 +171,6 @@ servers:
         memory_mb: 256
         memory: "256m"
         pids_limit: 64
-        container_reuse: "none"
     allow_tools:
       - name: "read_file"
         risk_level: "low"
@@ -1037,5 +1036,144 @@ servers:
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestENG02_03ConfigFieldsValidationAndEnvResolution(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "eng02_03.yaml")
+	validYAML := `version: 1
+daemon:
+  mcp_auth_token: "env:WARDCAGE_TEST_MCP_TOKEN"
+observability:
+  audit_rotate_max_rows: 5000
+  otel_endpoint: "https://otel.example.com/v1/traces"
+  otel_headers:
+    Authorization: "env:WARDCAGE_TEST_OTEL_AUTH"
+    X-Custom-Tenant: "tenant-a"
+  otel_tls:
+    ca_file: "/etc/ssl/ca.pem"
+    cert_file: "/etc/ssl/client.pem"
+    key_file: "/etc/ssl/client.key"
+    server_name: "otel.example.com"
+    insecure_skip_verify: false
+  webhook_alerts:
+    enabled: true
+    endpoint: "https://hooks.example.com/wardcage"
+    events: ["KILL_SWITCH", "DRIFT_BLOCKED", "POISON_DETECTED", "SECRET_LEAK_ATTEMPT"]
+    headers:
+      X-Webhook-Auth: "env:WARDCAGE_TEST_HOOK_HDR"
+    secret: "env:WARDCAGE_TEST_HOOK_SECRET"
+    timeout_ms: 3000
+    allow_private: false
+    tls:
+      ca_file: "/etc/ssl/hook-ca.pem"
+`
+	if err := os.WriteFile(cfgPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load valid eng02_03.yaml failed: %v", err)
+	}
+	if cfg.Daemon.MCPAuthToken != "env:WARDCAGE_TEST_MCP_TOKEN" {
+		t.Fatalf("MCPAuthToken = %q", cfg.Daemon.MCPAuthToken)
+	}
+	if cfg.Observability.AuditRotateMaxRows != 5000 {
+		t.Fatalf("AuditRotateMaxRows = %d, want 5000", cfg.Observability.AuditRotateMaxRows)
+	}
+	if cfg.Observability.OtelHeaders["X-Custom-Tenant"] != "tenant-a" || cfg.Observability.OtelTLS.ServerName != "otel.example.com" {
+		t.Fatalf("unexpected OtelHeaders/OtelTLS: %+v / %+v", cfg.Observability.OtelHeaders, cfg.Observability.OtelTLS)
+	}
+	if !cfg.Observability.WebhookAlerts.Enabled || cfg.Observability.WebhookAlerts.TimeoutMs != 3000 || len(cfg.Observability.WebhookAlerts.Events) != 4 {
+		t.Fatalf("unexpected WebhookAlerts: %+v", cfg.Observability.WebhookAlerts)
+	}
+
+	// ResolveConfigEnvValue fail-closed checks.
+	if v, err := ResolveConfigEnvValue(""); err != nil || v != "" {
+		t.Fatalf("empty ResolveConfigEnvValue = (%q, %v)", v, err)
+	}
+	if v, err := ResolveConfigEnvValue("static-val"); err != nil || v != "static-val" {
+		t.Fatalf("static ResolveConfigEnvValue = (%q, %v)", v, err)
+	}
+	t.Setenv("WARDCAGE_TEST_RES_ENV", "resolved-secret-value")
+	if v, err := ResolveConfigEnvValue("env:WARDCAGE_TEST_RES_ENV"); err != nil || v != "resolved-secret-value" {
+		t.Fatalf("env ResolveConfigEnvValue = (%q, %v)", v, err)
+	}
+	t.Setenv("WARDCAGE_TEST_RES_EMPTY", "")
+	if _, err := ResolveConfigEnvValue("env:WARDCAGE_TEST_RES_EMPTY"); err == nil {
+		t.Fatal("expected error for empty env var")
+	}
+	if _, err := ResolveConfigEnvValue("env:WARDCAGE_DEFINITELY_UNSET_ENG03"); err == nil {
+		t.Fatal("expected error for unset env var")
+	}
+
+	badCases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name:    "negative_audit_rotate_max_rows",
+			yaml:    "version: 1\nobservability:\n  audit_rotate_max_rows: -1\n",
+			wantErr: "audit_rotate_max_rows",
+		},
+		{
+			name:    "mcp_auth_token_op_ref",
+			yaml:    "version: 1\ndaemon:\n  mcp_auth_token: \"op://vault/item/field\"\n",
+			wantErr: "op://",
+		},
+		{
+			name:    "mcp_auth_token_bad_env_syntax",
+			yaml:    "version: 1\ndaemon:\n  mcp_auth_token: \"env:123BAD\"\n",
+			wantErr: "env:",
+		},
+		{
+			name:    "otel_header_crlf",
+			yaml:    "version: 1\nobservability:\n  otel_headers:\n    Authorization: \"Bearer x\\r\\nEvil: 1\"\n",
+			wantErr: "CR, LF, or NUL",
+		},
+		{
+			name:    "webhook_secret_op_ref",
+			yaml:    "version: 1\nobservability:\n  webhook_alerts:\n    secret: \"op://vault/hook/sec\"\n",
+			wantErr: "op://",
+		},
+		{
+			name:    "webhook_enabled_empty_endpoint",
+			yaml:    "version: 1\nobservability:\n  webhook_alerts:\n    enabled: true\n",
+			wantErr: "endpoint",
+		},
+		{
+			name:    "webhook_enabled_ssrf_loopback",
+			yaml:    "version: 1\nobservability:\n  webhook_alerts:\n    enabled: true\n    endpoint: \"http://127.0.0.1:9999/hook\"\n    allow_private: false\n",
+			wantErr: "ssrf blocked",
+		},
+		{
+			name:    "webhook_enabled_bad_event",
+			yaml:    "version: 1\nobservability:\n  webhook_alerts:\n    enabled: true\n    endpoint: \"https://hooks.example.com/hook\"\n    events: [\"UNKNOWN_EVENT\"]\n",
+			wantErr: "KILL_SWITCH",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(p)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	// allow_private: true allows loopback webhook endpoint.
+	privPath := filepath.Join(dir, "priv_hook.yaml")
+	privYAML := "version: 1\nobservability:\n  webhook_alerts:\n    enabled: true\n    endpoint: \"http://127.0.0.1:9999/hook\"\n    allow_private: true\n"
+	if err := os.WriteFile(privPath, []byte(privYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(privPath); err != nil {
+		t.Fatalf("expected allow_private webhook to pass validation, got: %v", err)
 	}
 }

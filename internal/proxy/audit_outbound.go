@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -192,19 +191,11 @@ type outboundPipelineInput struct {
 }
 
 func newW3CTraceID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("%032x", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b[:])
+	return protocol.NewTraceID()
 }
 
 func newW3CSpanID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("%016x", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b[:])
+	return protocol.NewSpanID()
 }
 
 func sha256Hex(raw []byte) string {
@@ -282,6 +273,14 @@ func emitAuditRecord(ctx context.Context, auditClient AuditClient, standalone bo
 	}
 	if strings.TrimSpace(rec.TimestampUTC) == "" {
 		rec.TimestampUTC = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if tc, ok := protocol.TraceFromContext(ctx); ok {
+		if strings.TrimSpace(rec.TraceID) == "" && strings.TrimSpace(tc.TraceID) != "" {
+			rec.TraceID = tc.TraceID
+		}
+		if strings.TrimSpace(rec.SpanID) == "" && strings.TrimSpace(tc.SpanID) != "" {
+			rec.SpanID = tc.SpanID
+		}
 	}
 	if strings.TrimSpace(rec.TraceID) == "" {
 		rec.TraceID = newW3CTraceID()

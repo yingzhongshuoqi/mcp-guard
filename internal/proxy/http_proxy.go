@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -40,6 +42,7 @@ type HTTPProxyOptions struct {
 	AllowedOrigins  []string
 	Standalone      bool
 	StrictDaemon   bool
+	MCPAuthToken   string
 	IsDaemonKilled func() bool
 	IPCClient      *ipc.Client
 	StateDir       string
@@ -186,6 +189,7 @@ type HTTPProxyHandler struct {
 	allowedOrigins    map[string]struct{}
 	standalone        bool
 	strictDaemon      bool
+	mcpAuthToken      string
 	isDaemonKilled    func() bool
 	ipcClient         *ipc.Client
 	stateDir          string
@@ -317,6 +321,7 @@ func NewHTTPProxyHandler(opts HTTPProxyOptions) *HTTPProxyHandler {
 		allowedOrigins:        originSet,
 		standalone:            opts.Standalone,
 		strictDaemon:          strict,
+		mcpAuthToken:          opts.MCPAuthToken,
 		isDaemonKilled:        opts.IsDaemonKilled,
 		ipcClient:             opts.IPCClient,
 		stateDir:              stateDir,
@@ -368,6 +373,80 @@ func (h *HTTPProxyHandler) GetSessionInfo(mcpSessionID string) (sessionID string
 	return s.sessionID, s.upstreamSessionID, true
 }
 
+type mcpAuthCtxKey struct{}
+
+// AuthorizeMCPRequest enforces expectedToken (when non-empty) on /mcp/* requests
+// via Authorization: Bearer <token> or X-WardCage-MCP-Token: <token> using constant-time
+// comparison. It unconditionally strips X-WardCage-MCP-Token and strips Authorization
+// whenever it matched expectedToken so the gateway token never leaks upstream.
+func AuthorizeMCPRequest(w http.ResponseWriter, r *http.Request, expectedToken string) (*http.Request, bool) {
+	if expectedToken == "" {
+		if len(r.Header.Values("X-WardCage-MCP-Token")) > 0 {
+			r2 := r.Clone(r.Context())
+			r2.Header.Del("X-WardCage-MCP-Token")
+			return r2, true
+		}
+		return r, true
+	}
+
+	digest := sha256.Sum256([]byte(expectedToken))
+	if prev, ok := r.Context().Value(mcpAuthCtxKey{}).([32]byte); ok && subtle.ConstantTimeCompare(prev[:], digest[:]) == 1 {
+		return r, true
+	}
+
+	expectedBytes := []byte(expectedToken)
+	var bearerTok string
+	if authVals := r.Header.Values("Authorization"); len(authVals) == 1 {
+		bearerTok = extractInboundBearerToken(authVals[0])
+	}
+	var headerTok string
+	if xVals := r.Header.Values("X-WardCage-MCP-Token"); len(xVals) == 1 {
+		headerTok = strings.TrimSpace(xVals[0])
+	}
+
+	bearerMatched := bearerTok != "" && subtle.ConstantTimeCompare([]byte(bearerTok), expectedBytes) == 1
+	headerMatched := headerTok != "" && subtle.ConstantTimeCompare([]byte(headerTok), expectedBytes) == 1
+	if !bearerMatched && !headerMatched {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="wardcage"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return r, false
+	}
+
+	r2 := r.Clone(context.WithValue(r.Context(), mcpAuthCtxKey{}, digest))
+	r2.Header.Del("X-WardCage-MCP-Token")
+	if bearerMatched {
+		r2.Header.Del("Authorization")
+	}
+	return r2, true
+}
+
+func attachProxyTraceContext(r *http.Request) *http.Request {
+	var traceID string
+	var sampled bool
+	if tid, _, parentSampled, ok := protocol.ParseTraceparent(r.Header.Get("traceparent")); ok {
+		traceID = tid
+		sampled = parentSampled
+	} else {
+		traceID = protocol.NewTraceID()
+		sampled = true
+	}
+	tc := protocol.TraceContext{
+		TraceID: traceID,
+		SpanID:  protocol.NewSpanID(),
+		Sampled: sampled,
+	}
+	return r.WithContext(protocol.WithTraceContext(r.Context(), tc))
+}
+
+func injectTraceparentHeader(ctx context.Context, req *http.Request) {
+	if req == nil {
+		return
+	}
+	if tc, ok := protocol.TraceFromContext(ctx); ok {
+		req.Header.Set("traceparent", protocol.FormatTraceparent(tc.TraceID, tc.SpanID, tc.Sampled))
+	}
+}
+
 // ServeHTTP handles POST, GET, and DELETE /mcp/{server_id} requests.
 func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.onActiveRequestChange != nil {
@@ -376,6 +455,20 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.isAllowedHost(r.Host) {
 		http.Error(w, "forbidden host", http.StatusForbidden)
+		return
+	}
+
+	// Validate Origin header(s) if present; reject duplicate Origin headers.
+	if origins := r.Header.Values("Origin"); len(origins) > 0 {
+		if len(origins) != 1 || !h.isAllowedOrigin(origins[0], r.Host) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+	}
+
+	var authOK bool
+	r, authOK = AuthorizeMCPRequest(w, r, h.mcpAuthToken)
+	if !authOK {
 		return
 	}
 
@@ -401,13 +494,7 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate Origin header(s) if present; reject duplicate Origin headers.
-	if origins := r.Header.Values("Origin"); len(origins) > 0 {
-		if len(origins) != 1 || !h.isAllowedOrigin(origins[0], r.Host) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-	}
+	r = attachProxyTraceContext(r)
 
 	// Reject stdio servers on Streamable HTTP endpoint.
 	if srv.Transport == "" || srv.Transport == "stdio" {
@@ -594,6 +681,7 @@ func (h *HTTPProxyHandler) handleDELETE(
 			if entry, eerr := h.redactorEntryForServer(serverID); eerr == nil {
 				applyUpstreamAuthHeaders(req, srv, entry.auth, r.Header.Get("Authorization"))
 			}
+			injectTraceparentHeader(r.Context(), req)
 			if resp, derr := h.httpClientForServer(serverID, srv).Do(req); derr == nil && resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
@@ -654,6 +742,7 @@ func (h *HTTPProxyHandler) handleGETStream(
 		return
 	}
 	applyUpstreamAuthHeaders(req, srv, entry.auth, inboundAuth)
+	injectTraceparentHeader(r.Context(), req)
 	req.Header.Set("Accept", "text/event-stream")
 	if sess.upstreamSessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sess.upstreamSessionID)
@@ -2585,6 +2674,7 @@ func (h *HTTPProxyHandler) forwardUpstreamStream(
 		return nil, err
 	}
 	applyUpstreamAuthHeaders(req, srv, entry.auth, inboundAuthHeader)
+	injectTraceparentHeader(ctx, req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if sess != nil && sess.upstreamSessionID != "" {

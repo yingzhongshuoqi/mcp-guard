@@ -38,7 +38,7 @@ const (
 	defaultShutdownTimeout  = 10 * time.Second
 	defaultNoSubWaitTimeout = 1 * time.Second
 	autoOpenUIDebounce      = 5 * time.Minute
-	defaultDaemonVersion    = "0.3.0"
+	defaultDaemonVersion    = "0.4.0"
 	envDaemonIdleTimeout    = "WARDCAGE_DAEMON_IDLE_TIMEOUT"
 	adaptivePortStart       = 8788
 	adaptivePortEnd         = 8807
@@ -94,12 +94,15 @@ type Daemon struct {
 	httpPort       string
 	allowedOrigins map[string]struct{}
 	tokenFilePath  string
-	store          *store.Store
-	ownsStore      bool
-	auditWriter    *store.AuditWriter
-	metrics        *observability.Metrics
-	otelExporter   *observability.OTLPExporter
-	auditFaultHook func([]store.AuditEntry) error
+	store           *store.Store
+	ownsStore       bool
+	auditWriter     *store.AuditWriter
+	metrics         *observability.Metrics
+	otelExporter    *observability.OTLPExporter
+	alertDispatcher *observability.AlertDispatcher
+	mcpAuthToken    string
+	startedAt       time.Time
+	auditFaultHook  func([]store.AuditEntry) error
 
 	conns map[ipc.Conn]struct{}
 	subs  map[ipc.Conn]struct{}
@@ -255,6 +258,27 @@ func (d *Daemon) Start(ctx context.Context) error {
 		return errors.New("daemon already started")
 	}
 
+	mcpAuthToken, err := config.ResolveConfigEnvValue(d.cfg.Daemon.MCPAuthToken)
+	if err != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("resolve daemon.mcp_auth_token: %w", err)
+	}
+	otelHeaders, err := config.ResolveConfigHeaders("observability.otel_headers", d.cfg.Observability.OtelHeaders)
+	if err != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("resolve observability.otel_headers: %w", err)
+	}
+	webhookHeaders, err := config.ResolveConfigHeaders("observability.webhook_alerts.headers", d.cfg.Observability.WebhookAlerts.Headers)
+	if err != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("resolve observability.webhook_alerts.headers: %w", err)
+	}
+	webhookSecret, err := config.ResolveConfigEnvValue(d.cfg.Observability.WebhookAlerts.Secret)
+	if err != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("resolve observability.webhook_alerts.secret: %w", err)
+	}
+
 	var openedStore *store.Store
 	if d.store == nil {
 		dbPath, err := config.ResolveSQLitePath(d.cfg, d.stateDir)
@@ -288,13 +312,57 @@ func (d *Daemon) Start(ctx context.Context) error {
 		auditWriter.SetFaultHook(d.auditFaultHook)
 	}
 
-	otelExporter := observability.NewOTLPExporter(observability.OTLPOptions{
+	var otelTLS *observability.OTLPTLSConfig
+	if hasConfigTLS(d.cfg.Observability.OtelTLS) {
+		otelTLS = toObservabilityTLSConfig(d.cfg.Observability.OtelTLS)
+	}
+	otelExporter, err := observability.NewOTLPExporterWithError(observability.OTLPOptions{
 		Endpoint:        d.cfg.Observability.OtelEndpoint,
 		RingBufferBytes: d.cfg.Observability.OtelRingBufferBytes,
 		Metrics:         d.metrics,
+		Headers:         otelHeaders,
+		TLS:             otelTLS,
 	})
+	if err != nil {
+		cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+		_ = auditWriter.Close(cctx)
+		ccancel()
+		cleanupStore()
+		d.mu.Unlock()
+		return fmt.Errorf("init otlp exporter: %w", err)
+	}
+
+	var webhookTLS *observability.OTLPTLSConfig
+	if hasConfigTLS(d.cfg.Observability.WebhookAlerts.TLS) {
+		webhookTLS = toObservabilityTLSConfig(d.cfg.Observability.WebhookAlerts.TLS)
+	}
+	alertDispatcher, err := observability.NewAlertDispatcher(observability.AlertDispatcherOptions{
+		Enabled:      d.cfg.Observability.WebhookAlerts.Enabled,
+		Endpoint:     d.cfg.Observability.WebhookAlerts.Endpoint,
+		Events:       d.cfg.Observability.WebhookAlerts.Events,
+		Headers:      webhookHeaders,
+		Secret:       webhookSecret,
+		Timeout:      time.Duration(d.cfg.Observability.WebhookAlerts.TimeoutMs) * time.Millisecond,
+		AllowPrivate: d.cfg.Observability.WebhookAlerts.AllowPrivate,
+		TLS:          webhookTLS,
+		Metrics:      d.metrics,
+	})
+	if err != nil {
+		cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+		_ = otelExporter.Close(cctx)
+		_ = auditWriter.Close(cctx)
+		ccancel()
+		cleanupStore()
+		d.mu.Unlock()
+		return fmt.Errorf("init webhook alert dispatcher: %w", err)
+	}
 
 	cleanupObservability := func() {
+		if alertDispatcher != nil {
+			cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			_ = alertDispatcher.Close(cctx)
+			ccancel()
+		}
 		if otelExporter != nil {
 			cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
 			_ = otelExporter.Close(cctx)
@@ -430,6 +498,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.tokenFilePath = tokenFilePath
 	d.auditWriter = auditWriter
 	d.otelExporter = otelExporter
+	d.alertDispatcher = alertDispatcher
+	d.mcpAuthToken = mcpAuthToken
+	d.startedAt = time.Now()
 	d.started = true
 	d.touchActivity()
 	d.mu.Unlock()
@@ -513,6 +584,8 @@ func (d *Daemon) Close() error {
 		d.auditWriter = nil
 		otelExporter := d.otelExporter
 		d.otelExporter = nil
+		alertDispatcher := d.alertDispatcher
+		d.alertDispatcher = nil
 		var storeToClose *store.Store
 		if d.ownsStore && d.store != nil {
 			storeToClose = d.store
@@ -532,6 +605,12 @@ func (d *Daemon) Close() error {
 		if otelExporter != nil {
 			drainCtx, drainCancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
 			_ = otelExporter.Close(drainCtx)
+			drainCancel()
+		}
+
+		if alertDispatcher != nil {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			_ = alertDispatcher.Close(drainCtx)
 			drainCancel()
 		}
 
@@ -586,6 +665,44 @@ func (d *Daemon) getOtelExporter() *observability.OTLPExporter {
 	exp := d.otelExporter
 	d.mu.Unlock()
 	return exp
+}
+
+func (d *Daemon) getAlertDispatcher() *observability.AlertDispatcher {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	ad := d.alertDispatcher
+	d.mu.Unlock()
+	return ad
+}
+
+func (d *Daemon) getMCPAuthToken() string {
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	tok := d.mcpAuthToken
+	d.mu.Unlock()
+	return tok
+}
+
+func hasConfigTLS(c config.OtelTLSConfig) bool {
+	return strings.TrimSpace(c.CAFile) != "" ||
+		strings.TrimSpace(c.CertFile) != "" ||
+		strings.TrimSpace(c.KeyFile) != "" ||
+		strings.TrimSpace(c.ServerName) != "" ||
+		c.InsecureSkipVerify
+}
+
+func toObservabilityTLSConfig(c config.OtelTLSConfig) *observability.OTLPTLSConfig {
+	return &observability.OTLPTLSConfig{
+		CAFile:             c.CAFile,
+		CertFile:           c.CertFile,
+		KeyFile:            c.KeyFile,
+		ServerName:         c.ServerName,
+		InsecureSkipVerify: c.InsecureSkipVerify,
+	}
 }
 
 // SetAuditFaultHook sets or clears a test fault-injection hook on the daemon's audit writer.
@@ -666,6 +783,7 @@ func (d *Daemon) RecordAudit(ctx context.Context, rec ipc.AuditRecord, forceSync
 			d.metrics.IncClassifierTimeout()
 		}
 	}
+	d.dispatchAuditAlert(rec)
 	if err != nil {
 		return 0, "", err
 	}
@@ -821,6 +939,19 @@ func (d *Daemon) TriggerKill(reason string) int {
 
 	wg.Wait()
 	d.revokeAllActiveLeases()
+
+	if ad := d.getAlertDispatcher(); ad != nil {
+		ad.Enqueue(observability.SecurityAlert{
+			EventType: observability.AlertEventKillSwitch,
+			Severity:  "critical",
+			ServerID:  "daemon",
+			SessionID: "daemon",
+			ToolName:  "kill_switch",
+			Decision:  store.DecisionKill,
+			ErrorCode: protocol.ErrKillSwitchActive,
+			Reason:    reason,
+		})
+	}
 
 	if d.getAuditWriter() != nil {
 		auditCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -1637,10 +1768,68 @@ func (d *Daemon) monitorTaintAndLeaseTTL() {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_, _ = st.CleanupExpiredSessionTaints(ctx, nowMs)
 				_, _ = st.CleanupExpiredLeases(ctx, nowMs)
+				d.maybeRotateAudit(ctx)
 				cancel()
 			}
 		}
 	}
+}
+
+func (d *Daemon) dispatchAuditAlert(rec ipc.AuditRecord) {
+	ad := d.getAlertDispatcher()
+	if ad == nil {
+		return
+	}
+	var eventType, severity string
+	switch {
+	case rec.ErrorCode == protocol.ErrRugPullDetected:
+		eventType = observability.AlertEventDriftBlocked
+		severity = "critical"
+	case rec.ErrorCode == protocol.ErrToolPoisoningDetected || rec.ErrorCode == protocol.ErrToolShadowingOrConflict:
+		eventType = observability.AlertEventPoisonDetected
+		severity = "high"
+	case rec.Decision == store.DecisionSecretLeakAttempt:
+		eventType = observability.AlertEventSecretLeak
+		severity = "high"
+	default:
+		return
+	}
+	ad.Enqueue(observability.SecurityAlert{
+		EventType: eventType,
+		Severity:  severity,
+		ServerID:  rec.ServerID,
+		SessionID: rec.SessionID,
+		ToolName:  rec.ToolName,
+		Decision:  rec.Decision,
+		ErrorCode: rec.ErrorCode,
+		TraceID:   rec.TraceID,
+		SpanID:    rec.SpanID,
+		Reason:    rec.OperationName,
+	})
+}
+
+func (d *Daemon) maybeRotateAudit(ctx context.Context) {
+	if d == nil || d.cfg == nil || d.cfg.Observability.AuditRotateMaxRows <= 0 {
+		return
+	}
+	st := d.getStore()
+	aw := d.getAuditWriter()
+	if st == nil || aw == nil {
+		return
+	}
+	includeSegs := false
+	res, err := store.QueryAudit(ctx, st, store.AuditQueryFilter{
+		Limit:           1,
+		IncludeSegments: &includeSegs,
+	})
+	if err != nil || res.Total < int64(d.cfg.Observability.AuditRotateMaxRows) {
+		return
+	}
+	keepRows := d.cfg.Observability.AuditRotateMaxRows / 10
+	if keepRows > 100 {
+		keepRows = 100
+	}
+	_, _ = aw.Rotate(ctx, keepRows)
 }
 
 func (d *Daemon) monitorIdle(idleTimeout time.Duration) {

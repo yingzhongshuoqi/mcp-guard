@@ -25,13 +25,16 @@ type AuditWriteMetricKey struct {
 
 // MetricsSnapshot is a point-in-time copy of all observability counters.
 type MetricsSnapshot struct {
-	Requests           map[RequestMetricKey]uint64
-	AuditWrites        map[AuditWriteMetricKey]uint64
-	OtelExportedSpans  uint64
-	OtelDroppedSpans   uint64
-	OtelExportErrors   uint64
-	TaintBlocks        uint64
-	ClassifierTimeouts uint64
+	Requests             map[RequestMetricKey]uint64
+	AuditWrites          map[AuditWriteMetricKey]uint64
+	OtelExportedSpans    uint64
+	OtelDroppedSpans     uint64
+	OtelExportErrors     uint64
+	TaintBlocks          uint64
+	ClassifierTimeouts   uint64
+	WebhookAlertsSent    uint64
+	WebhookAlertsDropped uint64
+	WebhookAlertsErrors  uint64
 }
 
 // Metrics is a pure-Go thread-safe Prometheus counter registry.
@@ -40,11 +43,14 @@ type Metrics struct {
 	requests    map[RequestMetricKey]uint64
 	auditWrites map[AuditWriteMetricKey]uint64
 
-	otelExportedSpans  atomic.Uint64
-	otelDroppedSpans   atomic.Uint64
-	otelExportErrors   atomic.Uint64
-	taintBlocks        atomic.Uint64
-	classifierTimeouts atomic.Uint64
+	otelExportedSpans    atomic.Uint64
+	otelDroppedSpans     atomic.Uint64
+	otelExportErrors     atomic.Uint64
+	taintBlocks          atomic.Uint64
+	classifierTimeouts   atomic.Uint64
+	webhookAlertsSent    atomic.Uint64
+	webhookAlertsDropped atomic.Uint64
+	webhookAlertsErrors  atomic.Uint64
 }
 
 // NewMetrics creates an initialized Metrics registry.
@@ -123,6 +129,30 @@ func (m *Metrics) IncClassifierTimeout() {
 	m.classifierTimeouts.Add(1)
 }
 
+// RecordWebhookAlertSent increments wardcage_webhook_alerts_sent_total.
+func (m *Metrics) RecordWebhookAlertSent() {
+	if m == nil {
+		return
+	}
+	m.webhookAlertsSent.Add(1)
+}
+
+// RecordWebhookAlertDropped increments wardcage_webhook_alerts_dropped_total.
+func (m *Metrics) RecordWebhookAlertDropped() {
+	if m == nil {
+		return
+	}
+	m.webhookAlertsDropped.Add(1)
+}
+
+// RecordWebhookAlertError increments wardcage_webhook_alerts_errors_total.
+func (m *Metrics) RecordWebhookAlertError() {
+	if m == nil {
+		return
+	}
+	m.webhookAlertsErrors.Add(1)
+}
+
 // Snapshot returns a consistent copy of all counters.
 func (m *Metrics) Snapshot() MetricsSnapshot {
 	if m == nil {
@@ -144,13 +174,16 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 	m.mu.RUnlock()
 
 	return MetricsSnapshot{
-		Requests:           reqs,
-		AuditWrites:        audits,
-		OtelExportedSpans:  m.otelExportedSpans.Load(),
-		OtelDroppedSpans:   m.otelDroppedSpans.Load(),
-		OtelExportErrors:   m.otelExportErrors.Load(),
-		TaintBlocks:        m.taintBlocks.Load(),
-		ClassifierTimeouts: m.classifierTimeouts.Load(),
+		Requests:             reqs,
+		AuditWrites:          audits,
+		OtelExportedSpans:    m.otelExportedSpans.Load(),
+		OtelDroppedSpans:     m.otelDroppedSpans.Load(),
+		OtelExportErrors:     m.otelExportErrors.Load(),
+		TaintBlocks:          m.taintBlocks.Load(),
+		ClassifierTimeouts:   m.classifierTimeouts.Load(),
+		WebhookAlertsSent:    m.webhookAlertsSent.Load(),
+		WebhookAlertsDropped: m.webhookAlertsDropped.Load(),
+		WebhookAlertsErrors:  m.webhookAlertsErrors.Load(),
 	}
 }
 
@@ -224,6 +257,18 @@ func (m *Metrics) RenderPrometheus() string {
 	// 7. wardcage_classifier_timeouts_total
 	writeScalarCounter(&b, "wardcage_classifier_timeouts_total",
 		"Total secondary semantic classifier hook timeouts or errors.", snap.ClassifierTimeouts)
+
+	// 8. wardcage_webhook_alerts_sent_total
+	writeScalarCounter(&b, "wardcage_webhook_alerts_sent_total",
+		"Total security alerts successfully delivered via webhook.", snap.WebhookAlertsSent)
+
+	// 9. wardcage_webhook_alerts_dropped_total
+	writeScalarCounter(&b, "wardcage_webhook_alerts_dropped_total",
+		"Total security alerts dropped because the webhook queue was full.", snap.WebhookAlertsDropped)
+
+	// 10. wardcage_webhook_alerts_errors_total
+	writeScalarCounter(&b, "wardcage_webhook_alerts_errors_total",
+		"Total failed webhook alert delivery attempts.", snap.WebhookAlertsErrors)
 
 	return b.String()
 }

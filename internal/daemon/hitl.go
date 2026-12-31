@@ -199,6 +199,28 @@ func (t *taintTracker) EvictExpired(nowMs int64) int {
 	return evicted
 }
 
+func (t *taintTracker) ActiveTaintedCount(nowMs int64) int {
+	if t == nil {
+		return 0
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	count := 0
+	for sid, st := range t.sessions {
+		if normalized, expired := t.normalizeExpiredLocked(st, nowMs); expired {
+			t.sessions[sid] = normalized
+			st = normalized
+		}
+		if st.TaintFlags != 0 || len(st.ActiveTaints) > 0 {
+			count++
+		}
+	}
+	return count
+}
+
 type sseEvent struct {
 	Event string
 	Data  []byte
@@ -1122,17 +1144,5 @@ func (d *Daemon) revokeAllActiveLeases() {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	leases, err := st.ListScopedLeases(ctx, "")
-	if err != nil || len(leases) == 0 {
-		return
-	}
-	seenSessions := make(map[string]struct{})
-	for _, l := range leases {
-		if l.RemainingCalls > 0 {
-			seenSessions[l.SessionID] = struct{}{}
-		}
-	}
-	for sid := range seenSessions {
-		_, _ = st.RevokeSessionLeases(ctx, sid)
-	}
+	_, _ = st.RevokeAllActiveLeases(ctx)
 }

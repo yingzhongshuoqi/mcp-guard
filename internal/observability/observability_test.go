@@ -2,17 +2,32 @@ package observability
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 func TestTraceAndSpanIDHelpers(t *testing.T) {
@@ -563,4 +578,512 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestW3CTraceparentAndContextCarrier(t *testing.T) {
+	tid := protocol.NewTraceID()
+	sid := protocol.NewSpanID()
+	if !isValidLowerHexID(tid, 32) || !isValidLowerHexID(sid, 16) {
+		t.Fatalf("generated invalid trace/span IDs: %q / %q", tid, sid)
+	}
+
+	formatted := protocol.FormatTraceparent(strings.ToUpper(tid), strings.ToUpper(sid), true)
+	want := "00-" + tid + "-" + sid + "-01"
+	if formatted != want {
+		t.Fatalf("FormatTraceparent = %q, want %q", formatted, want)
+	}
+
+	unsampled := protocol.FormatTraceparent(tid, sid, false)
+	if !strings.HasSuffix(unsampled, "-00") {
+		t.Fatalf("expected -00 suffix for unsampled, got %q", unsampled)
+	}
+
+	gotTID, gotSID, gotSampled, ok := protocol.ParseTraceparent("  00-" + strings.ToUpper(tid) + "-" + strings.ToUpper(sid) + "-03  ")
+	if !ok || gotTID != tid || gotSID != sid || !gotSampled {
+		t.Fatalf("ParseTraceparent uppercase failed: (%q, %q, %v, %v)", gotTID, gotSID, gotSampled, ok)
+	}
+
+	_, _, gotSampled2, ok2 := protocol.ParseTraceparent("00-" + tid + "-" + sid + "-02")
+	if !ok2 || gotSampled2 {
+		t.Fatalf("expected ok=true, sampled=false for flags=02, got (%v, %v)", ok2, gotSampled2)
+	}
+
+	invalidHeaders := []string{
+		"",
+		"01-" + tid + "-" + sid + "-01",
+		"ff-" + tid + "-" + sid + "-01",
+		"00-" + strings.Repeat("0", 32) + "-" + sid + "-01",
+		"00-" + tid + "-" + strings.Repeat("0", 16) + "-01",
+		"00-abc-" + sid + "-01",
+		"00-" + tid + "-abc-01",
+		"00-" + tid + "-" + sid + "-1",
+		"00-" + tid + "-" + sid + "-01-extra",
+		"00-" + strings.Repeat("z", 32) + "-" + sid + "-01",
+	}
+	for _, h := range invalidHeaders {
+		if _, _, _, ok := protocol.ParseTraceparent(h); ok {
+			t.Fatalf("expected ParseTraceparent(%q) to fail", h)
+		}
+	}
+
+	// FormatTraceparent replaces invalid/zero IDs with fresh valid IDs.
+	fallback := protocol.FormatTraceparent(strings.Repeat("0", 32), "bad", true)
+	ftid, fsid, fsampled, fok := protocol.ParseTraceparent(fallback)
+	if !fok || !fsampled || ftid == strings.Repeat("0", 32) || fsid == "bad" {
+		t.Fatalf("FormatTraceparent did not sanitize invalid IDs: %q", fallback)
+	}
+
+	if _, ok := protocol.TraceFromContext(nil); ok {
+		t.Fatalf("expected false from nil context")
+	}
+	if _, ok := protocol.TraceFromContext(context.Background()); ok {
+		t.Fatalf("expected false from empty context")
+	}
+	if _, ok := protocol.TraceFromContext(protocol.WithTraceContext(context.Background(), protocol.TraceContext{})); ok {
+		t.Fatalf("expected false for empty TraceContext")
+	}
+
+	tc := protocol.TraceContext{TraceID: tid, SpanID: sid, Sampled: true}
+	ctx := protocol.WithTraceContext(context.Background(), tc)
+	gotTC, ok := protocol.TraceFromContext(ctx)
+	if !ok || gotTC != tc {
+		t.Fatalf("TraceFromContext = (%+v, %v), want (%+v, true)", gotTC, ok, tc)
+	}
+}
+
+func TestOTLPExporter_CustomHeadersAndTLS(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		gotAuth     string
+		gotTenant   string
+		gotCT       string
+		gotReceived = make(chan struct{}, 1)
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		gotAuth = r.Header.Get("Authorization")
+		gotTenant = r.Header.Get("X-Tenant")
+		gotCT = r.Header.Get("Content-Type")
+		mu.Unlock()
+		select {
+		case gotReceived <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.pem")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+
+	// Invalid TLS config must return error from NewOTLPExporterWithError and fail closed in NewOTLPExporter.
+	if _, err := NewOTLPExporterWithError(OTLPOptions{
+		Endpoint: srv.URL + "/v1/traces",
+		TLS:      &OTLPTLSConfig{CAFile: filepath.Join(dir, "missing.pem")},
+	}); err == nil {
+		t.Fatalf("expected error for missing CAFile")
+	}
+	if _, err := NewOTLPExporterWithError(OTLPOptions{
+		Endpoint: srv.URL + "/v1/traces",
+		TLS:      &OTLPTLSConfig{CertFile: caPath},
+	}); err == nil {
+		t.Fatalf("expected error for partial mTLS cert/key config")
+	}
+	failedExp := NewOTLPExporter(OTLPOptions{
+		Endpoint: srv.URL + "/v1/traces",
+		TLS:      &OTLPTLSConfig{CAFile: filepath.Join(dir, "missing.pem")},
+	})
+	if failedExp.Err() == nil {
+		t.Fatalf("expected Err() != nil when NewOTLPExporter fails TLS setup")
+	}
+	if failedExp.Enqueue(OtelSpan{ToolName: "fail_closed"}) {
+		t.Fatalf("expected Enqueue=false when exporter failed TLS setup")
+	}
+	_ = failedExp.Close(context.Background())
+
+	exp, err := NewOTLPExporterWithError(OTLPOptions{
+		Endpoint:      srv.URL + "/v1/traces",
+		FlushInterval: 10 * time.Millisecond,
+		MaxBatchSize:  4,
+		Headers: map[string]string{
+			"Authorization": "Bearer otel-test-token",
+			"X-Tenant":      "wardcage-ci",
+		},
+		TLS: &OTLPTLSConfig{
+			CAFile: caPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOTLPExporterWithError: %v", err)
+	}
+	defer func() { _ = exp.Close(context.Background()) }()
+
+	if !exp.Enqueue(OtelSpan{
+		OperationName: "execute_tool",
+		ToolName:      "read_file",
+		Decision:      "ALLOW",
+	}) {
+		t.Fatalf("expected Enqueue=true")
+	}
+
+	select {
+	case <-gotReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for TLS OTLP request")
+	}
+
+	mu.Lock()
+	auth, tenant, ct := gotAuth, gotTenant, gotCT
+	mu.Unlock()
+	if auth != "Bearer otel-test-token" {
+		t.Fatalf("Authorization = %q, want %q", auth, "Bearer otel-test-token")
+	}
+	if tenant != "wardcage-ci" {
+		t.Fatalf("X-Tenant = %q, want %q", tenant, "wardcage-ci")
+	}
+	if ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+}
+
+func TestOTLPExporter_MTLSClientCert(t *testing.T) {
+	dir := t.TempDir()
+	clientCertPath, clientKeyPath, clientCert := writeTestClientCert(t, dir)
+
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(clientCert)
+
+	var received atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		received.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  clientPool,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	caPath := filepath.Join(dir, "server-ca.pem")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatalf("write server-ca.pem: %v", err)
+	}
+
+	exp, err := NewOTLPExporterWithError(OTLPOptions{
+		Endpoint:      srv.URL + "/v1/traces",
+		FlushInterval: 10 * time.Millisecond,
+		MaxBatchSize:  1,
+		TLS: &OTLPTLSConfig{
+			CAFile:   caPath,
+			CertFile: clientCertPath,
+			KeyFile:  clientKeyPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOTLPExporterWithError mTLS: %v", err)
+	}
+	defer func() { _ = exp.Close(context.Background()) }()
+
+	exp.Enqueue(OtelSpan{OperationName: "execute_tool", ToolName: "mtls_tool", Decision: "ALLOW"})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if received.Load() > 0 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for mTLS OTLP delivery")
+}
+
+func TestAlertDispatcher_AsyncDeliveryHMACFilteringAndDrain(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		deliveries []struct {
+			body      []byte
+			signature string
+			auth      string
+			ct        string
+		}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		deliveries = append(deliveries, struct {
+			body      []byte
+			signature string
+			auth      string
+			ct        string
+		}{
+			body:      body,
+			signature: r.Header.Get("X-WardCage-Signature-256"),
+			auth:      r.Header.Get("Authorization"),
+			ct:        r.Header.Get("Content-Type"),
+		})
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	m := NewMetrics()
+	secret := "hmac-webhook-test-secret"
+	disp, err := NewAlertDispatcher(AlertDispatcherOptions{
+		Enabled:      true,
+		Endpoint:     srv.URL + "/alerts",
+		Events:       []string{AlertEventKillSwitch, AlertEventPoisonDetected},
+		Headers:      map[string]string{"Authorization": "Bearer webhook-test-token"},
+		Secret:       secret,
+		AllowPrivate: true,
+		Metrics:      m,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertDispatcher: %v", err)
+	}
+	if disp.QueueCap() != DefaultWebhookQueueCap {
+		t.Fatalf("QueueCap = %d, want %d", disp.QueueCap(), DefaultWebhookQueueCap)
+	}
+
+	// Filtered-out event should return false without incrementing dropped counter.
+	if disp.Enqueue(SecurityAlert{EventType: AlertEventDriftBlocked, Severity: "HIGH"}) {
+		t.Fatalf("expected unsubscribed event DRIFT_BLOCKED to be filtered out")
+	}
+	if m.Snapshot().WebhookAlertsDropped != 0 {
+		t.Fatalf("filtered event must not increment dropped counter")
+	}
+
+	if !disp.Enqueue(SecurityAlert{
+		EventType: AlertEventKillSwitch,
+		Severity:  "CRITICAL",
+		ServerID:  "fs",
+		SessionID: "sess-1",
+		Decision:  "KILL_SWITCH",
+		ErrorCode: -32010,
+		TraceID:   "0123456789abcdef0123456789abcdef",
+		SpanID:    "0123456789abcdef",
+		Reason:    "manual emergency stop",
+	}) {
+		t.Fatalf("expected KILL_SWITCH alert to enqueue")
+	}
+	if !disp.Enqueue(SecurityAlert{
+		EventType: AlertEventPoisonDetected,
+		Severity:  "HIGH",
+		ServerID:  "web",
+		ToolName:  "fetch_page",
+		Decision:  "BLOCK",
+		ErrorCode: -32011,
+		Reason:    "prompt injection marker",
+	}) {
+		t.Fatalf("expected POISON_DETECTED alert to enqueue")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := disp.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if disp.Enqueue(SecurityAlert{EventType: AlertEventKillSwitch}) {
+		t.Fatalf("expected Enqueue=false after Close")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deliveries) != 2 {
+		t.Fatalf("got %d deliveries, want 2", len(deliveries))
+	}
+
+	for i, d := range deliveries {
+		if d.auth != "Bearer webhook-test-token" {
+			t.Fatalf("delivery %d Authorization = %q", i, d.auth)
+		}
+		if d.ct != "application/json" {
+			t.Fatalf("delivery %d Content-Type = %q", i, d.ct)
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write(d.body)
+		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if d.signature != wantSig {
+			t.Fatalf("delivery %d signature = %q, want %q", i, d.signature, wantSig)
+		}
+		var alert SecurityAlert
+		if err := json.Unmarshal(d.body, &alert); err != nil {
+			t.Fatalf("delivery %d invalid JSON: %v", i, err)
+		}
+		if alert.TimestampUTC == "" {
+			t.Fatalf("delivery %d expected populated TimestampUTC", i)
+		}
+	}
+
+	snap := m.Snapshot()
+	if snap.WebhookAlertsSent != 2 || snap.WebhookAlertsDropped != 0 || snap.WebhookAlertsErrors != 0 {
+		t.Fatalf("unexpected webhook metrics: %+v", snap)
+	}
+	prom := m.RenderPrometheus()
+	for _, want := range []string{
+		"wardcage_webhook_alerts_sent_total 2",
+		"wardcage_webhook_alerts_dropped_total 0",
+		"wardcage_webhook_alerts_errors_total 0",
+	} {
+		if !strings.Contains(prom, want) {
+			t.Fatalf("Prometheus output missing %q\n%s", want, prom)
+		}
+	}
+}
+
+func TestAlertDispatcher_SSRFBlockingAndQueueDropAndErrorMetric(t *testing.T) {
+	blockedURLs := []string{
+		"http://127.0.0.1:8080/hook",
+		"http://localhost:9000/hook",
+		"http://169.254.169.254/latest/meta-data",
+		"ftp://example.com/hook",
+	}
+	for _, raw := range blockedURLs {
+		if _, err := NewAlertDispatcher(AlertDispatcherOptions{
+			Enabled:  true,
+			Endpoint: raw,
+		}); err == nil {
+			t.Fatalf("expected SSRF/scheme validation error for %q", raw)
+		}
+	}
+
+	// Queue overflow drop test with blocking HTTP handler.
+	blockCh := make(chan struct{})
+	started := make(chan struct{}, 1)
+	srvSlow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-blockCh:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srvSlow.Close()
+
+	m := NewMetrics()
+	disp, err := NewAlertDispatcher(AlertDispatcherOptions{
+		Enabled:      true,
+		Endpoint:     srvSlow.URL + "/slow",
+		AllowPrivate: true,
+		QueueCap:     2,
+		Timeout:      5 * time.Second,
+		Metrics:      m,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertDispatcher slow: %v", err)
+	}
+
+	// Empty Events defaults to all 4 critical alert types.
+	for _, ev := range []string{AlertEventKillSwitch, AlertEventDriftBlocked, AlertEventPoisonDetected, AlertEventSecretLeak} {
+		if !disp.allowedEvents[ev] {
+			t.Fatalf("expected default subscription to include %q", ev)
+		}
+	}
+
+	// Verify dialer.Control and CheckRedirect enforce SSRF blocks when AllowPrivate=false.
+	ssrfClient, err := newWebhookHTTPClient(false, time.Second, nil, nil)
+	if err != nil {
+		t.Fatalf("newWebhookHTTPClient: %v", err)
+	}
+	tr, ok := ssrfClient.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatalf("expected *http.Transport with DialContext")
+	}
+	if _, dialErr := tr.DialContext(context.Background(), "tcp", "127.0.0.1:443"); !protocol.IsSSRFError(dialErr) {
+		t.Fatalf("expected SSRF error from DialContext to 127.0.0.1, got %v", dialErr)
+	}
+	origReq, _ := http.NewRequest(http.MethodPost, "https://siem.example.com/hook", nil)
+	redirReq, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1/internal", nil)
+	if redirErr := ssrfClient.CheckRedirect(redirReq, []*http.Request{origReq}); !protocol.IsSSRFError(redirErr) {
+		t.Fatalf("expected SSRF error on https->http/private redirect, got %v", redirErr)
+	}
+
+	// First alert gets picked up by worker and blocks inside HTTP handler.
+	if !disp.Enqueue(SecurityAlert{EventType: AlertEventSecretLeak, Severity: "HIGH"}) {
+		t.Fatalf("expected first alert enqueue")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for worker to start first HTTP call")
+	}
+
+	// Fill QueueCap=2 while worker is blocked, then verify 4th drops immediately.
+	if !disp.Enqueue(SecurityAlert{EventType: AlertEventKillSwitch}) {
+		t.Fatalf("expected queue slot 1 to succeed")
+	}
+	if !disp.Enqueue(SecurityAlert{EventType: AlertEventDriftBlocked}) {
+		t.Fatalf("expected queue slot 2 to succeed")
+	}
+	if disp.Enqueue(SecurityAlert{EventType: AlertEventPoisonDetected}) {
+		t.Fatalf("expected 4th alert to drop when bounded queue is full")
+	}
+	if m.Snapshot().WebhookAlertsDropped != 1 {
+		t.Fatalf("expected WebhookAlertsDropped=1, got %d", m.Snapshot().WebhookAlertsDropped)
+	}
+
+	close(blockCh)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := disp.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	snap := m.Snapshot()
+	if snap.WebhookAlertsErrors != 3 {
+		t.Fatalf("expected WebhookAlertsErrors=3 for HTTP 500 responses, got %d", snap.WebhookAlertsErrors)
+	}
+	if snap.WebhookAlertsSent != 0 {
+		t.Fatalf("expected WebhookAlertsSent=0, got %d", snap.WebhookAlertsSent)
+	}
+}
+
+func writeTestClientCert(t *testing.T, dir string) (certPath, keyPath string, cert *x509.Certificate) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "wardcage-test-client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+	certPath = filepath.Join(dir, "client.pem")
+	keyPath = filepath.Join(dir, "client.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write client.pem: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("write client.key: %v", err)
+	}
+	return certPath, keyPath, parsed
 }

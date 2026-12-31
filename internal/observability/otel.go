@@ -3,16 +3,20 @@ package observability
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 )
 
 const (
@@ -29,40 +33,14 @@ const (
 	spanBaseBytes        = 256
 )
 
-var fallbackIDCounter atomic.Uint64
-
 // NewTraceID returns a 32-character lowercase W3C TraceID generated with CSPRNG.
 func NewTraceID() string {
-	var b [16]byte
-	for {
-		if _, err := rand.Read(b[:]); err != nil {
-			v1 := fallbackIDCounter.Add(1)
-			v2 := uint64(time.Now().UnixNano())
-			for i := 0; i < 8; i++ {
-				b[i] = byte(v1 >> (56 - i*8))
-				b[8+i] = byte(v2 >> (56 - i*8))
-			}
-		}
-		if !isAllZeroBytes(b[:]) {
-			return hex.EncodeToString(b[:])
-		}
-	}
+	return protocol.NewTraceID()
 }
 
 // NewSpanID returns a 16-character lowercase W3C SpanID generated with CSPRNG.
 func NewSpanID() string {
-	var b [8]byte
-	for {
-		if _, err := rand.Read(b[:]); err != nil {
-			v := fallbackIDCounter.Add(1) ^ uint64(time.Now().UnixNano())
-			for i := 0; i < 8; i++ {
-				b[i] = byte(v >> (56 - i*8))
-			}
-		}
-		if !isAllZeroBytes(b[:]) {
-			return hex.EncodeToString(b[:])
-		}
-	}
+	return protocol.NewSpanID()
 }
 
 // NormalizeTraceAndSpan validates 32-char lowercase hex traceID and 16-char lowercase hex spanID,
@@ -75,15 +53,6 @@ func NormalizeTraceAndSpan(traceID, spanID string) (string, string) {
 		spanID = NewSpanID()
 	}
 	return traceID, spanID
-}
-
-func isAllZeroBytes(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func isValidLowerHexID(s string, expectedLen int) bool {
@@ -125,6 +94,51 @@ type OtelSpan struct {
 	EntryHash         string  // wardcage.audit_entry_hash (optional)
 }
 
+// OTLPTLSConfig configures custom TLS / mTLS settings for OTLP and webhook HTTP clients.
+type OTLPTLSConfig struct {
+	CAFile             string
+	CertFile           string
+	KeyFile            string
+	ServerName         string
+	InsecureSkipVerify bool
+}
+
+// BuildTLSConfig constructs a *tls.Config from OTLPTLSConfig enforcing TLS 1.2+.
+func BuildTLSConfig(cfg *OTLPTLSConfig) (*tls.Config, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		ServerName:         strings.TrimSpace(cfg.ServerName),
+		InsecureSkipVerify: cfg.InsecureSkipVerify,
+	}
+	if caFile := strings.TrimSpace(cfg.CAFile); caFile != "" {
+		pemData, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read tls ca_file %q: %w", caFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemData) {
+			return nil, fmt.Errorf("parse tls ca_file %q: no valid PEM certificates found", caFile)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	certFile := strings.TrimSpace(cfg.CertFile)
+	keyFile := strings.TrimSpace(cfg.KeyFile)
+	if (certFile == "") != (keyFile == "") {
+		return nil, errors.New("tls cert_file and key_file must both be provided for mTLS")
+	}
+	if certFile != "" && keyFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load tls client keypair (%q, %q): %w", certFile, keyFile, err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+	return tlsCfg, nil
+}
+
 // OTLPOptions configures an OTLPExporter.
 type OTLPOptions struct {
 	Endpoint        string
@@ -133,6 +147,8 @@ type OTLPOptions struct {
 	HTTPClient      *http.Client // optional override
 	FlushInterval   time.Duration
 	MaxBatchSize    int
+	Headers         map[string]string
+	TLS             *OTLPTLSConfig
 }
 
 type queuedSpan struct {
@@ -149,6 +165,8 @@ type OTLPExporter struct {
 	httpClient    *http.Client
 	flushInterval time.Duration
 	maxBatchSize  int
+	headers       map[string]string
+	initErr       error
 
 	mu        sync.Mutex
 	ring      []queuedSpan
@@ -167,13 +185,34 @@ type OTLPExporter struct {
 }
 
 // NewOTLPExporter creates an OTLPExporter and starts its background flush worker if Endpoint is non-empty.
+// If TLS configuration fails to load, the returned exporter fails closed (disabled) and exposes the error via Err().
 func NewOTLPExporter(opts OTLPOptions) *OTLPExporter {
-	capBytes := opts.RingBufferBytes
-	if capBytes <= 0 {
-		capBytes = DefaultRingBufferBytes
-	} else if capBytes > MaxRingBufferBytes {
-		capBytes = MaxRingBufferBytes
+	exp, err := NewOTLPExporterWithError(opts)
+	if err != nil {
+		capBytes := clampRingBufferBytes(opts.RingBufferBytes)
+		metrics := opts.Metrics
+		if metrics == nil {
+			metrics = NewMetrics()
+		}
+		baseCtx, baseCancel := context.WithCancel(context.Background())
+		doneCh := make(chan struct{})
+		close(doneCh)
+		return &OTLPExporter{
+			capBytes:   capBytes,
+			metrics:    metrics,
+			initErr:    err,
+			stopCh:     make(chan struct{}),
+			doneCh:     doneCh,
+			baseCtx:    baseCtx,
+			baseCancel: baseCancel,
+		}
 	}
+	return exp
+}
+
+// NewOTLPExporterWithError validates OTLP TLS/client configuration and creates an OTLPExporter.
+func NewOTLPExporterWithError(opts OTLPOptions) (*OTLPExporter, error) {
+	capBytes := clampRingBufferBytes(opts.RingBufferBytes)
 
 	flushInterval := opts.FlushInterval
 	if flushInterval <= 0 {
@@ -187,14 +226,43 @@ func NewOTLPExporter(opts OTLPOptions) *OTLPExporter {
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			Timeout: defaultHTTPTimeout,
+		if opts.TLS != nil {
+			tlsCfg, err := BuildTLSConfig(opts.TLS)
+			if err != nil {
+				return nil, err
+			}
+			client = &http.Client{
+				Timeout: defaultHTTPTimeout,
+				Transport: &http.Transport{
+					TLSClientConfig:     tlsCfg,
+					ForceAttemptHTTP2:   true,
+					MaxIdleConns:        16,
+					IdleConnTimeout:     30 * time.Second,
+					TLSHandshakeTimeout: defaultHTTPTimeout,
+				},
+			}
+		} else {
+			client = &http.Client{
+				Timeout: defaultHTTPTimeout,
+			}
 		}
 	}
 
 	metrics := opts.Metrics
 	if metrics == nil {
 		metrics = NewMetrics()
+	}
+
+	var headers map[string]string
+	if len(opts.Headers) > 0 {
+		headers = make(map[string]string, len(opts.Headers))
+		for k, v := range opts.Headers {
+			trimmedKey := strings.TrimSpace(k)
+			if trimmedKey == "" {
+				continue
+			}
+			headers[trimmedKey] = v
+		}
 	}
 
 	var ring []queuedSpan
@@ -217,6 +285,7 @@ func NewOTLPExporter(opts OTLPOptions) *OTLPExporter {
 		httpClient:    client,
 		flushInterval: flushInterval,
 		maxBatchSize:  maxBatch,
+		headers:       headers,
 		ring:          ring,
 		notifyCh:      make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
@@ -231,7 +300,25 @@ func NewOTLPExporter(opts OTLPOptions) *OTLPExporter {
 		close(e.doneCh)
 	}
 
-	return e
+	return e, nil
+}
+
+// Err returns any initialization error (for example invalid TLS configuration) when constructed via NewOTLPExporter.
+func (e *OTLPExporter) Err() error {
+	if e == nil {
+		return nil
+	}
+	return e.initErr
+}
+
+func clampRingBufferBytes(capBytes int) int {
+	if capBytes <= 0 {
+		return DefaultRingBufferBytes
+	}
+	if capBytes > MaxRingBufferBytes {
+		return MaxRingBufferBytes
+	}
+	return capBytes
 }
 
 // RingUsedBytes returns the current byte usage in the ring buffer.
@@ -504,6 +591,9 @@ func (e *OTLPExporter) sendBatch(batch []queuedSpan) error {
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, e.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
+	}
+	for k, v := range e.headers {
+		req.Header.Set(k, v)
 	}
 	req.Header.Set("Content-Type", "application/json")
 

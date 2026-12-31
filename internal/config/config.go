@@ -58,6 +58,7 @@ type DaemonConfig struct {
 	HitlNoSubFailFastMs int      `yaml:"hitl_no_sub_fail_fast_ms,omitempty"`
 	AllowedOrigins      []string `yaml:"allowed_origins"` // default ["http://127.0.0.1:<port>", "http://localhost:<port>"] derived dynamically when empty
 	StateDir            string   `yaml:"state_dir,omitempty"`
+	MCPAuthToken        string   `yaml:"mcp_auth_token,omitempty"`
 }
 
 type SecurityConfig struct {
@@ -96,12 +97,35 @@ type TaintPolicyConfig struct {
 	TTLSec                     int      `yaml:"ttl_sec,omitempty"`
 }
 
+type OtelTLSConfig struct {
+	CAFile             string `yaml:"ca_file,omitempty"`
+	CertFile           string `yaml:"cert_file,omitempty"`
+	KeyFile            string `yaml:"key_file,omitempty"`
+	ServerName         string `yaml:"server_name,omitempty"`
+	InsecureSkipVerify bool   `yaml:"insecure_skip_verify,omitempty"`
+}
+
+type WebhookAlertsConfig struct {
+	Enabled      bool              `yaml:"enabled,omitempty"`
+	Endpoint     string            `yaml:"endpoint,omitempty"`
+	Events       []string          `yaml:"events,omitempty"`
+	Headers      map[string]string `yaml:"headers,omitempty"`
+	Secret       string            `yaml:"secret,omitempty"`
+	TimeoutMs    int               `yaml:"timeout_ms,omitempty"`
+	AllowPrivate bool              `yaml:"allow_private,omitempty"`
+	TLS          OtelTLSConfig     `yaml:"tls,omitempty"`
+}
+
 type ObservabilityConfig struct {
-	SQLitePath          string `yaml:"sqlite_path"`             // default "~/.wardcage/ledger.db"
-	SQLiteSynchronous   string `yaml:"sqlite_synchronous"`      // default "NORMAL"
-	AuditLowRiskFlushMs int    `yaml:"audit_low_risk_flush_ms"` // default 10
-	OtelEndpoint        string `yaml:"otel_endpoint"`
-	OtelRingBufferBytes int    `yaml:"otel_ring_buffer_bytes"` // default 4194304
+	SQLitePath          string              `yaml:"sqlite_path"`             // default "~/.wardcage/ledger.db"
+	SQLiteSynchronous   string              `yaml:"sqlite_synchronous"`      // default "NORMAL"
+	AuditLowRiskFlushMs int                 `yaml:"audit_low_risk_flush_ms"` // default 10
+	AuditRotateMaxRows  int                 `yaml:"audit_rotate_max_rows,omitempty"`
+	OtelEndpoint        string              `yaml:"otel_endpoint"`
+	OtelRingBufferBytes int                 `yaml:"otel_ring_buffer_bytes"` // default 4194304
+	OtelHeaders         map[string]string   `yaml:"otel_headers,omitempty"`
+	OtelTLS             OtelTLSConfig       `yaml:"otel_tls,omitempty"`
+	WebhookAlerts       WebhookAlertsConfig `yaml:"webhook_alerts,omitempty"`
 }
 
 type ServerConfig struct {
@@ -158,7 +182,6 @@ type DockerOptionsConfig struct {
 	MemorySwap     int64    `yaml:"memory_swap,omitempty"`
 	NofileLimit    int64    `yaml:"nofile_limit,omitempty"`
 	AllowedRoots   []string `yaml:"allowed_roots,omitempty"`
-	ContainerReuse string   `yaml:"container_reuse"`
 }
 
 type AllowToolConfig struct {
@@ -751,12 +774,47 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid daemon.allowed_origins entry %q: %w", origin, err)
 		}
 	}
+	if err := validateConfigSecretOrHeaderValue("daemon.mcp_auth_token", c.Daemon.MCPAuthToken); err != nil {
+		return err
+	}
 
 	if c.Observability.AuditLowRiskFlushMs < 0 {
 		return fmt.Errorf("invalid observability.audit_low_risk_flush_ms %d: must be >= 0", c.Observability.AuditLowRiskFlushMs)
 	}
+	if c.Observability.AuditRotateMaxRows < 0 {
+		return fmt.Errorf("invalid observability.audit_rotate_max_rows %d: must be >= 0", c.Observability.AuditRotateMaxRows)
+	}
 	if c.Observability.OtelRingBufferBytes < 0 {
 		return fmt.Errorf("invalid observability.otel_ring_buffer_bytes %d: must be >= 0", c.Observability.OtelRingBufferBytes)
+	}
+	if err := validateConfigHeaderMap("observability.otel_headers", c.Observability.OtelHeaders); err != nil {
+		return err
+	}
+	if c.Observability.WebhookAlerts.TimeoutMs < 0 {
+		return fmt.Errorf("invalid observability.webhook_alerts.timeout_ms %d: must be >= 0", c.Observability.WebhookAlerts.TimeoutMs)
+	}
+	if err := validateConfigHeaderMap("observability.webhook_alerts.headers", c.Observability.WebhookAlerts.Headers); err != nil {
+		return err
+	}
+	if err := validateConfigSecretOrHeaderValue("observability.webhook_alerts.secret", c.Observability.WebhookAlerts.Secret); err != nil {
+		return err
+	}
+	if c.Observability.WebhookAlerts.Enabled {
+		endpoint := strings.TrimSpace(c.Observability.WebhookAlerts.Endpoint)
+		if endpoint == "" {
+			return errors.New("invalid observability.webhook_alerts.endpoint: must be non-empty when webhook_alerts.enabled is true")
+		}
+		if _, err := protocol.ValidateSSRFURLStatic(endpoint, c.Observability.WebhookAlerts.AllowPrivate); err != nil {
+			return fmt.Errorf("invalid observability.webhook_alerts.endpoint %q: %w", c.Observability.WebhookAlerts.Endpoint, err)
+		}
+		for i, ev := range c.Observability.WebhookAlerts.Events {
+			trimmed := strings.TrimSpace(ev)
+			switch trimmed {
+			case "KILL_SWITCH", "DRIFT_BLOCKED", "POISON_DETECTED", "SECRET_LEAK_ATTEMPT":
+			default:
+				return fmt.Errorf("invalid observability.webhook_alerts.events[%d] %q: must be one of KILL_SWITCH, DRIFT_BLOCKED, POISON_DETECTED, SECRET_LEAK_ATTEMPT", i, ev)
+			}
+		}
 	}
 
 	if trimmedSync := strings.TrimSpace(c.Observability.SQLiteSynchronous); trimmedSync != "" {
@@ -973,6 +1031,114 @@ func hasHeaderKeyControlOrSpace(s string) bool {
 		}
 	}
 	return false
+}
+
+func isValidConfigEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if i == 0 {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+				return false
+			}
+		} else {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateConfigSecretOrHeaderValue(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(trimmed), "op://") {
+		return fmt.Errorf("invalid %s: must not use op:// URI directly; use static value or env:VAR_NAME", field)
+	}
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return fmt.Errorf("invalid %s: must not contain CR, LF, or NUL", field)
+	}
+	if envVar, isEnv := strings.CutPrefix(trimmed, "env:"); isEnv {
+		if !isValidConfigEnvVarName(envVar) {
+			return fmt.Errorf("invalid %s: invalid env: variable name %q", field, envVar)
+		}
+	}
+	return nil
+}
+
+func validateConfigHeaderMap(field string, headers map[string]string) error {
+	if len(headers) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if strings.TrimSpace(k) == "" || hasHeaderKeyControlOrSpace(k) {
+			return fmt.Errorf("invalid %s key %q: must be non-empty without whitespace or control characters", field, k)
+		}
+		if err := validateConfigSecretOrHeaderValue(fmt.Sprintf("%s[%q]", field, k), headers[k]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ResolveConfigEnvValue resolves a static configuration value or an env:VAR_NAME
+// reference, failing closed when the referenced environment variable is unset or empty.
+func ResolveConfigEnvValue(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(trimmed), "op://") {
+		return "", errors.New("op:// references are unsupported; use env:VAR_NAME")
+	}
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", errors.New("value must not contain CR, LF, or NUL")
+	}
+	if envVar, isEnv := strings.CutPrefix(trimmed, "env:"); isEnv {
+		if !isValidConfigEnvVarName(envVar) {
+			return "", fmt.Errorf("invalid env: variable name %q", envVar)
+		}
+		val, ok := os.LookupEnv(envVar)
+		if !ok || val == "" {
+			return "", fmt.Errorf("environment variable %q is unset or empty", envVar)
+		}
+		if strings.ContainsAny(val, "\r\n\x00") {
+			return "", fmt.Errorf("environment variable %q contains CR, LF, or NUL", envVar)
+		}
+		return val, nil
+	}
+	return raw, nil
+}
+
+// ResolveConfigHeaders resolves all values in a configuration header map using ResolveConfigEnvValue.
+func ResolveConfigHeaders(field string, headers map[string]string) (map[string]string, error) {
+	if len(headers) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	resolved := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if strings.TrimSpace(k) == "" || hasHeaderKeyControlOrSpace(k) {
+			return nil, fmt.Errorf("invalid %s key %q: must be non-empty without whitespace or control characters", field, k)
+		}
+		val, err := ResolveConfigEnvValue(headers[k])
+		if err != nil {
+			return nil, fmt.Errorf("%s[%q]: %w", field, k, err)
+		}
+		resolved[k] = val
+	}
+	return resolved, nil
 }
 
 func validateReverseRequestAction(action string) error {

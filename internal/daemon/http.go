@@ -28,6 +28,7 @@ import (
 	"github.com/yingzhongshuoqi/wardcage/internal/oobe"
 	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
@@ -218,6 +219,15 @@ func (d *Daemon) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 
 	case r.URL.Path == "/api/v1/policy/converge":
 		d.handlePolicyConverge(w, r)
+
+	case r.URL.Path == "/api/v1/audit":
+		d.handleAuditQuery(w, r)
+
+	case r.URL.Path == "/api/v1/audit/rotate":
+		d.handleAuditRotate(w, r)
+
+	case r.URL.Path == "/api/v1/top":
+		d.handleTop(w, r)
 
 	default:
 		http.NotFound(w, r)
@@ -898,6 +908,11 @@ func (d *Daemon) handleSessionTaint(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleMCP(w http.ResponseWriter, r *http.Request) {
+	var authOK bool
+	r, authOK = proxy.AuthorizeMCPRequest(w, r, d.getMCPAuthToken())
+	if !authOK {
+		return
+	}
 	if d.IsKilled() {
 		payload, err := protocol.MarshalErrorResponse(nil, protocol.ErrKillSwitchActive, "ERR_KILL_SWITCH_ACTIVE: global kill switch active")
 		if err != nil {
@@ -1459,4 +1474,385 @@ func marshalConfigWithLeadingComments(origBytes []byte, cfg *config.Config) ([]b
 	out.WriteString("\n\n")
 	out.Write(yamlBuf.Bytes())
 	return out.Bytes(), nil
+}
+
+func (d *Daemon) handleAuditQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st := d.getStore()
+	if st == nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": "audit store unavailable",
+		})
+		return
+	}
+
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format == "" {
+		format = "json"
+	}
+	switch format {
+	case "json", "jsonl", "csv":
+	default:
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": fmt.Sprintf("invalid format %q: must be json, jsonl, or csv", format),
+		})
+		return
+	}
+
+	var filter store.AuditQueryFilter
+	hasLimit := false
+	hasFilterOrPaging := false
+
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid limit query parameter",
+			})
+			return
+		}
+		if parsed > 1000 {
+			parsed = 1000
+		}
+		filter.Limit = parsed
+		hasLimit = true
+		hasFilterOrPaging = true
+	} else if format == "json" {
+		filter.Limit = 50
+	}
+
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil || parsed < 0 {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid offset query parameter",
+			})
+			return
+		}
+		filter.Offset = parsed
+		hasFilterOrPaging = true
+	}
+
+	if rawAfter := strings.TrimSpace(q.Get("after_seq")); rawAfter != "" {
+		parsed, err := strconv.ParseInt(rawAfter, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid after_seq query parameter",
+			})
+			return
+		}
+		filter.AfterSeq = parsed
+		hasFilterOrPaging = true
+	}
+
+	if rawBefore := strings.TrimSpace(q.Get("before_seq")); rawBefore != "" {
+		parsed, err := strconv.ParseInt(rawBefore, 10, 64)
+		if err != nil || parsed < 0 {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid before_seq query parameter",
+			})
+			return
+		}
+		filter.BeforeSeq = parsed
+		hasFilterOrPaging = true
+	}
+
+	if sid := strings.TrimSpace(q.Get("server_id")); sid != "" {
+		filter.ServerID = sid
+		hasFilterOrPaging = true
+	}
+	if sessID := strings.TrimSpace(q.Get("session_id")); sessID != "" {
+		filter.SessionID = sessID
+		hasFilterOrPaging = true
+	}
+	if dec := strings.TrimSpace(q.Get("decision")); dec != "" {
+		filter.Decision = dec
+		hasFilterOrPaging = true
+	}
+	if risk := strings.TrimSpace(q.Get("risk_level")); risk != "" {
+		filter.RiskLevel = risk
+		hasFilterOrPaging = true
+	}
+	if since := strings.TrimSpace(q.Get("since")); since != "" {
+		filter.SinceUTC = since
+		hasFilterOrPaging = true
+	}
+	if until := strings.TrimSpace(q.Get("until")); until != "" {
+		filter.UntilUTC = until
+		hasFilterOrPaging = true
+	}
+
+	switch format {
+	case "csv":
+		var buf bytes.Buffer
+		if err := store.ExportAuditCSV(r.Context(), st, &buf, filter); err != nil {
+			writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+				"error": fmt.Sprintf("export audit csv: %v", err),
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="wardcage-audit.csv"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf.Bytes())
+
+	case "jsonl":
+		if !hasFilterOrPaging {
+			var buf bytes.Buffer
+			if _, err := store.ExportAuditJSONL(r.Context(), st, &buf); err != nil {
+				writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+					"error": fmt.Sprintf("export audit jsonl: %v", err),
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("Content-Disposition", `attachment; filename="wardcage-audit.jsonl"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(buf.Bytes())
+			return
+		}
+
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if hasLimit {
+			res, err := store.QueryAudit(r.Context(), st, filter)
+			if err != nil {
+				writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+					"error": fmt.Sprintf("query audit jsonl: %v", err),
+				})
+				return
+			}
+			for _, rec := range res.Records {
+				if err := enc.Encode(&rec); err != nil {
+					writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+						"error": fmt.Sprintf("encode audit jsonl: %v", err),
+					})
+					return
+				}
+			}
+		} else {
+			curOffset := filter.Offset
+			for {
+				pageFilter := filter
+				pageFilter.Limit = 500
+				pageFilter.Offset = curOffset
+				res, err := store.QueryAudit(r.Context(), st, pageFilter)
+				if err != nil {
+					writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+						"error": fmt.Sprintf("query audit jsonl: %v", err),
+					})
+					return
+				}
+				for _, rec := range res.Records {
+					if err := enc.Encode(&rec); err != nil {
+						writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+							"error": fmt.Sprintf("encode audit jsonl: %v", err),
+						})
+						return
+					}
+				}
+				if !res.HasMore || len(res.Records) == 0 {
+					break
+				}
+				curOffset += len(res.Records)
+			}
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Content-Disposition", `attachment; filename="wardcage-audit.jsonl"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf.Bytes())
+
+	default:
+		res, err := store.QueryAudit(r.Context(), st, filter)
+		if err != nil {
+			writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+				"error": fmt.Sprintf("query audit: %v", err),
+			})
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, res)
+	}
+}
+
+func (d *Daemon) handleAuditRotate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxAPIRequestBodyBytes+1))
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "failed to read request body",
+		})
+		return
+	}
+	if len(rawBody) > maxAPIRequestBodyBytes {
+		writeJSONResponse(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": "request body too large",
+		})
+		return
+	}
+
+	var req struct {
+		KeepRows int `json:"keep_rows"`
+	}
+	if trimmedBody := bytes.TrimSpace(rawBody); len(trimmedBody) > 0 {
+		if trimmedBody[0] != '{' {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid json object body",
+			})
+			return
+		}
+		if err := protocol.ValidateJSON(trimmedBody, protocol.DefaultMaxJSONDepth); err != nil {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": err.Error(),
+			})
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmedBody))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": fmt.Sprintf("invalid json body: %v", err),
+			})
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid trailing data in json body",
+			})
+			return
+		}
+	}
+	if req.KeepRows < 0 {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "keep_rows must be >= 0",
+		})
+		return
+	}
+
+	aw := d.getAuditWriter()
+	if aw == nil {
+		writeJSONResponse(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "audit writer unavailable",
+		})
+		return
+	}
+
+	seg, err := aw.Rotate(r.Context(), req.KeepRows)
+	if err != nil {
+		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+			"error": fmt.Sprintf("rotate audit ledger: %v", err),
+		})
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"rotated": seg != nil,
+		"segment": seg,
+	})
+}
+
+type topActiveTree struct {
+	PID       int    `json:"pid"`
+	PGID      int    `json:"pgid"`
+	ServerID  string `json:"server_id"`
+	SessionID string `json:"session_id"`
+	UptimeSec int64  `json:"uptime_sec"`
+}
+
+func (d *Daemon) handleTop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	now := time.Now()
+	d.mu.Lock()
+	startedAt := d.startedAt
+	version := d.version
+	trees := make([]topActiveTree, 0, len(d.trees))
+	for _, tr := range d.trees {
+		var treeUptime int64
+		if !tr.RegisteredAt.IsZero() {
+			treeUptime = int64(now.Sub(tr.RegisteredAt).Seconds())
+			if treeUptime < 0 {
+				treeUptime = 0
+			}
+		}
+		trees = append(trees, topActiveTree{
+			PID:       tr.PID,
+			PGID:      tr.PGID,
+			ServerID:  tr.ServerID,
+			SessionID: tr.SessionID,
+			UptimeSec: treeUptime,
+		})
+	}
+	d.mu.Unlock()
+
+	slices.SortFunc(trees, func(a, b topActiveTree) int {
+		if a.PID < b.PID {
+			return -1
+		}
+		if a.PID > b.PID {
+			return 1
+		}
+		return 0
+	})
+
+	var uptimeSec int64
+	if !startedAt.IsZero() {
+		uptimeSec = int64(now.Sub(startedAt).Seconds())
+		if uptimeSec < 0 {
+			uptimeSec = 0
+		}
+	}
+
+	var pendingHITLCount int
+	if d.hitl != nil {
+		pendingHITLCount = len(d.hitl.PendingCards())
+	}
+
+	var activeTaintedSessions int
+	if d.taint != nil {
+		activeTaintedSessions = d.taint.ActiveTaintedCount(now.UnixMilli())
+	}
+
+	requestsByDecision := make(map[string]uint64)
+	var requestsTotal uint64
+	var taintBlocksTotal uint64
+	var classifierTimeoutsTotal uint64
+	if m := d.Metrics(); m != nil {
+		snap := m.Snapshot()
+		for k, count := range snap.Requests {
+			requestsTotal += count
+			requestsByDecision[k.Decision] += count
+		}
+		taintBlocksTotal = snap.TaintBlocks
+		classifierTimeoutsTotal = snap.ClassifierTimeouts
+	}
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"daemon_pid":                os.Getpid(),
+		"version":                   version,
+		"uptime_sec":                uptimeSec,
+		"killed":                    d.IsKilled(),
+		"active_trees":              trees,
+		"active_http_requests":      d.ActiveHTTPRequests(),
+		"pending_hitl_count":        pendingHITLCount,
+		"requests_total":            requestsTotal,
+		"requests_by_decision":      requestsByDecision,
+		"taint_blocks_total":        taintBlocksTotal,
+		"classifier_timeouts_total": classifierTimeoutsTotal,
+		"active_tainted_sessions":   activeTaintedSessions,
+	})
 }
