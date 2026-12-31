@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var mainVersionDeclRe = regexp.MustCompile(`(?m)^var version = "(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"$`)
+var mainVersionDeclRe = regexp.MustCompile(`(?m)^var version = "(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)"\r?$`)
 
 func readCanonicalCLIVersion(t *testing.T, root string) string {
 	t.Helper()

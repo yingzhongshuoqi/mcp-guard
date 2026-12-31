@@ -111,14 +111,14 @@ const TARGETS = [
   makeRegexTarget({
     relPath: "cmd/wardcage/main.go",
     label: "var version",
-    pattern: /^(var version = ")([^"]+)(")$/gm,
+    pattern: /^(var version = ")([^"]+)("\r?)$/gm,
     replaceFn: (v, _m, p1, _cur, p3) => `${p1}${v}${p3}`,
     expectedCount: 1,
   }),
   makeRegexTarget({
     relPath: "internal/daemon/daemon.go",
     label: "defaultDaemonVersion",
-    pattern: /^(\tdefaultDaemonVersion\s*=\s*")([^"]+)(")$/gm,
+    pattern: /^(\tdefaultDaemonVersion\s*=\s*")([^"]+)("\r?)$/gm,
     replaceFn: (v, _m, p1, _cur, p3) => `${p1}${v}${p3}`,
     expectedCount: 1,
   }),
@@ -212,14 +212,14 @@ const TARGETS = [
   makeRegexTarget({
     relPath: "packaging/pypi/pyproject.toml",
     label: "project.version",
-    pattern: /^(version\s*=\s*")([^"]+)(")$/gm,
+    pattern: /^(version\s*=\s*")([^"]+)("\r?)$/gm,
     replaceFn: (v, _m, p1, _cur, p3) => `${p1}${v}${p3}`,
     expectedCount: 1,
   }),
   makeRegexTarget({
     relPath: "packaging/pypi/build_wheels.py",
     label: "read_default_version fallback",
-    pattern: /^(    return ")([^"]+)(")$/gm,
+    pattern: /^(    return ")([^"]+)("\r?)$/gm,
     replaceFn: (v, _m, p1, _cur, p3) => `${p1}${v}${p3}`,
     expectedCount: 1,
   }),
