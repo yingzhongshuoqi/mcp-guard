@@ -99,8 +99,14 @@ func TestContextualClassifier_RolesSQLAndZeroFP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClassifierHook(contextual): %v", err)
 	}
-	if _, ok := hook.(*ContextualClassifier); !ok {
+	cc, ok := hook.(*ContextualClassifier)
+	if !ok {
 		t.Fatalf("expected *ContextualClassifier, got %T", hook)
+	}
+	// Inject deterministic public DNS resolution so Fake-IP proxies (198.18.0.0/15)
+	// or offline environments never cause spurious SSRF failures on example.com.
+	cc.Resolver = stubClassifierResolver{
+		"example.com": {netip.MustParseAddr("93.184.216.34")},
 	}
 
 	benign := []struct {

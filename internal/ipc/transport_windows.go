@@ -59,12 +59,16 @@ func currentUserSID() (string, error) {
 }
 
 // PipeSDDL returns the canonical SDDL string restricting named pipe access to the current user
-// and LocalSystem while explicitly denying NETWORK (NU) and ANONYMOUS LOGON (AN).
+// and LocalSystem while explicitly denying ANONYMOUS LOGON (AN).
+// Remote network clients are rejected at the NPFS kernel layer via PIPE_REJECT_REMOTE_CLIENTS
+// instead of a Deny ACE for NETWORK (NU), because local Windows OpenSSH / Remote-SSH / WinRM
+// logon sessions include NT AUTHORITY\NETWORK (S-1-5-2) in their process token and would
+// otherwise be blocked from dialing their own local daemon.
 // Note: Placing a Deny ACE for Everyone (WD) before the Allow ACE would block the current user
 // because every Windows user token includes Everyone; omitting an Allow ACE for WD enforces
 // default-deny for all other principals under a protected DACL (D:P).
 func PipeSDDL(userSID string) string {
-	return fmt.Sprintf("D:P(D;;GA;;;NU)(D;;GA;;;AN)(A;;GA;;;%s)(A;;GA;;;SY)", userSID)
+	return fmt.Sprintf("D:P(D;;GA;;;AN)(A;;GA;;;%s)(A;;GA;;;SY)", userSID)
 }
 
 // PipeName returns the Windows named pipe path for stateDir.
@@ -116,7 +120,7 @@ func createPipeInstance(nameUTF16 *uint16, sa *windows.SecurityAttributes, first
 	if first {
 		openMode |= windows.FILE_FLAG_FIRST_PIPE_INSTANCE
 	}
-	pipeMode := uint32(windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT)
+	pipeMode := uint32(windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT | windows.PIPE_REJECT_REMOTE_CLIENTS)
 	h, err := windows.CreateNamedPipe(
 		nameUTF16,
 		openMode,
