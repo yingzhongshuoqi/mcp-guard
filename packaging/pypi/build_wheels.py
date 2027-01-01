@@ -107,7 +107,7 @@ def read_default_version(script_dir: Path) -> str:
         m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
         if m:
             return m.group(1).strip()
-    return "0.5.0"
+    return "0.6.0"
 
 
 def find_goreleaser_binary(dist_dir: Path, version: str, spec: dict[str, str]) -> Path | None:

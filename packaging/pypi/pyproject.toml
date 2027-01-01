@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wardcage"
-version = "0.5.0"
+version = "0.6.0"
 description = "Local zero-trust MCP security proxy and policy gateway for AI coding agents"
 readme = "README.md"
 license = "Apache-2.0"

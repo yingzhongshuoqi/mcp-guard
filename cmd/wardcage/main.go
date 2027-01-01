@@ -37,7 +37,7 @@ import (
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=...".
-var version = "0.5.0"
+var version = "0.6.0"
 
 // Injectable hooks for Windows Explorer double-click UX (overridden only in unit tests).
 var (

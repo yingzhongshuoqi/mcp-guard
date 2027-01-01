@@ -40,7 +40,7 @@ const (
 	defaultShutdownTimeout  = 10 * time.Second
 	defaultNoSubWaitTimeout = 1 * time.Second
 	autoOpenUIDebounce      = 5 * time.Minute
-	defaultDaemonVersion    = "0.5.0"
+	defaultDaemonVersion    = "0.6.0"
 	envDaemonIdleTimeout    = "WARDCAGE_DAEMON_IDLE_TIMEOUT"
 	envHITLWait             = "WARDCAGE_HITL_WAIT"
 	adaptivePortStart       = 8788

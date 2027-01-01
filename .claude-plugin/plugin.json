@@ -1,6 +1,6 @@
 {
   "name": "wardcage",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "MCP security hooks for Claude Code (PreToolUse policy, path, and secret checks; PostToolUse redaction, invisible-character stripping, and untrusted-data fencing).",
   "repository": "https://github.com/yingzhongshuoqi/wardcage",
   "license": "Apache-2.0",

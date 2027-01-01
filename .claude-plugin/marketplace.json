@@ -7,14 +7,14 @@
   },
   "metadata": {
     "description": "Claude Code plugin marketplace for WardCage MCP security hooks.",
-    "version": "0.5.0"
+    "version": "0.6.0"
   },
   "plugins": [
     {
       "name": "wardcage",
       "source": "./",
       "description": "MCP security hooks for Claude Code (PreToolUse policy, path, and secret checks; PostToolUse redaction, invisible-character stripping, and untrusted-data fencing).",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "author": {
         "name": "yingzhongshuoqi"
       },
