@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"runtime"
 	"strconv"
 	"strings"
@@ -24,6 +25,40 @@ import (
 
 // DefaultProbeTimeout bounds each live MCP handshake probe during OOBE setup and doctor.
 const DefaultProbeTimeout = 5 * time.Second
+
+// DefaultDynamicLauncherProbeTimeout 为 npx/uvx/bunx/pnpx 等动态包启动器赋予更宽裕的冷启动探活预算。
+const DefaultDynamicLauncherProbeTimeout = 15 * time.Second
+
+// IsDynamicPackageLauncher 判断命令是否为 npx/uvx/bunx/pnpx（含 .cmd/.bat/.exe 与全路径形式）。
+func IsDynamicPackageLauncher(command string) bool {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return false
+	}
+	slashed := strings.ReplaceAll(trimmed, `\`, "/")
+	base := strings.ToLower(path.Base(slashed))
+	for _, ext := range []string{".cmd", ".bat", ".exe"} {
+		base = strings.TrimSuffix(base, ext)
+	}
+	switch base {
+	case "npx", "uvx", "bunx", "pnpx":
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveProbeTimeout 计算给定命令的生效探活超时：显式指定时优先使用 explicit；
+// 未显式指定（<= 0）时，动态包启动器默认 15s，普通命令保持 DefaultProbeTimeout（5s）。
+func EffectiveProbeTimeout(command string, explicit time.Duration) time.Duration {
+	if explicit > 0 {
+		return explicit
+	}
+	if IsDynamicPackageLauncher(command) {
+		return DefaultDynamicLauncherProbeTimeout
+	}
+	return DefaultProbeTimeout
+}
 
 const (
 	maxProbeLineBytes   = 2 * 1024 * 1024 // 2 MiB per JSON-RPC line/body
@@ -54,9 +89,7 @@ func ProbeSTDIO(ctx context.Context, command string, args []string, env []string
 // ProbeSTDIOServer runs ProbeSTDIO with an explicit serverID for cross-server shadowing checks.
 func ProbeSTDIOServer(ctx context.Context, serverID, command string, args []string, env []string, timeout time.Duration) ProbeResult {
 	start := time.Now()
-	if timeout <= 0 {
-		timeout = DefaultProbeTimeout
-	}
+	timeout = EffectiveProbeTimeout(command, timeout)
 	res := ProbeResult{
 		ServerID:  serverID,
 		Transport: "stdio",
@@ -80,6 +113,7 @@ func ProbeSTDIOServer(ctx context.Context, serverID, command string, args []stri
 	if lp, lerr := exec.LookPath(trimmedCmd); lerr == nil && strings.TrimSpace(lp) != "" {
 		resolvedCmd = lp
 	}
+	isDynamicLauncher := IsDynamicPackageLauncher(trimmedCmd) || IsDynamicPackageLauncher(resolvedCmd)
 
 	exe, cmdArgs, isBatch, werr := sandbox.ResolveWindowsCmdWrapper(resolvedCmd, args)
 	if werr != nil {
@@ -169,14 +203,14 @@ func ProbeSTDIOServer(ctx context.Context, serverID, command string, args []stri
 		return res
 	}
 	if err := writeProbeLine(stdin, initPayload); err != nil {
-		res.Error = formatProbeReadWriteErr("write initialize", err, stderrBuf.String())
+		res.Error = formatProbeOpErr("write initialize", err, probeCtx.Err(), trimmedCmd, timeout, isDynamicLauncher, stderrBuf.String())
 		res.LatencyMs = time.Since(start).Milliseconds()
 		return res
 	}
 
 	initResp, err := awaitJSONRPCResponse(probeCtx, lineCh, errCh, "1")
 	if err != nil {
-		res.Error = formatProbeReadWriteErr("await initialize", err, stderrBuf.String())
+		res.Error = formatProbeOpErr("await initialize", err, probeCtx.Err(), trimmedCmd, timeout, isDynamicLauncher, stderrBuf.String())
 		res.LatencyMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -195,7 +229,7 @@ func ProbeSTDIOServer(ctx context.Context, serverID, command string, args []stri
 		return res
 	}
 	if err := writeProbeLine(stdin, notifPayload); err != nil {
-		res.Error = formatProbeReadWriteErr("write notifications/initialized", err, stderrBuf.String())
+		res.Error = formatProbeOpErr("write notifications/initialized", err, probeCtx.Err(), trimmedCmd, timeout, isDynamicLauncher, stderrBuf.String())
 		res.LatencyMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -208,14 +242,14 @@ func ProbeSTDIOServer(ctx context.Context, serverID, command string, args []stri
 		return res
 	}
 	if err := writeProbeLine(stdin, toolsPayload); err != nil {
-		res.Error = formatProbeReadWriteErr("write tools/list", err, stderrBuf.String())
+		res.Error = formatProbeOpErr("write tools/list", err, probeCtx.Err(), trimmedCmd, timeout, isDynamicLauncher, stderrBuf.String())
 		res.LatencyMs = time.Since(start).Milliseconds()
 		return res
 	}
 
 	toolsResp, err := awaitJSONRPCResponse(probeCtx, lineCh, errCh, "2")
 	if err != nil {
-		res.Error = formatProbeReadWriteErr("await tools/list", err, stderrBuf.String())
+		res.Error = formatProbeOpErr("await tools/list", err, probeCtx.Err(), trimmedCmd, timeout, isDynamicLauncher, stderrBuf.String())
 		res.LatencyMs = time.Since(start).Milliseconds()
 		return res
 	}
@@ -687,6 +721,28 @@ func mergeProbeEnv(base, overrides []string) []string {
 		out = append(out, it.key+"="+it.val)
 	}
 	return out
+}
+
+func formatProbeOpErr(op string, err, ctxErr error, command string, timeout time.Duration, isDynamicLauncher bool, stderr string) string {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctxErr, context.DeadlineExceeded) {
+		var base string
+		if isDynamicLauncher {
+			base = fmt.Sprintf(
+				"probe stdio: %s timed out after %s for dynamic package launcher %q (cold-start package download may still be warming cache; retry with --probe-timeout 20s or pre-warm the package cache)",
+				op, timeout, command,
+			)
+		} else {
+			base = fmt.Sprintf(
+				"probe stdio: %s timed out after %s (retry with --probe-timeout <duration>)",
+				op, timeout,
+			)
+		}
+		if trimmed := strings.TrimSpace(stderr); trimmed != "" {
+			return fmt.Sprintf("%s (stderr: %s)", base, trimmed)
+		}
+		return base
+	}
+	return formatProbeReadWriteErr(op, err, stderr)
 }
 
 func formatProbeReadWriteErr(op string, err error, stderr string) string {

@@ -5,11 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
 	"github.com/yingzhongshuoqi/wardcage/internal/initgen"
@@ -43,8 +47,17 @@ type SetupOptions struct {
 	IncludeDiff   bool          `json:"include_diff,omitempty"`
 	SkipDaemon    bool          `json:"skip_daemon,omitempty"`
 	SkipProbe     bool          `json:"skip_probe,omitempty"`
+	WrapRemote    bool          `json:"wrap_remote,omitempty"`
+	ForceReset    bool          `json:"force_reset,omitempty"`
 	ProbeTimeout  time.Duration `json:"probe_timeout,omitempty"`
 	Confirm       bool          `json:"confirm,omitempty"`
+}
+
+// BackupPlanEntry describes one planned file snapshot or creation entry before atomic commit.
+type BackupPlanEntry struct {
+	FilePath string `json:"file_path"`
+	Action   string `json:"action"` // "snapshot_before_modify" | "track_new_file"
+	Mode     string `json:"mode,omitempty"`
 }
 
 // WarningItem describes a non-fatal OOBE audit, configuration, or probe warning.
@@ -106,12 +119,15 @@ type FileChangePreview struct {
 
 // PreviewResult summarizes simulated OOBE changes without writing anything to disk.
 type PreviewResult struct {
-	Profile            string              `json:"profile"`
-	ManagedConfigPath  string              `json:"managed_config_path"`
-	ManagedYAMLChanged bool                `json:"managed_yaml_changed"`
-	ManagedYAMLDiff    string              `json:"managed_yaml_diff,omitempty"`
-	Changes            []FileChangePreview `json:"changes"`
-	Warnings           []WarningItem       `json:"warnings,omitempty"`
+	Profile                string              `json:"profile"`
+	ManagedConfigPath      string              `json:"managed_config_path"`
+	ManagedYAMLChanged     bool                `json:"managed_yaml_changed"`
+	ManagedYAMLDiff        string              `json:"managed_yaml_diff,omitempty"`
+	BackupSnapshotDir      string              `json:"backup_snapshot_dir,omitempty"`
+	BackupPlan             []BackupPlanEntry   `json:"backup_plan,omitempty"`
+	UnwrappedRemoteServers []string            `json:"unwrapped_remote_servers,omitempty"`
+	Changes                []FileChangePreview `json:"changes"`
+	Warnings               []WarningItem       `json:"warnings,omitempty"`
 }
 
 // ClientChangeResult describes the outcome of applying or disabling protection on a single file.
@@ -131,17 +147,22 @@ type ClientChangeResult struct {
 
 // ApplyResult summarizes an OOBE Apply or Disable execution.
 type ApplyResult struct {
-	OK                bool                 `json:"ok"`
-	ExitCode          int                  `json:"exit_code"`
-	Profile           string               `json:"profile"`
-	TxID              string               `json:"tx_id,omitempty"`
-	ManagedConfigPath string               `json:"managed_config_path"`
-	Changes           []ClientChangeResult `json:"changes"`
-	ProbeResults      []ProbeResult        `json:"probe_results,omitempty"`
-	Warnings          []WarningItem        `json:"warnings,omitempty"`
-	Errors            []string             `json:"errors,omitempty"`
-	Changed           bool                 `json:"changed"`
-	RollbackCommand   string               `json:"rollback_command,omitempty"`
+	OK                     bool                 `json:"ok"`
+	ExitCode               int                  `json:"exit_code"`
+	Profile                string               `json:"profile"`
+	TxID                   string               `json:"tx_id,omitempty"`
+	ManagedConfigPath      string               `json:"managed_config_path"`
+	ManagedYAMLChanged     bool                 `json:"managed_yaml_changed,omitempty"`
+	ManagedYAMLDiff        string               `json:"managed_yaml_diff,omitempty"`
+	BackupSnapshotDir      string               `json:"backup_snapshot_dir,omitempty"`
+	BackupPlan             []BackupPlanEntry    `json:"backup_plan,omitempty"`
+	UnwrappedRemoteServers []string             `json:"unwrapped_remote_servers,omitempty"`
+	Changes                []ClientChangeResult `json:"changes"`
+	ProbeResults           []ProbeResult        `json:"probe_results,omitempty"`
+	Warnings               []WarningItem        `json:"warnings,omitempty"`
+	Errors                 []string             `json:"errors,omitempty"`
+	Changed                bool                 `json:"changed"`
+	RollbackCommand        string               `json:"rollback_command,omitempty"`
 }
 
 // NormalizeMode validates and normalizes the OOBE protection mode ("auto"|"wrap"|"hook"|"hybrid").
@@ -159,23 +180,26 @@ func NormalizeMode(raw string) (string, error) {
 }
 
 type resolvedSetupOptions struct {
-	homeDir       string
-	stateDir      string
-	localAppData  string
-	workspaceFS   string
-	workspaceNorm string
-	explicitCfg   string
-	binaryPath    string
-	profile       string
-	mode          string
-	clients       []string
-	clientSet     map[string]bool
-	allClients    bool
-	probeTimeout  time.Duration
-	includeDiff   bool
-	dryRun        bool
-	skipDaemon    bool
-	skipProbe     bool
+	homeDir         string
+	stateDir        string
+	localAppData    string
+	workspaceFS     string
+	workspaceNorm   string
+	explicitCfg     string
+	binaryPath      string
+	profile         string
+	explicitProfile bool
+	mode            string
+	clients         []string
+	clientSet       map[string]bool
+	allClients      bool
+	probeTimeout    time.Duration
+	includeDiff     bool
+	dryRun          bool
+	skipDaemon      bool
+	skipProbe       bool
+	wrapRemote      bool
+	forceReset      bool
 }
 
 func resolveSetupOptions(opts SetupOptions, requireModeAndProfile bool) (resolvedSetupOptions, error) {
@@ -242,6 +266,7 @@ func resolveSetupOptions(opts SetupOptions, requireModeAndProfile bool) (resolve
 	r.binaryPath = scanner.ResolveWrapBinaryPath(opts.BinaryPath)
 
 	if requireModeAndProfile {
+		r.explicitProfile = strings.TrimSpace(opts.Profile) != ""
 		prof := strings.TrimSpace(opts.Profile)
 		if prof == "" {
 			prof = DefaultProfile
@@ -258,6 +283,7 @@ func resolveSetupOptions(opts SetupOptions, requireModeAndProfile bool) (resolve
 		}
 		r.mode = normMode
 	} else {
+		r.explicitProfile = strings.TrimSpace(opts.Profile) != ""
 		r.profile = strings.TrimSpace(opts.Profile)
 		r.mode = strings.TrimSpace(opts.Mode)
 	}
@@ -292,14 +318,14 @@ func resolveSetupOptions(opts SetupOptions, requireModeAndProfile bool) (resolve
 		}
 	}
 
+	// 保留 0 值以允许 runBoundedProbes 为 npx/uvx/bunx/pnpx 等动态启动器赋予 15s 默认超时。
 	r.probeTimeout = opts.ProbeTimeout
-	if r.probeTimeout <= 0 {
-		r.probeTimeout = DefaultProbeTimeout
-	}
 	r.includeDiff = opts.IncludeDiff
 	r.dryRun = opts.DryRun
 	r.skipDaemon = opts.SkipDaemon
 	r.skipProbe = opts.SkipProbe
+	r.wrapRemote = opts.WrapRemote
+	r.forceReset = opts.ForceReset
 	return r, nil
 }
 
@@ -509,6 +535,7 @@ func buildPreviewPlan(ctx context.Context, opts SetupOptions) (*previewPlan, err
 
 	var allServers []scanner.ParsedServerInfo
 	selectedServers := make([]scanner.ParsedServerInfo, 0)
+	selectedServersByPath := make(map[string][]scanner.ParsedServerInfo)
 	var selectedTargets []scanner.DiscoveredConfigTarget
 	detectedByClient := make(map[string]bool)
 
@@ -522,6 +549,7 @@ func buildPreviewPlan(ctx context.Context, opts SetupOptions) (*previewPlan, err
 		if ro.matchesClient(t.Client) {
 			selectedTargets = append(selectedTargets, t)
 			selectedServers = append(selectedServers, srvs...)
+			selectedServersByPath[absCleanPath(t.FilePath)] = srvs
 		}
 	}
 
@@ -563,23 +591,37 @@ func buildPreviewPlan(ctx context.Context, opts SetupOptions) (*previewPlan, err
 	}
 
 	var (
-		managedChanged bool
-		managedDiff    string
-		writes         []scanner.TxWriteFile
+		managedChanged   bool
+		managedDiff      string
+		managedYAMLBytes []byte
+		writes           []scanner.TxWriteFile
 	)
 
 	if writeManagedYAML {
-		yamlText, gerr := initgen.GenerateManagedPolicyFromServers(allServers, ro.profile, ro.workspaceNorm)
-		if gerr != nil {
-			return nil, fmt.Errorf("oobe preview generate managed.yaml: %w", gerr)
-		}
-		newManagedBytes := []byte(yamlText)
 		origManagedBytes, rerr := os.ReadFile(managedPath)
-		managedExisted := rerr == nil
 		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return nil, fmt.Errorf("oobe preview read %q: %w", managedPath, rerr)
 		}
-		if !managedExisted || !bytes.Equal(origManagedBytes, newManagedBytes) {
+		managedExisted := rerr == nil && len(bytes.TrimSpace(origManagedBytes)) > 0
+
+		var yamlText string
+		var gerr error
+		if managedExisted && !ro.forceReset {
+			// 默认执行无损增量合并，保留既有注释与手写定制。
+			yamlText, _, gerr = initgen.MergeManagedPolicyFromServers(origManagedBytes, allServers, ro.profile, ro.workspaceNorm, ro.explicitProfile)
+			if gerr != nil {
+				return nil, fmt.Errorf("oobe preview merge managed.yaml: %w", gerr)
+			}
+		} else {
+			yamlText, gerr = initgen.GenerateManagedPolicyFromServers(allServers, ro.profile, ro.workspaceNorm)
+			if gerr != nil {
+				return nil, fmt.Errorf("oobe preview generate managed.yaml: %w", gerr)
+			}
+		}
+
+		newManagedBytes := []byte(yamlText)
+		managedYAMLBytes = newManagedBytes
+		if rerr != nil || !bytes.Equal(origManagedBytes, newManagedBytes) {
 			managedChanged = true
 			if ro.includeDiff {
 				managedDiff = scanner.BuildUnifiedPreviewDiff(managedPath, string(origManagedBytes), yamlText)
@@ -597,6 +639,10 @@ func buildPreviewPlan(ctx context.Context, opts SetupOptions) (*previewPlan, err
 	plannedBytes := make(map[string][]byte)
 	diskBytesByPath := make(map[string][]byte)
 	writeIdxByPath := make(map[string]int)
+	var unwrappedRemoteServers []string
+	unwrappedRemoteSeen := make(map[string]bool)
+
+	proxyPort := resolveOOBEProxyPort(activeConfigPath, managedYAMLBytes, ro.stateDir)
 
 	// Stage 1: Lossless JSON/JSONC/TOML config wrapping.
 	if ro.mode == ModeAuto || ro.mode == ModeWrap || ro.mode == ModeHybrid {
@@ -609,7 +655,32 @@ func buildPreviewPlan(ctx context.Context, opts SetupOptions) (*previewPlan, err
 			perm := filePermOrDefault(absPath, 0o600)
 			diskBytesByPath[absPath] = origData
 
-			updated, res, terr := scanner.TransformConfigBytes(absPath, target.Format, origData, true, ro.binaryPath, activeConfigPath)
+			if !ro.wrapRemote {
+				for _, srv := range selectedServersByPath[absPath] {
+					if srv.Command == "" && srv.URL != "" && !scanner.IsWrappedHTTPURL(srv.URL) {
+						if !unwrappedRemoteSeen[srv.Name] {
+							unwrappedRemoteSeen[srv.Name] = true
+							unwrappedRemoteServers = append(unwrappedRemoteServers, srv.Name)
+						}
+						warnings = append(warnings, WarningItem{
+							Code:       "REMOTE_SERVER_UNWRAPPED",
+							Severity:   "LOW",
+							Client:     target.Client,
+							ServerName: srv.Name,
+							FilePath:   absPath,
+							Message:    fmt.Sprintf("remote streamable-http server %q (%s) was left unchanged; pass --wrap-remote to rewrite it to the WardCage proxy", srv.Name, srv.URL),
+						})
+					}
+				}
+			}
+
+			updated, res, terr := scanner.TransformConfigBytesWithOptions(absPath, target.Format, origData, scanner.TransformConfigOptions{
+				Wrap:          true,
+				BinaryPath:    ro.binaryPath,
+				AbsConfigPath: activeConfigPath,
+				WrapRemote:    ro.wrapRemote,
+				ProxyPort:     proxyPort,
+			})
 			if terr != nil {
 				return nil, fmt.Errorf("oobe preview transform %q: %w", absPath, terr)
 			}
@@ -694,13 +765,21 @@ func buildPreviewPlan(ctx context.Context, opts SetupOptions) (*previewPlan, err
 		}
 	}
 
+	var backupDir string
+	if len(writes) > 0 && strings.TrimSpace(ro.stateDir) != "" {
+		backupDir = filepath.Join(ro.stateDir, "transactions")
+	}
+
 	preview := &PreviewResult{
-		Profile:            ro.profile,
-		ManagedConfigPath:  managedPath,
-		ManagedYAMLChanged: managedChanged,
-		ManagedYAMLDiff:    managedDiff,
-		Changes:            changes,
-		Warnings:           warnings,
+		Profile:                ro.profile,
+		ManagedConfigPath:      managedPath,
+		ManagedYAMLChanged:     managedChanged,
+		ManagedYAMLDiff:        managedDiff,
+		BackupSnapshotDir:      backupDir,
+		BackupPlan:             buildBackupPlan(writes),
+		UnwrappedRemoteServers: unwrappedRemoteServers,
+		Changes:                changes,
+		Warnings:               warnings,
 	}
 
 	return &previewPlan{
@@ -819,13 +898,18 @@ func Apply(ctx context.Context, opts SetupOptions) (*ApplyResult, error) {
 	}
 
 	res := &ApplyResult{
-		OK:                true,
-		ExitCode:          0,
-		Profile:           plan.preview.Profile,
-		ManagedConfigPath: plan.preview.ManagedConfigPath,
-		Changes:           make([]ClientChangeResult, 0, len(plan.preview.Changes)),
-		Warnings:          append([]WarningItem(nil), plan.preview.Warnings...),
-		Changed:           len(plan.writes) > 0,
+		OK:                     true,
+		ExitCode:               0,
+		Profile:                plan.preview.Profile,
+		ManagedConfigPath:      plan.preview.ManagedConfigPath,
+		ManagedYAMLChanged:     plan.preview.ManagedYAMLChanged,
+		ManagedYAMLDiff:        plan.preview.ManagedYAMLDiff,
+		BackupSnapshotDir:      plan.preview.BackupSnapshotDir,
+		BackupPlan:             append([]BackupPlanEntry(nil), plan.preview.BackupPlan...),
+		UnwrappedRemoteServers: append([]string(nil), plan.preview.UnwrappedRemoteServers...),
+		Changes:                make([]ClientChangeResult, 0, len(plan.preview.Changes)),
+		Warnings:               append([]WarningItem(nil), plan.preview.Warnings...),
+		Changed:                len(plan.writes) > 0,
 	}
 
 	for _, ch := range plan.preview.Changes {
@@ -973,6 +1057,7 @@ func Disable(ctx context.Context, opts SetupOptions) (*ApplyResult, error) {
 	plannedBytes := make(map[string][]byte)
 	diskBytesByPath := make(map[string][]byte)
 	writeIdxByPath := make(map[string]int)
+	upstreamURLs := collectUpstreamURLsForDisable(ro)
 
 	for _, target := range targets {
 		if !ro.matchesClient(target.Client) {
@@ -986,7 +1071,11 @@ func Disable(ctx context.Context, opts SetupOptions) (*ApplyResult, error) {
 		diskBytesByPath[absPath] = origData
 		perm := filePermOrDefault(absPath, 0o600)
 
-		updated, res, terr := scanner.TransformConfigBytes(absPath, target.Format, origData, false, "", "")
+		updated, res, terr := scanner.TransformConfigBytesWithOptions(absPath, target.Format, origData, scanner.TransformConfigOptions{
+			Wrap:         false,
+			WrapRemote:   ro.wrapRemote,
+			UpstreamURLs: upstreamURLs,
+		})
 		if terr != nil {
 			return nil, fmt.Errorf("oobe disable unwrap %q: %w", absPath, terr)
 		}
@@ -1309,4 +1398,120 @@ func inferClientTag(filePath string) string {
 	default:
 		return "unknown"
 	}
+}
+
+func buildBackupPlan(writes []scanner.TxWriteFile) []BackupPlanEntry {
+	if len(writes) == 0 {
+		return nil
+	}
+	plan := make([]BackupPlanEntry, 0, len(writes))
+	for _, w := range writes {
+		action := "track_new_file"
+		if _, err := os.Stat(w.Path); err == nil {
+			action = "snapshot_before_modify"
+		}
+		plan = append(plan, BackupPlanEntry{
+			FilePath: w.Path,
+			Action:   action,
+			Mode:     w.Mode,
+		})
+	}
+	return plan
+}
+
+func resolveOOBEProxyPort(activeConfigPath string, managedBytes []byte, stateDir string) int {
+	if port := parseListenPortYAMLBytes(managedBytes); port > 0 {
+		return port
+	}
+	var candidates []string
+	if strings.TrimSpace(activeConfigPath) != "" {
+		candidates = append(candidates, activeConfigPath)
+	}
+	if envCfg := strings.TrimSpace(os.Getenv("WARDCAGE_CONFIG")); envCfg != "" {
+		candidates = append(candidates, envCfg)
+	}
+	if strings.TrimSpace(stateDir) != "" {
+		candidates = append(candidates,
+			filepath.Join(stateDir, "wardcage.yaml"),
+			filepath.Join(stateDir, "managed.yaml"),
+		)
+	}
+	for _, p := range candidates {
+		if data, err := os.ReadFile(p); err == nil {
+			if port := parseListenPortYAMLBytes(data); port > 0 {
+				return port
+			}
+		}
+	}
+	return 8787
+}
+
+func parseListenPortYAMLBytes(data []byte) int {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return 0
+	}
+	var doc struct {
+		Daemon struct {
+			Listen string `yaml:"listen"`
+		} `yaml:"daemon"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return 0
+	}
+	listen := strings.TrimSpace(doc.Daemon.Listen)
+	if listen == "" {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(listen)
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0
+	}
+	return port
+}
+
+func collectUpstreamURLsForDisable(ro resolvedSetupOptions) map[string]string {
+	merged := make(map[string]string)
+	var candidates []string
+	if ro.stateDir != "" {
+		candidates = append(candidates,
+			filepath.Join(ro.stateDir, "managed.yaml"),
+			filepath.Join(ro.stateDir, "wardcage.yaml"),
+		)
+	}
+	if ro.workspaceFS != "" {
+		candidates = append(candidates,
+			filepath.Join(ro.workspaceFS, "wardcage.yaml"),
+			filepath.Join(ro.workspaceFS, ".wardcage.yaml"),
+		)
+	}
+	if envCfg := strings.TrimSpace(os.Getenv("WARDCAGE_CONFIG")); envCfg != "" {
+		candidates = append(candidates, filepath.Clean(envCfg))
+	}
+	if ro.explicitCfg != "" {
+		candidates = append(candidates, ro.explicitCfg)
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Servers map[string]struct {
+				UpstreamURL string `yaml:"upstream_url"`
+			} `yaml:"servers"`
+		}
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			continue
+		}
+		for id, srv := range doc.Servers {
+			if u := strings.TrimSpace(srv.UpstreamURL); u != "" {
+				merged[id] = u
+			}
+		}
+	}
+	return merged
 }

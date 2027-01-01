@@ -611,3 +611,227 @@ func TestGenerateProfilesAndManagedPolicy(t *testing.T) {
 		t.Fatalf("policy.NewEngine(managed.yaml): %v", err)
 	}
 }
+
+func TestGenerateManagedPolicyFromServers_AggregatesMultiProjectSameNameRoots(t *testing.T) {
+	base := t.TempDir()
+	projA := filepath.Join(base, "proj-a")
+	projB := filepath.Join(base, "proj-b")
+	projC := filepath.Join(base, "proj-c")
+	projD := filepath.Join(base, "proj-d")
+	for _, p := range []string{projA, projB, projC, projD} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	normA, err := initgen.NormalizeWorkspace(projA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normB, err := initgen.NormalizeWorkspace(projB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normC, err := initgen.NormalizeWorkspace(projC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normD, err := initgen.NormalizeWorkspace(projD)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	servers := []scanner.ParsedServerInfo{
+		{
+			Name:    "filesystem",
+			Command: "npx",
+			Args:    []string{"-y", "@modelcontextprotocol/server-filesystem", projB},
+			Env:     map[string]string{"LOG_LEVEL": "info"},
+		},
+		{
+			Name:    "filesystem",
+			Command: "npx",
+			Args:    []string{"-y", "@modelcontextprotocol/server-filesystem", projC, projD},
+			Env:     map[string]string{"API_TOKEN": "${env:API_TOKEN}"},
+		},
+	}
+
+	managedYAML, err := initgen.GenerateManagedPolicyFromServers(servers, "guarded", projA)
+	if err != nil {
+		t.Fatalf("GenerateManagedPolicyFromServers: %v", err)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "managed.yaml")
+	if err := os.WriteFile(cfgPath, []byte(managedYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v\n%s", err, managedYAML)
+	}
+
+	for _, wantRoot := range []string{normA, normB, normC, normD} {
+		if !slices.Contains(cfg.Security.AllowedWorkspaceRoots, wantRoot) {
+			t.Fatalf("allowed_workspace_roots %v missing multi-project root %q", cfg.Security.AllowedWorkspaceRoots, wantRoot)
+		}
+	}
+	fsSrv := cfg.Servers["filesystem"]
+	if !slices.Equal(fsSrv.PassthroughEnv, []string{"LOG_LEVEL"}) {
+		t.Fatalf("expected merged passthrough_env [LOG_LEVEL], got %v", fsSrv.PassthroughEnv)
+	}
+	if !slices.Equal(fsSrv.ClientEnvAllowlist, []string{"API_TOKEN"}) {
+		t.Fatalf("expected merged client_env_allowlist [API_TOKEN], got %v", fsSrv.ClientEnvAllowlist)
+	}
+}
+
+func TestMergeManagedPolicyFromServers_PreservesCommentsCustomRulesAndNonDowngrade(t *testing.T) {
+	base := t.TempDir()
+	projA := filepath.Join(base, "proj-a")
+	projB := filepath.Join(base, "proj-b")
+	for _, p := range []string{projA, projB} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	normA, _ := initgen.NormalizeWorkspace(projA)
+	normB, _ := initgen.NormalizeWorkspace(projB)
+
+	existingYAML := []byte(`# 顶层自定义注释：务必保留
+version: 1
+security:
+  profile: "guarded"
+  default_action: "allow"
+  allowed_workspace_roots:
+    - "` + normA + `" # 已有项目根目录注释
+servers:
+  filesystem:
+    transport: "stdio"
+    trust_on_first_use: false
+    # 手写环境变量与沙箱定制
+    client_env_allowlist:
+      - "EXISTING_SECRET"
+    sandbox:
+      mode: "os"
+      memory_limit_mb: 768
+    injected_secrets:
+      MY_KEY: "env:MY_KEY"
+    allow_tools:
+      - name: "write_file"
+        risk_level: "high"
+        require_hitl: true
+        cel_condition: "!args.path.contains('forbidden')"
+  remote_api:
+    transport: "streamable-http"
+    upstream_url: "https://custom.example.com/mcp"
+    trust_on_first_use: false
+`)
+
+	discovered := []scanner.ParsedServerInfo{
+		{
+			Name:    "filesystem",
+			Command: "npx",
+			Args:    []string{"-y", "@modelcontextprotocol/server-filesystem", projB},
+			Env: map[string]string{
+				"EXISTING_SECRET": "${env:EXISTING_SECRET}",
+				"NEW_SECRET":      "${env:NEW_SECRET}",
+				"EXTRA_VAR":       "debug",
+			},
+		},
+		{
+			Name:    "git",
+			Command: "uvx",
+			Args:    []string{"mcp-server-git", "--repository", projB},
+		},
+	}
+
+	merged, changed, err := initgen.MergeManagedPolicyFromServers(existingYAML, discovered, "guarded", projA, false)
+	if err != nil {
+		t.Fatalf("MergeManagedPolicyFromServers: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true on incremental merge")
+	}
+
+	for _, wantComment := range []string{
+		"# 顶层自定义注释：务必保留",
+		"# 已有项目根目录注释",
+		"# 手写环境变量与沙箱定制",
+		"!args.path.contains('forbidden')",
+		"https://custom.example.com/mcp",
+	} {
+		if !strings.Contains(merged, wantComment) {
+			t.Fatalf("merged YAML lost %q:\n%s", wantComment, merged)
+		}
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "managed.yaml")
+	if err := os.WriteFile(cfgPath, []byte(merged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load(merged): %v\n%s", err, merged)
+	}
+	if !slices.Contains(cfg.Security.AllowedWorkspaceRoots, normA) || !slices.Contains(cfg.Security.AllowedWorkspaceRoots, normB) {
+		t.Fatalf("expected both %q and %q in allowed_workspace_roots, got %v", normA, normB, cfg.Security.AllowedWorkspaceRoots)
+	}
+	fsSrv := cfg.Servers["filesystem"]
+	if fsSrv.TrustOnFirstUse {
+		t.Fatal("expected hand-customized trust_on_first_use=false on filesystem to be preserved")
+	}
+	if fsSrv.Sandbox.MemoryLimitMB != 768 {
+		t.Fatalf("expected hand-customized memory_limit_mb=768 to be preserved, got %d", fsSrv.Sandbox.MemoryLimitMB)
+	}
+	if fsSrv.InjectedSecrets["MY_KEY"] != "env:MY_KEY" {
+		t.Fatalf("expected injected_secrets preserved, got %+v", fsSrv.InjectedSecrets)
+	}
+	if len(fsSrv.AllowTools) != 1 || fsSrv.AllowTools[0].CelCondition != "!args.path.contains('forbidden')" {
+		t.Fatalf("expected custom allow_tools/cel_condition preserved, got %+v", fsSrv.AllowTools)
+	}
+	if !slices.Equal(fsSrv.ClientEnvAllowlist, []string{"EXISTING_SECRET", "NEW_SECRET"}) {
+		t.Fatalf("unexpected merged client_env_allowlist: %v", fsSrv.ClientEnvAllowlist)
+	}
+	if !slices.Equal(fsSrv.PassthroughEnv, []string{"EXTRA_VAR"}) {
+		t.Fatalf("unexpected merged passthrough_env: %v", fsSrv.PassthroughEnv)
+	}
+	if _, hasGit := cfg.Servers["git"]; !hasGit {
+		t.Fatal("expected newly discovered server git to be appended")
+	}
+
+	// Idempotent re-merge with no new items returns changed=false.
+	merged2, changed2, err := initgen.MergeManagedPolicyFromServers([]byte(merged), discovered, "guarded", projA, false)
+	if err != nil {
+		t.Fatalf("MergeManagedPolicyFromServers 2: %v", err)
+	}
+	if changed2 || merged2 != merged {
+		t.Fatalf("expected idempotent re-merge, got changed=%v", changed2)
+	}
+
+	// Strict/deny non-downgrade invariant: strict profile or default_action: deny must not downgrade to guarded/allow.
+	strictYAML := []byte(`version: 1
+security:
+  profile: "strict"
+  default_action: "deny"
+  allowed_workspace_roots:
+    - "` + normA + `"
+servers:
+  filesystem:
+    transport: "stdio"
+    trust_on_first_use: false
+`)
+	mergedStrict, _, err := initgen.MergeManagedPolicyFromServers(strictYAML, discovered, "guarded", projA, true)
+	if err != nil {
+		t.Fatalf("MergeManagedPolicyFromServers(strict): %v", err)
+	}
+	strictPath := filepath.Join(t.TempDir(), "strict.yaml")
+	if err := os.WriteFile(strictPath, []byte(mergedStrict), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	strictCfg, err := config.Load(strictPath)
+	if err != nil {
+		t.Fatalf("config.Load(mergedStrict): %v", err)
+	}
+	if strictCfg.EffectiveProfile() != "strict" || strictCfg.Security.DefaultAction != config.DefaultActionDeny {
+		t.Fatalf("strict/deny downgraded! profile=%q default_action=%q", strictCfg.EffectiveProfile(), strictCfg.Security.DefaultAction)
+	}
+}

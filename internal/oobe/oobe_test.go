@@ -845,3 +845,542 @@ func anyContainsSubstring(v any, needle string) bool {
 	}
 	return false
 }
+
+func TestOOBE_IncrementalMergeVsForceReset_AndDryRunPreview(t *testing.T) {
+	homeDir, stateDir, localAppData, workspaceDir := setupIsolatedOOBEEnv(t)
+
+	cursorPath := filepath.Join(homeDir, ".cursor", "mcp.json")
+	writeTestFile(t, cursorPath, []byte(`{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "`+filepath.ToSlash(workspaceDir)+`"]
+    }
+  }
+}
+`))
+
+	binPath := testAbsBinaryPath(t)
+	opts := SetupOptions{
+		HomeDir:       homeDir,
+		StateDir:      stateDir,
+		LocalAppData:  localAppData,
+		WorkspaceRoot: workspaceDir,
+		BinaryPath:    binPath,
+		SkipDaemon:    true,
+		SkipProbe:     true,
+		IncludeDiff:   true,
+	}
+
+	// 1. Initial Apply creates managed.yaml
+	res1, err := Apply(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Apply 1: %v", err)
+	}
+	if !res1.OK || !res1.Changed {
+		t.Fatalf("unexpected Apply 1: %+v", res1)
+	}
+
+	managedPath := filepath.Join(stateDir, "managed.yaml")
+	origManaged, err := os.ReadFile(managedPath)
+	if err != nil {
+		t.Fatalf("read managed.yaml: %v", err)
+	}
+
+	// Add hand-written comment + custom cel_condition on filesystem
+	customized := strings.Replace(
+		string(origManaged),
+		"  filesystem:\n",
+		"  # 人工定制规则注释\n  filesystem:\n",
+		1,
+	)
+	customized = strings.Replace(
+		customized,
+		"    allow_tools: []\n",
+		"    allow_tools:\n      - name: \"write_file\"\n        risk_level: \"high\"\n        require_hitl: true\n        cel_condition: \"!args.path.contains('custom_blocked')\"\n",
+		1,
+	)
+	writeTestFile(t, managedPath, []byte(customized))
+
+	// Add a new project + new git server in another client config
+	proj2 := filepath.Join(t.TempDir(), "second-project")
+	if err := os.MkdirAll(proj2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(homeDir, ".claude.json"), []byte(`{
+  "mcpServers": {
+    "git": {
+      "command": "uvx",
+      "args": ["mcp-server-git", "--repository", "`+filepath.ToSlash(proj2)+`"]
+    }
+  }
+}
+`))
+
+	// 2. DryRun preview reflects incremental merge + backup plan without touching disk
+	dryOpts := opts
+	dryOpts.DryRun = true
+	dryRes, err := Apply(context.Background(), dryOpts)
+	if err != nil {
+		t.Fatalf("Apply(DryRun): %v", err)
+	}
+	if !dryRes.ManagedYAMLChanged || !strings.Contains(dryRes.ManagedYAMLDiff, "+  git:") {
+		t.Fatalf("expected DryRun ManagedYAMLDiff to include new git server, got changed=%v diff:\n%s", dryRes.ManagedYAMLChanged, dryRes.ManagedYAMLDiff)
+	}
+	if dryRes.BackupSnapshotDir == "" || len(dryRes.BackupPlan) == 0 {
+		t.Fatalf("expected DryRun BackupPlan to be populated, got dir=%q plan=%+v", dryRes.BackupSnapshotDir, dryRes.BackupPlan)
+	}
+	foundManagedSnapshot := false
+	for _, bp := range dryRes.BackupPlan {
+		if bp.FilePath == managedPath && bp.Action == "snapshot_before_modify" {
+			foundManagedSnapshot = true
+		}
+	}
+	if !foundManagedSnapshot {
+		t.Fatalf("expected managed.yaml snapshot_before_modify in BackupPlan, got %+v", dryRes.BackupPlan)
+	}
+
+	// 3. Re-run Apply with ForceReset: false -> preserves hand-written comment and cel_condition while merging git & proj2
+	res2, err := Apply(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Apply 2 (incremental merge): %v", err)
+	}
+	if !res2.OK || !res2.Changed {
+		t.Fatalf("expected Apply 2 incremental merge to commit changes, got %+v", res2)
+	}
+	mergedData, _ := os.ReadFile(managedPath)
+	mergedStr := string(mergedData)
+	if !strings.Contains(mergedStr, "# 人工定制规则注释") || !strings.Contains(mergedStr, "!args.path.contains('custom_blocked')") {
+		t.Fatalf("incremental merge lost hand-written comment or cel_condition:\n%s", mergedStr)
+	}
+	mergedCfg, err := config.Load(managedPath)
+	if err != nil {
+		t.Fatalf("config.Load after incremental merge: %v", err)
+	}
+	if _, ok := mergedCfg.Servers["git"]; !ok {
+		t.Fatal("expected newly discovered git server in merged managed.yaml")
+	}
+
+	// 4. Re-run Apply with ForceReset: true -> rebuilds managed.yaml from scratch
+	resetOpts := opts
+	resetOpts.ForceReset = true
+	res3, err := Apply(context.Background(), resetOpts)
+	if err != nil {
+		t.Fatalf("Apply 3 (ForceReset): %v", err)
+	}
+	if !res3.OK || !res3.Changed {
+		t.Fatalf("expected ForceReset to rewrite managed.yaml, got %+v", res3)
+	}
+	resetData, _ := os.ReadFile(managedPath)
+	if strings.Contains(string(resetData), "# 人工定制规则注释") || strings.Contains(string(resetData), "custom_blocked") {
+		t.Fatalf("ForceReset should have rebuilt managed.yaml cleanly:\n%s", resetData)
+	}
+}
+
+func TestOOBE_WrapRemote_DefaultWarningVsRewriteAndDisableUnwrap(t *testing.T) {
+	homeDir, stateDir, localAppData, workspaceDir := setupIsolatedOOBEEnv(t)
+
+	antigravityPath := filepath.Join(homeDir, ".gemini", "antigravity", "mcp_config.json")
+	origRemote := []byte(`{
+  // Remote server comment
+  "mcpServers": {
+    "remote_docs": {
+      "serverUrl": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "${env:DOCS_TOKEN}"
+      }
+    }
+  }
+}
+`)
+	writeTestFile(t, antigravityPath, origRemote)
+
+	// Custom daemon port in existing managed.yaml to verify port resolution
+	managedPath := filepath.Join(stateDir, "managed.yaml")
+	writeTestFile(t, managedPath, []byte(`version: 1
+daemon:
+  listen: "127.0.0.1:9797"
+security:
+  profile: "guarded"
+  default_action: "allow"
+  allowed_workspace_roots:
+    - "`+filepath.ToSlash(workspaceDir)+`"
+servers:
+  remote_docs:
+    transport: "streamable-http"
+    upstream_url: "https://mcp.example.com/mcp"
+`))
+
+	// 1. Default WrapRemote=false leaves remote URL untouched and emits REMOTE_SERVER_UNWRAPPED warning
+	defaultRes, err := Apply(context.Background(), SetupOptions{
+		HomeDir:       homeDir,
+		StateDir:      stateDir,
+		LocalAppData:  localAppData,
+		WorkspaceRoot: workspaceDir,
+		Clients:       []string{"antigravity"},
+		DryRun:        true,
+		IncludeDiff:   true,
+		SkipDaemon:    true,
+		SkipProbe:     true,
+	})
+	if err != nil {
+		t.Fatalf("Apply(WrapRemote=false): %v", err)
+	}
+	if !slices.Contains(defaultRes.UnwrappedRemoteServers, "remote_docs") {
+		t.Fatalf("expected remote_docs in UnwrappedRemoteServers, got %+v", defaultRes.UnwrappedRemoteServers)
+	}
+	hasRemoteWarn := false
+	for _, w := range defaultRes.Warnings {
+		if w.Code == "REMOTE_SERVER_UNWRAPPED" && strings.Contains(w.Message, "--wrap-remote") {
+			hasRemoteWarn = true
+			break
+		}
+	}
+	if !hasRemoteWarn {
+		t.Fatalf("expected REMOTE_SERVER_UNWRAPPED warning mentioning --wrap-remote, got %+v", defaultRes.Warnings)
+	}
+	if afterDefault, _ := os.ReadFile(antigravityPath); !bytes.Equal(afterDefault, origRemote) {
+		t.Fatal("default setup must not mutate remote server URL")
+	}
+
+	// 2. WrapRemote=true rewrites serverUrl to http://127.0.0.1:9797/mcp/remote_docs and preserves headers, comments, and managed.yaml upstream_url
+	wrapRes, err := Apply(context.Background(), SetupOptions{
+		HomeDir:       homeDir,
+		StateDir:      stateDir,
+		LocalAppData:  localAppData,
+		WorkspaceRoot: workspaceDir,
+		Clients:       []string{"antigravity"},
+		WrapRemote:    true,
+		IncludeDiff:   true,
+		SkipDaemon:    true,
+		SkipProbe:     true,
+	})
+	if err != nil {
+		t.Fatalf("Apply(WrapRemote=true): %v", err)
+	}
+	if !wrapRes.OK || !wrapRes.Changed {
+		t.Fatalf("expected WrapRemote apply to change config, got %+v", wrapRes)
+	}
+	wrappedData, _ := os.ReadFile(antigravityPath)
+	wrappedStr := string(wrappedData)
+	if !strings.Contains(wrappedStr, "http://127.0.0.1:9797/mcp/remote_docs") ||
+		!strings.Contains(wrappedStr, "// Remote server comment") ||
+		!strings.Contains(wrappedStr, "${env:DOCS_TOKEN}") {
+		t.Fatalf("unexpected wrapped remote config:\n%s", wrappedStr)
+	}
+
+	cfg, err := config.Load(managedPath)
+	if err != nil {
+		t.Fatalf("config.Load(managed.yaml): %v", err)
+	}
+	if cfg.Servers["remote_docs"].UpstreamURL != "https://mcp.example.com/mcp" {
+		t.Fatalf("expected managed.yaml to preserve upstream_url, got %q", cfg.Servers["remote_docs"].UpstreamURL)
+	}
+
+	// 3. Disable deterministically restores upstream_url from managed.yaml
+	disRes, err := Disable(context.Background(), SetupOptions{
+		HomeDir:       homeDir,
+		StateDir:      stateDir,
+		LocalAppData:  localAppData,
+		WorkspaceRoot: workspaceDir,
+		Clients:       []string{"antigravity"},
+		WrapRemote:    true,
+	})
+	if err != nil {
+		t.Fatalf("Disable(WrapRemote): %v", err)
+	}
+	if !disRes.Changed {
+		t.Fatalf("expected Disable to restore wrapped remote URL, got %+v", disRes)
+	}
+	restoredData, _ := os.ReadFile(antigravityPath)
+	if !bytes.Equal(restoredData, origRemote) {
+		t.Fatalf("expected byte-for-byte restoration of remote config:\ngot:\n%s\nwant:\n%s", restoredData, origRemote)
+	}
+}
+
+func TestOOBE_Hooks_JSONCSpanPreservesCommentsIndentAndOrder(t *testing.T) {
+	dir := t.TempDir()
+	claudePath := filepath.Join(dir, "settings.json")
+
+	origClaudeJSONC := []byte(`{
+    // 顶部行注释
+    "z_last_key": true,
+    /* 块级主题注释 */
+    "theme": "dark",
+    "hooks": {
+        // 保留用户自定义 PreToolUse 钩子
+        "PreToolUse": [
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "/usr/local/bin/user-bash.sh"
+                    }
+                ]
+            },
+        ],
+    },
+    "a_first_key": "keep-order",
+}
+`)
+
+	plan, err := PlanClaudeHookMerge(claudePath, origClaudeJSONC, true, HookMergeOptions{
+		BinaryPath: "/opt/wardcage/bin/wardcage",
+		ConfigPath: "/tmp/managed.yaml",
+		Profile:    "guarded",
+	})
+	if err != nil {
+		t.Fatalf("PlanClaudeHookMerge(JSONC): %v", err)
+	}
+	if !plan.Changed {
+		t.Fatal("expected JSONC Claude hook merge to succeed")
+	}
+	out := string(plan.UpdatedBytes)
+	for _, want := range []string{
+		"// 顶部行注释",
+		"/* 块级主题注释 */",
+		"// 保留用户自定义 PreToolUse 钩子",
+		`    "z_last_key": true,`,
+		`    "a_first_key": "keep-order"`,
+		"/usr/local/bin/user-bash.sh",
+		"PostToolUse",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("Claude JSONC span patch lost %q:\n%s", want, out)
+		}
+	}
+	if strings.Index(out, `"z_last_key"`) > strings.Index(out, `"theme"`) ||
+		strings.Index(out, `"theme"`) > strings.Index(out, `"hooks"`) ||
+		strings.Index(out, `"hooks"`) > strings.Index(out, `"a_first_key"`) {
+		t.Fatalf("Claude JSONC key order was not preserved:\n%s", out)
+	}
+
+	// Remove preserves comments, order, and user hook
+	rem, err := PlanClaudeHookRemove(claudePath, plan.UpdatedBytes, true)
+	if err != nil {
+		t.Fatalf("PlanClaudeHookRemove(JSONC): %v", err)
+	}
+	if !rem.Changed {
+		t.Fatal("expected Claude JSONC hook remove to report Changed=true")
+	}
+	remOut := string(rem.UpdatedBytes)
+	if strings.Contains(remOut, "wardcage") ||
+		!strings.Contains(remOut, "// 顶部行注释") ||
+		!strings.Contains(remOut, "/* 块级主题注释 */") ||
+		!strings.Contains(remOut, "/usr/local/bin/user-bash.sh") {
+		t.Fatalf("Claude JSONC remove unexpected output:\n%s", remOut)
+	}
+
+	// Cursor JSONC span patch + remove
+	cursorPath := filepath.Join(dir, "hooks.json")
+	origCursorJSONC := []byte(`{
+    // Cursor 注释
+    "version": 1,
+    "custom": "value",
+    "hooks": {
+        /* 保留 shell hook */
+        "beforeShellExecution": [
+            {
+                "command": "echo safe"
+            }
+        ],
+    },
+}
+`)
+	cPlan, err := PlanCursorHookMerge(cursorPath, origCursorJSONC, true, HookMergeOptions{
+		BinaryPath: "/opt/wardcage/bin/wardcage",
+		ConfigPath: "/tmp/managed.yaml",
+		Profile:    "guarded",
+	})
+	if err != nil {
+		t.Fatalf("PlanCursorHookMerge(JSONC): %v", err)
+	}
+	if !cPlan.Changed {
+		t.Fatal("expected Cursor JSONC hook merge to succeed")
+	}
+	cOut := string(cPlan.UpdatedBytes)
+	for _, want := range []string{"// Cursor 注释", "/* 保留 shell hook */", `"custom": "value"`, "beforeMCPExecution", "afterMCPExecution"} {
+		if !strings.Contains(cOut, want) {
+			t.Fatalf("Cursor JSONC span patch lost %q:\n%s", want, cOut)
+		}
+	}
+
+	cRem, err := PlanCursorHookRemove(cursorPath, cPlan.UpdatedBytes, true)
+	if err != nil {
+		t.Fatalf("PlanCursorHookRemove(JSONC): %v", err)
+	}
+	if !cRem.Changed {
+		t.Fatal("expected Cursor JSONC hook remove Changed=true")
+	}
+	cRemOut := string(cRem.UpdatedBytes)
+	if strings.Contains(cRemOut, "wardcage") || !strings.Contains(cRemOut, "// Cursor 注释") || !strings.Contains(cRemOut, "echo safe") {
+		t.Fatalf("Cursor JSONC remove unexpected output:\n%s", cRemOut)
+	}
+}
+
+func TestOOBE_Probe_DynamicLauncher15sTieredTimeout(t *testing.T) {
+	// 1. Verify launcher detection across Unix, Windows .cmd/.exe, and regular binaries
+	for _, dyn := range []string{
+		"npx", "uvx", "bunx", "pnpx",
+		"/usr/local/bin/npx", "/home/dev/.local/bin/uvx",
+		`C:\Program Files\nodejs\npx.cmd`, `C:\Users\dev\.cargo\bin\uvx.exe`,
+		"PNPX.CMD", "bunx.bat",
+	} {
+		if !IsDynamicPackageLauncher(dyn) {
+			t.Fatalf("expected IsDynamicPackageLauncher(%q) = true", dyn)
+		}
+		if got := EffectiveProbeTimeout(dyn, 0); got != 15*time.Second {
+			t.Fatalf("EffectiveProbeTimeout(%q, 0) = %v, want 15s", dyn, got)
+		}
+		if got := EffectiveProbeTimeout(dyn, 20*time.Second); got != 20*time.Second {
+			t.Fatalf("EffectiveProbeTimeout(%q, 20s) = %v, want 20s", dyn, got)
+		}
+	}
+
+	for _, regular := range []string{"node", "python3", "/usr/local/bin/my-mcp", `C:\tools\server.exe`, ""} {
+		if IsDynamicPackageLauncher(regular) {
+			t.Fatalf("expected IsDynamicPackageLauncher(%q) = false", regular)
+		}
+		if got := EffectiveProbeTimeout(regular, 0); got != DefaultProbeTimeout {
+			t.Fatalf("EffectiveProbeTimeout(%q, 0) = %v, want %v", regular, got, DefaultProbeTimeout)
+		}
+	}
+
+	// 2. Verify ProbeSTDIOServer applies 15s default for dynamic launcher when timeout=0 and emits cold-start hint on timeout
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	binDir := t.TempDir()
+	var dynCmd string
+	var dynArgs []string
+	if runtime.GOOS == "windows" {
+		dynCmd = filepath.Join(binDir, "npx.cmd")
+		batBody := "@echo off\r\n\"" + exe + "\" -test.run=^TestProbeHelperProcess$\r\n"
+		if err := os.WriteFile(dynCmd, []byte(batBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		dynCmd = filepath.Join(binDir, "npx")
+		if err := os.Symlink(exe, dynCmd); err != nil {
+			t.Fatal(err)
+		}
+		dynArgs = []string{"-test.run=^TestProbeHelperProcess$"}
+	}
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	res := ProbeSTDIOServer(
+		shortCtx,
+		"fs",
+		dynCmd,
+		dynArgs,
+		[]string{"GO_WANT_PROBE_HELPER=1", "PROBE_MODE=hang"},
+		0, // 未显式指定 --probe-timeout，应默认赋予 15s
+	)
+	if res.OK {
+		t.Fatalf("expected hanging dynamic launcher probe to fail on context timeout, got %+v", res)
+	}
+	if !strings.Contains(res.Error, "15s") || !strings.Contains(res.Error, "--probe-timeout 20s") {
+		t.Fatalf("expected cold-start timeout hint with 15s budget and --probe-timeout 20s suggestion, got: %s", res.Error)
+	}
+}
+
+func TestOOBE_Hooks_SingleLineNonEmptyHooksObjPreservesJSONCComments(t *testing.T) {
+	dir := t.TempDir()
+	claudePath := filepath.Join(dir, "settings.json")
+
+	// BUG-02 回归：单行非空 `"hooks": {"Notification": []}` 且含 // 与 /* */ 注释
+	orig := []byte(`{
+    // 顶部保留注释
+    "theme": "dark",
+    /* 单行 hooks 对象注释 */
+    "hooks": {"Notification": []}
+}
+`)
+	plan, err := PlanClaudeHookMerge(claudePath, orig, true, HookMergeOptions{
+		BinaryPath: "/opt/wardcage/bin/wardcage",
+		ConfigPath: "/tmp/managed.yaml",
+		Profile:    "guarded",
+	})
+	if err != nil {
+		t.Fatalf("PlanClaudeHookMerge(single-line hooks): %v", err)
+	}
+	if !plan.Changed {
+		t.Fatal("expected merge to modify single-line hooks object")
+	}
+	out := string(plan.UpdatedBytes)
+	for _, want := range []string{
+		"// 顶部保留注释",
+		"/* 单行 hooks 对象注释 */",
+		`"Notification": []`,
+		"PreToolUse",
+		"PostToolUse",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("single-line hooks merge lost %q:\n%s", want, out)
+		}
+	}
+	if !hasClaudeWardCageHooks(plan.UpdatedBytes) {
+		t.Fatalf("expected valid Claude WardCage hooks after merge:\n%s", out)
+	}
+
+	// 卸载应同样保留注释与 Notification
+	rem, err := PlanClaudeHookRemove(claudePath, plan.UpdatedBytes, true)
+	if err != nil {
+		t.Fatalf("PlanClaudeHookRemove(single-line hooks): %v", err)
+	}
+	if !rem.Changed {
+		t.Fatal("expected remove to report Changed=true")
+	}
+	remOut := string(rem.UpdatedBytes)
+	if strings.Contains(remOut, "wardcage") ||
+		!strings.Contains(remOut, "// 顶部保留注释") ||
+		!strings.Contains(remOut, "/* 单行 hooks 对象注释 */") ||
+		!strings.Contains(remOut, `"Notification": []`) {
+		t.Fatalf("single-line hooks remove unexpected output:\n%s", remOut)
+	}
+
+	// 同行闭合大括号的跨行非空 hooks 对象（`"hooks": {\n  "Notification": [] }`）
+	sameLineClose := []byte(`{
+    // 同行闭合大括号注释
+    "hooks": {
+        "Notification": [] }
+}
+`)
+	plan2, err := PlanClaudeHookMerge(claudePath, sameLineClose, true, HookMergeOptions{
+		BinaryPath: "/opt/wardcage/bin/wardcage",
+		ConfigPath: "/tmp/managed.yaml",
+		Profile:    "guarded",
+	})
+	if err != nil {
+		t.Fatalf("PlanClaudeHookMerge(same-line close): %v", err)
+	}
+	if !plan2.Changed || !hasClaudeWardCageHooks(plan2.UpdatedBytes) || !strings.Contains(string(plan2.UpdatedBytes), "// 同行闭合大括号注释") {
+		t.Fatalf("same-line close merge failed:\n%s", string(plan2.UpdatedBytes))
+	}
+
+	// Cursor 单行非空 hooks 对象 + JSONC 注释
+	cursorPath := filepath.Join(dir, "hooks.json")
+	cursorSingle := []byte(`{
+    // Cursor 单行 hooks 注释
+    "version": 1,
+    "hooks": {"beforeShellExecution": []}
+}
+`)
+	cPlan, err := PlanCursorHookMerge(cursorPath, cursorSingle, true, HookMergeOptions{
+		BinaryPath: "/opt/wardcage/bin/wardcage",
+		ConfigPath: "/tmp/managed.yaml",
+		Profile:    "guarded",
+	})
+	if err != nil {
+		t.Fatalf("PlanCursorHookMerge(single-line hooks): %v", err)
+	}
+	cOut := string(cPlan.UpdatedBytes)
+	if !cPlan.Changed || !hasCursorWardCageHooks(cPlan.UpdatedBytes) ||
+		!strings.Contains(cOut, "// Cursor 单行 hooks 注释") ||
+		!strings.Contains(cOut, `"beforeShellExecution": []`) {
+		t.Fatalf("Cursor single-line hooks merge failed:\n%s", cOut)
+	}
+}
