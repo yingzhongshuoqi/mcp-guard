@@ -35,9 +35,12 @@ CREATE TABLE IF NOT EXISTS audit_chain_meta (
 );`
 
 const (
-	auditSelectColumns = `seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
+	auditSelectColumns15 = `seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
 		args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
 		prev_hash, entry_hash`
+	auditSelectColumns = `seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
+		args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
+		prev_hash, entry_hash, reason_code, detail`
 	auditSelectAllOrderBySeqSQL = `SELECT ` + auditSelectColumns + ` FROM audit_ledger ORDER BY seq ASC`
 
 	defaultAuditQueryLimit = 50
@@ -90,7 +93,40 @@ type rotateAuditRequest struct {
 	done     chan rotateAuditResult
 }
 
+func auditSelectColumnsForDB(ctx context.Context, db *sql.DB) (string, bool, error) {
+	has17Cols, err := auditLedgerHasReasonColumns(ctx, db)
+	if err != nil {
+		return "", false, err
+	}
+	if has17Cols {
+		return auditSelectColumns, true, nil
+	}
+	return auditSelectColumns15, false, nil
+}
+
+func auditSelectAllSQLForDB(ctx context.Context, db *sql.DB) (string, bool, error) {
+	cols, has17Cols, err := auditSelectColumnsForDB(ctx, db)
+	if err != nil {
+		return "", false, err
+	}
+	return `SELECT ` + cols + ` FROM audit_ledger ORDER BY seq ASC`, has17Cols, nil
+}
+
 func scanAuditRecord(rows *sql.Rows, rec *AuditRecord) error {
+	return scanAuditRecordWithCols(rows, rec, true)
+}
+
+func scanAuditRecordWithCols(rows *sql.Rows, rec *AuditRecord, has17Cols bool) error {
+	if has17Cols {
+		return rows.Scan(
+			&rec.Seq, &rec.TimestampUTC, &rec.TraceID, &rec.SpanID, &rec.SessionID,
+			&rec.ServerID, &rec.ToolName, &rec.ArgsSHA256, &rec.Decision,
+			&rec.ErrorCode, &rec.RiskLevel, &rec.TaintFlags, &rec.LatencyUs,
+			&rec.PrevHash, &rec.EntryHash, &rec.ReasonCode, &rec.Detail,
+		)
+	}
+	rec.ReasonCode = ""
+	rec.Detail = ""
 	return rows.Scan(
 		&rec.Seq, &rec.TimestampUTC, &rec.TraceID, &rec.SpanID, &rec.SessionID,
 		&rec.ServerID, &rec.ToolName, &rec.ArgsSHA256, &rec.Decision,
@@ -398,7 +434,7 @@ func writeSealedSegmentFile(ctx context.Context, dir, segPath string, records []
 		var b strings.Builder
 		b.Grow(len(auditInsertPrefix) + len(chunk)*(len(auditInsertTuple)+2))
 		b.WriteString(auditInsertPrefix)
-		args := make([]any, 0, len(chunk)*15)
+		args := make([]any, 0, len(chunk)*17)
 		for i := range chunk {
 			if i > 0 {
 				b.WriteString(", ")
@@ -408,7 +444,7 @@ func writeSealedSegmentFile(ctx context.Context, dir, segPath string, records []
 			args = append(args,
 				r.Seq, r.TimestampUTC, r.TraceID, r.SpanID, r.SessionID, r.ServerID, r.ToolName,
 				r.ArgsSHA256, r.Decision, r.ErrorCode, r.RiskLevel, r.TaintFlags, r.LatencyUs,
-				r.PrevHash, r.EntryHash,
+				r.PrevHash, r.EntryHash, r.ReasonCode, r.Detail,
 			)
 		}
 
@@ -625,7 +661,11 @@ func queryAuditSource(ctx context.Context, db *sql.DB, whereSQL string, whereArg
 		return total, nil, nil
 	}
 
-	querySQL := `SELECT ` + auditSelectColumns + ` FROM audit_ledger` + whereSQL + ` ORDER BY seq ASC LIMIT ? OFFSET ?`
+	cols, has17Cols, err := auditSelectColumnsForDB(ctx, db)
+	if err != nil {
+		return 0, nil, err
+	}
+	querySQL := `SELECT ` + cols + ` FROM audit_ledger` + whereSQL + ` ORDER BY seq ASC LIMIT ? OFFSET ?`
 	queryArgs := make([]any, 0, len(whereArgs)+2)
 	queryArgs = append(queryArgs, whereArgs...)
 	queryArgs = append(queryArgs, limit, offset)
@@ -639,7 +679,7 @@ func queryAuditSource(ctx context.Context, db *sql.DB, whereSQL string, whereArg
 	out := make([]AuditRecord, 0)
 	for rows.Next() {
 		var rec AuditRecord
-		if err := scanAuditRecord(rows, &rec); err != nil {
+		if err := scanAuditRecordWithCols(rows, &rec, has17Cols); err != nil {
 			return 0, nil, err
 		}
 		out = append(out, rec)
@@ -761,6 +801,7 @@ func ExportAuditCSV(ctx context.Context, st *Store, w io.Writer, filter AuditQue
 		"seq", "timestamp_utc", "trace_id", "span_id", "session_id",
 		"server_id", "tool_name", "args_sha256", "decision", "error_code",
 		"risk_level", "taint_flags", "latency_us", "prev_hash", "entry_hash",
+		"reason_code", "detail",
 	}
 	if err := cw.Write(header); err != nil {
 		return fmt.Errorf("store: write audit CSV header: %w", err)
@@ -789,7 +830,11 @@ func ExportAuditCSV(ctx context.Context, st *Store, w io.Writer, filter AuditQue
 			}
 		}
 
-		querySQL := `SELECT ` + auditSelectColumns + ` FROM audit_ledger` + whereSQL + ` ORDER BY seq ASC`
+		cols, has17Cols, err := auditSelectColumnsForDB(ctx, db)
+		if err != nil {
+			return err
+		}
+		querySQL := `SELECT ` + cols + ` FROM audit_ledger` + whereSQL + ` ORDER BY seq ASC`
 		queryArgs := make([]any, 0, len(whereArgs)+2)
 		queryArgs = append(queryArgs, whereArgs...)
 
@@ -811,7 +856,7 @@ func ExportAuditCSV(ctx context.Context, st *Store, w io.Writer, filter AuditQue
 
 		for rows.Next() {
 			var rec AuditRecord
-			if err := scanAuditRecord(rows, &rec); err != nil {
+			if err := scanAuditRecordWithCols(rows, &rec, has17Cols); err != nil {
 				return err
 			}
 			row := []string{
@@ -830,6 +875,8 @@ func ExportAuditCSV(ctx context.Context, st *Store, w io.Writer, filter AuditQue
 				strconv.FormatInt(rec.LatencyUs, 10),
 				rec.PrevHash,
 				rec.EntryHash,
+				rec.ReasonCode,
+				rec.Detail,
 			}
 			if err := cw.Write(row); err != nil {
 				return err

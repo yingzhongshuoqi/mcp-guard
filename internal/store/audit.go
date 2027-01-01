@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -40,15 +41,16 @@ const (
 	asyncMaxBatch           = 64
 	auditInsertMaxChunkRows = 64
 	maxJSONLLineBytes       = 4 * 1024 * 1024
+	maxAuditDetailBytes     = 512
 )
 
 const (
 	auditInsertPrefix = `INSERT INTO audit_ledger (
 		seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
 		args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
-		prev_hash, entry_hash
+		prev_hash, entry_hash, reason_code, detail
 	) VALUES `
-	auditInsertTuple     = `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	auditInsertTuple     = `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	auditInsertSingleSQL = auditInsertPrefix + auditInsertTuple
 )
 
@@ -68,6 +70,8 @@ type AuditEntry struct {
 	RiskLevel    string
 	TaintFlags   uint32
 	LatencyUs    int64
+	ReasonCode   string
+	Detail       string
 }
 
 // AuditRecord is a persisted row in audit_ledger with its hash chain fields.
@@ -87,6 +91,8 @@ type AuditRecord struct {
 	LatencyUs    int64  `json:"latency_us"`
 	PrevHash     string `json:"prev_hash"`
 	EntryHash    string `json:"entry_hash"`
+	ReasonCode   string `json:"reason_code,omitempty"`
+	Detail       string `json:"detail,omitempty"`
 }
 
 // AuditVerifyResult summarizes an audit ledger export or integrity verification.
@@ -148,7 +154,20 @@ func IsAuditSyncRequired(entry AuditEntry, forceSync bool) bool {
 	return false
 }
 
+// truncateAuditDetail 将审计明细安全截断至 <= 512 字节且不破坏 UTF-8 字符边界。
+func truncateAuditDetail(s string) string {
+	if len(s) <= maxAuditDetailBytes {
+		return s
+	}
+	n := maxAuditDetailBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 // ComputeAuditEntryHash computes the SHA-256 hash chain entry using integer latency_us.
+// 当 ReasonCode 与 Detail 均为空时严格保持既有 13 字段 canonical 拼接；否则追加扩展字段。
 func ComputeAuditEntryHash(prevHash string, rec AuditRecord) string {
 	canonical := fmt.Sprintf(
 		"%d|%s|%s|%s|%s|%s|%s|%s|%s|%d|%s|%d|%d",
@@ -156,6 +175,9 @@ func ComputeAuditEntryHash(prevHash string, rec AuditRecord) string {
 		rec.SessionID, rec.ServerID, rec.ToolName, rec.ArgsSHA256,
 		rec.Decision, rec.ErrorCode, rec.RiskLevel, rec.TaintFlags, rec.LatencyUs,
 	)
+	if rec.ReasonCode != "" || rec.Detail != "" {
+		canonical += "|" + rec.ReasonCode + "|" + rec.Detail
+	}
 	sum := sha256.Sum256([]byte(prevHash + "|" + canonical))
 	return hex.EncodeToString(sum[:])
 }
@@ -293,6 +315,8 @@ func (w *AuditWriter) Record(ctx context.Context, entry AuditEntry, forceSync bo
 	if strings.TrimSpace(entry.TimestampUTC) == "" {
 		entry.TimestampUTC = time.Now().UTC().Format(time.RFC3339Nano)
 	}
+	entry.ReasonCode = strings.TrimSpace(entry.ReasonCode)
+	entry.Detail = truncateAuditDetail(entry.Detail)
 
 	isSync := IsAuditSyncRequired(entry, forceSync)
 
@@ -490,6 +514,8 @@ func (w *AuditWriter) flushAllPending() {
 			TaintFlags:   e.TaintFlags,
 			LatencyUs:    e.LatencyUs,
 			PrevHash:     curHash,
+			ReasonCode:   strings.TrimSpace(e.ReasonCode),
+			Detail:       truncateAuditDetail(e.Detail),
 		}
 		rec.EntryHash = ComputeAuditEntryHash(curHash, rec)
 		records[i] = rec
@@ -511,7 +537,7 @@ func (w *AuditWriter) flushAllPending() {
 				auditInsertSingleSQL,
 				r.Seq, r.TimestampUTC, r.TraceID, r.SpanID, r.SessionID, r.ServerID, r.ToolName,
 				r.ArgsSHA256, r.Decision, r.ErrorCode, r.RiskLevel, r.TaintFlags, r.LatencyUs,
-				r.PrevHash, r.EntryHash,
+				r.PrevHash, r.EntryHash, r.ReasonCode, r.Detail,
 			); err != nil {
 				return fmt.Errorf("store: insert audit seq=%d: %w", r.Seq, err)
 			}
@@ -528,7 +554,7 @@ func (w *AuditWriter) flushAllPending() {
 			var b strings.Builder
 			b.Grow(len(auditInsertPrefix) + len(chunk)*(len(auditInsertTuple)+2))
 			b.WriteString(auditInsertPrefix)
-			args := make([]any, 0, len(chunk)*15)
+			args := make([]any, 0, len(chunk)*17)
 			for i := range chunk {
 				if i > 0 {
 					b.WriteString(", ")
@@ -538,7 +564,7 @@ func (w *AuditWriter) flushAllPending() {
 				args = append(args,
 					r.Seq, r.TimestampUTC, r.TraceID, r.SpanID, r.SessionID, r.ServerID, r.ToolName,
 					r.ArgsSHA256, r.Decision, r.ErrorCode, r.RiskLevel, r.TaintFlags, r.LatencyUs,
-					r.PrevHash, r.EntryHash,
+					r.PrevHash, r.EntryHash, r.ReasonCode, r.Detail,
 				)
 			}
 
@@ -597,15 +623,10 @@ func ExportAuditJSONL(ctx context.Context, st *Store, w io.Writer) (AuditVerifyR
 	expectedSeq := int64(1)
 	expectedPrevHash := AuditGenesisHash
 
-	processRows := func(rows *sql.Rows) error {
+	processRows := func(rows *sql.Rows, has17Cols bool) error {
 		for rows.Next() {
 			var rec AuditRecord
-			if err := rows.Scan(
-				&rec.Seq, &rec.TimestampUTC, &rec.TraceID, &rec.SpanID, &rec.SessionID,
-				&rec.ServerID, &rec.ToolName, &rec.ArgsSHA256, &rec.Decision,
-				&rec.ErrorCode, &rec.RiskLevel, &rec.TaintFlags, &rec.LatencyUs,
-				&rec.PrevHash, &rec.EntryHash,
-			); err != nil {
+			if err := scanAuditRecordWithCols(rows, &rec, has17Cols); err != nil {
 				return fmt.Errorf("store: scan audit_ledger row: %w", err)
 			}
 
@@ -634,24 +655,32 @@ func ExportAuditJSONL(ctx context.Context, st *Store, w io.Writer) (AuditVerifyR
 
 	for _, seg := range segments {
 		if err := st.withSegmentReadOnly(ctx, seg, func(segDB *sql.DB) error {
-			rows, qerr := segDB.QueryContext(ctx, auditSelectAllOrderBySeqSQL)
+			selectSQL, has17Cols, serr := auditSelectAllSQLForDB(ctx, segDB)
+			if serr != nil {
+				return fmt.Errorf("store: inspect audit segment %d (%s) columns: %w", seg.SegmentID, seg.FilePath, serr)
+			}
+			rows, qerr := segDB.QueryContext(ctx, selectSQL)
 			if qerr != nil {
 				return fmt.Errorf("store: query audit segment %d (%s) for export: %w", seg.SegmentID, seg.FilePath, qerr)
 			}
 			defer func() { _ = rows.Close() }()
-			return processRows(rows)
+			return processRows(rows, has17Cols)
 		}); err != nil {
 			return AuditVerifyResult{}, err
 		}
 	}
 
-	rows, err := rdb.QueryContext(ctx, auditSelectAllOrderBySeqSQL)
+	selectSQL, has17Cols, err := auditSelectAllSQLForDB(ctx, rdb)
+	if err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: inspect audit_ledger columns for export: %w", err)
+	}
+	rows, err := rdb.QueryContext(ctx, selectSQL)
 	if err != nil {
 		return AuditVerifyResult{}, fmt.Errorf("store: query audit_ledger for export: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	if err := processRows(rows); err != nil {
+	if err := processRows(rows, has17Cols); err != nil {
 		return AuditVerifyResult{}, err
 	}
 
@@ -703,7 +732,14 @@ func VerifyAuditDB(ctx context.Context, st *Store) (AuditVerifyResult, error) {
 
 		var segCount int64
 		if err := st.withSegmentReadOnly(ctx, seg, func(segDB *sql.DB) error {
-			rows, qerr := segDB.QueryContext(ctx, auditSelectAllOrderBySeqSQL)
+			selectSQL, has17Cols, serr := auditSelectAllSQLForDB(ctx, segDB)
+			if serr != nil {
+				return &AuditVerifyError{
+					Seq:    expectedSeq,
+					Reason: fmt.Sprintf("inspect segment %d (%s) columns: %v", seg.SegmentID, seg.FilePath, serr),
+				}
+			}
+			rows, qerr := segDB.QueryContext(ctx, selectSQL)
 			if qerr != nil {
 				return &AuditVerifyError{
 					Seq:    expectedSeq,
@@ -714,7 +750,7 @@ func VerifyAuditDB(ctx context.Context, st *Store) (AuditVerifyResult, error) {
 
 			for rows.Next() {
 				var rec AuditRecord
-				if err := scanAuditRecord(rows, &rec); err != nil {
+				if err := scanAuditRecordWithCols(rows, &rec, has17Cols); err != nil {
 					return fmt.Errorf("store: scan audit segment %d row: %w", seg.SegmentID, err)
 				}
 				if err := verifyAuditChainStep(rec, expectedSeq, expectedPrevHash); err != nil {
@@ -755,7 +791,11 @@ func VerifyAuditDB(ctx context.Context, st *Store) (AuditVerifyResult, error) {
 		}
 	}
 
-	rows, err := rdb.QueryContext(ctx, auditSelectAllOrderBySeqSQL)
+	selectSQL, has17Cols, err := auditSelectAllSQLForDB(ctx, rdb)
+	if err != nil {
+		return AuditVerifyResult{}, fmt.Errorf("store: inspect audit_ledger columns for verify: %w", err)
+	}
+	rows, err := rdb.QueryContext(ctx, selectSQL)
 	if err != nil {
 		return AuditVerifyResult{}, fmt.Errorf("store: query audit_ledger for verify: %w", err)
 	}
@@ -763,7 +803,7 @@ func VerifyAuditDB(ctx context.Context, st *Store) (AuditVerifyResult, error) {
 
 	for rows.Next() {
 		var rec AuditRecord
-		if err := scanAuditRecord(rows, &rec); err != nil {
+		if err := scanAuditRecordWithCols(rows, &rec, has17Cols); err != nil {
 			return AuditVerifyResult{}, fmt.Errorf("store: scan audit_ledger row: %w", err)
 		}
 

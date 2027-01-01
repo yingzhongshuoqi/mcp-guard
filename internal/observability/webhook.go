@@ -30,6 +30,8 @@ const (
 	AlertEventPoisonDetected = "POISON_DETECTED"
 	// AlertEventSecretLeak is emitted when an outbound secret leak attempt is intercepted.
 	AlertEventSecretLeak = "SECRET_LEAK_ATTEMPT"
+	// AlertEventHITLRequired is emitted when an operation requires human-in-the-loop approval.
+	AlertEventHITLRequired = "HITL_REQUIRED"
 
 	// DefaultWebhookQueueCap is the bounded default capacity of the async webhook queue.
 	DefaultWebhookQueueCap = 256
@@ -407,7 +409,7 @@ func newWebhookHTTPClient(allowPrivate bool, timeout time.Duration, tlsCfgOpts *
 
 func isKnownAlertEvent(ev string) bool {
 	switch ev {
-	case AlertEventKillSwitch, AlertEventDriftBlocked, AlertEventPoisonDetected, AlertEventSecretLeak:
+	case AlertEventKillSwitch, AlertEventDriftBlocked, AlertEventPoisonDetected, AlertEventSecretLeak, AlertEventHITLRequired:
 		return true
 	default:
 		return false

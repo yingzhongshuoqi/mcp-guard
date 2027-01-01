@@ -495,7 +495,7 @@ func TestENG02_PreV040ReadOnlyCompatibilityWithoutSegmentsTables(t *testing.T) {
 			auditInsertSingleSQL,
 			rec.Seq, rec.TimestampUTC, rec.TraceID, rec.SpanID, rec.SessionID, rec.ServerID, rec.ToolName,
 			rec.ArgsSHA256, rec.Decision, rec.ErrorCode, rec.RiskLevel, rec.TaintFlags, rec.LatencyUs,
-			rec.PrevHash, rec.EntryHash,
+			rec.PrevHash, rec.EntryHash, rec.ReasonCode, rec.Detail,
 		); err != nil {
 			_ = rawDB.Close()
 			t.Fatalf("seed pre-v0.4.0 row %d: %v", i, err)
@@ -565,5 +565,200 @@ func TestENG02_PreV040ReadOnlyCompatibilityWithoutSegmentsTables(t *testing.T) {
 	}
 	if err := awEmpty.Close(ctx); err != nil {
 		t.Fatalf("Close empty pre-v0.4.0 AuditWriter: %v", err)
+	}
+}
+
+func TestENG02_MixedLegacy15ColSegmentAnd17ColSegmentCompat(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mixed_ledger.db")
+	seg1Name := "mixed_ledger.seg-1-4.db"
+	seg1Path := filepath.Join(dir, seg1Name)
+	ctx := context.Background()
+
+	// 1. 构造存量 15 列老段文件 (.seg-1-4.db)，使用 13 字段哈希链。
+	const legacy15ColDDL = `
+CREATE TABLE IF NOT EXISTS audit_ledger (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_utc TEXT NOT NULL,
+    trace_id      TEXT NOT NULL,
+    span_id       TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    server_id     TEXT NOT NULL,
+    tool_name     TEXT NOT NULL,
+    args_sha256   TEXT NOT NULL,
+    decision      TEXT NOT NULL CHECK (decision IN (
+                      'ALLOW', 'DENY', 'HITL_APPROVE', 'HITL_DENY',
+                      'KILL', 'TAINT_CLEARED', 'REDACTED',
+                      'CLASSIFIER_TIMEOUT', 'SECRET_LEAK_ATTEMPT'
+                  )),
+    error_code    INTEGER NOT NULL DEFAULT 0,
+    risk_level    TEXT NOT NULL,
+    taint_flags   INTEGER NOT NULL DEFAULT 0,
+    latency_us    INTEGER NOT NULL,
+    prev_hash     TEXT NOT NULL,
+    entry_hash    TEXT NOT NULL
+);`
+	const legacy15InsertSQL = `INSERT INTO audit_ledger (
+		seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
+		args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
+		prev_hash, entry_hash
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+	seg1DB, err := sql.Open("sqlite", seg1Path)
+	if err != nil {
+		t.Fatalf("open legacy seg1: %v", err)
+	}
+	if _, err := seg1DB.Exec("PRAGMA journal_mode = DELETE;" + legacy15ColDDL); err != nil {
+		_ = seg1DB.Close()
+		t.Fatalf("create legacy seg1 DDL: %v", err)
+	}
+	prevHash := AuditGenesisHash
+	for i := 1; i <= 4; i++ {
+		e := makeTestAuditEntry(i, DecisionAllow, "low")
+		rec := AuditRecord{
+			Seq:          int64(i),
+			TimestampUTC: e.TimestampUTC,
+			TraceID:      e.TraceID,
+			SpanID:       e.SpanID,
+			SessionID:    e.SessionID,
+			ServerID:     e.ServerID,
+			ToolName:     e.ToolName,
+			ArgsSHA256:   e.ArgsSHA256,
+			Decision:     e.Decision,
+			ErrorCode:    e.ErrorCode,
+			RiskLevel:    e.RiskLevel,
+			TaintFlags:   e.TaintFlags,
+			LatencyUs:    e.LatencyUs,
+			PrevHash:     prevHash,
+		}
+		rec.EntryHash = ComputeAuditEntryHash(prevHash, rec)
+		prevHash = rec.EntryHash
+		if _, err := seg1DB.Exec(
+			legacy15InsertSQL,
+			rec.Seq, rec.TimestampUTC, rec.TraceID, rec.SpanID, rec.SessionID, rec.ServerID, rec.ToolName,
+			rec.ArgsSHA256, rec.Decision, rec.ErrorCode, rec.RiskLevel, rec.TaintFlags, rec.LatencyUs,
+			rec.PrevHash, rec.EntryHash,
+		); err != nil {
+			_ = seg1DB.Close()
+			t.Fatalf("seed legacy seg1 row %d: %v", i, err)
+		}
+	}
+	_ = seg1DB.Close()
+
+	// 将老段文件设为只读 0444 验证只读段兼容。
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(seg1Path, 0o444); err != nil {
+			t.Fatalf("chmod seg1 0444: %v", err)
+		}
+		defer func() { _ = os.Chmod(seg1Path, 0o600) }()
+	}
+
+	// 2. 打开主库并注册老段元数据，随后写入 seq 5..12（含 ReasonCode/Detail）并轮转出 17 列新段。
+	st, err := Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("Open main db: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO audit_segments (file_path, start_seq, end_seq, head_prev_hash, tail_entry_hash, row_count, created_at_utc)
+		 VALUES (?, 1, 4, ?, ?, 4, '2026-12-29T14:00:00Z')`,
+		seg1Name, AuditGenesisHash, prevHash,
+	); err != nil {
+		t.Fatalf("register seg1: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO audit_chain_meta (id, last_seq, last_hash) VALUES (1, 4, ?)`,
+		prevHash,
+	); err != nil {
+		t.Fatalf("seed audit_chain_meta: %v", err)
+	}
+
+	aw, err := NewAuditWriter(st, 5)
+	if err != nil {
+		t.Fatalf("NewAuditWriter: %v", err)
+	}
+	for i := 5; i <= 12; i++ {
+		e := makeTestAuditEntry(i, DecisionDeny, "high")
+		e.ReasonCode = "RULE_TAINT_BLOCKED"
+		e.Detail = fmt.Sprintf("tainted call seq=%d", i)
+		if _, err := aw.Record(ctx, e, true); err != nil {
+			t.Fatalf("Record %d: %v", i, err)
+		}
+	}
+
+	// 保留 4 行活跃 (9..12)，轮转 5..8 到新 17 列段库 mixed_ledger.seg-5-8.db。
+	seg2, err := aw.Rotate(ctx, 4)
+	if err != nil {
+		t.Fatalf("Rotate seg2: %v", err)
+	}
+	if seg2 == nil || seg2.StartSeq != 5 || seg2.EndSeq != 8 || seg2.RowCount != 4 {
+		t.Fatalf("unexpected seg2: %+v", seg2)
+	}
+	if err := aw.Close(ctx); err != nil {
+		t.Fatalf("aw.Close: %v", err)
+	}
+
+	// 核验新段确实使用 17 列 DDL。
+	seg2DB, err := openSegmentReadOnly(ctx, filepath.Join(dir, seg2.FilePath))
+	if err != nil {
+		t.Fatalf("openSegmentReadOnly seg2: %v", err)
+	}
+	seg2Has17, err := auditLedgerHasReasonColumns(ctx, seg2DB)
+	_ = seg2DB.Close()
+	if err != nil || !seg2Has17 {
+		t.Fatalf("expected seg2 to have 17 columns, has17=%v err=%v", seg2Has17, err)
+	}
+
+	// 3. 混合（15 列老段 + 17 列新段 + 17 列活跃表）联合验真、查询、导出 JSONL/CSV。
+	verRes, err := VerifyAuditDB(ctx, st)
+	if err != nil || !verRes.Valid || verRes.Count != 12 || verRes.TailSeq != 12 {
+		t.Fatalf("VerifyAuditDB mixed: res=%+v err=%v", verRes, err)
+	}
+	roSt, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly mixed: %v", err)
+	}
+	roVer, err := VerifyAuditDB(ctx, roSt)
+	_ = roSt.Close()
+	if err != nil || !roVer.Valid || roVer.Count != 12 || roVer.TailHash != verRes.TailHash {
+		t.Fatalf("OpenReadOnly VerifyAuditDB mixed: res=%+v err=%v", roVer, err)
+	}
+
+	qRes, err := QueryAudit(ctx, st, AuditQueryFilter{Limit: 20})
+	if err != nil || qRes.Total != 12 || len(qRes.Records) != 12 {
+		t.Fatalf("QueryAudit mixed: res=%+v err=%v", qRes, err)
+	}
+	for i := 0; i < 4; i++ {
+		if qRes.Records[i].ReasonCode != "" || qRes.Records[i].Detail != "" {
+			t.Fatalf("legacy segment record %d should have empty ReasonCode/Detail, got %+v", i+1, qRes.Records[i])
+		}
+	}
+	for i := 4; i < 12; i++ {
+		if qRes.Records[i].ReasonCode != "RULE_TAINT_BLOCKED" || qRes.Records[i].Detail != fmt.Sprintf("tainted call seq=%d", i+1) {
+			t.Fatalf("new record %d missing ReasonCode/Detail: %+v", i+1, qRes.Records[i])
+		}
+	}
+
+	var jsonlBuf bytes.Buffer
+	expRes, err := ExportAuditJSONL(ctx, st, &jsonlBuf)
+	if err != nil || !expRes.Valid || expRes.Count != 12 || expRes.TailHash != verRes.TailHash {
+		t.Fatalf("ExportAuditJSONL mixed: res=%+v err=%v", expRes, err)
+	}
+	verJSONL, err := VerifyAuditJSONL(bytes.NewReader(jsonlBuf.Bytes()))
+	if err != nil || !verJSONL.Valid || verJSONL.Count != 12 || verJSONL.TailHash != verRes.TailHash {
+		t.Fatalf("VerifyAuditJSONL mixed: res=%+v err=%v", verJSONL, err)
+	}
+
+	var csvBuf bytes.Buffer
+	if err := ExportAuditCSV(ctx, st, &csvBuf, AuditQueryFilter{}); err != nil {
+		t.Fatalf("ExportAuditCSV mixed: %v", err)
+	}
+	csvRows, err := csv.NewReader(bytes.NewReader(csvBuf.Bytes())).ReadAll()
+	if err != nil || len(csvRows) != 13 || len(csvRows[0]) != 17 {
+		t.Fatalf("ExportAuditCSV mixed rows=%d err=%v", len(csvRows), err)
+	}
+	if csvRows[1][15] != "" || csvRows[6][15] != "RULE_TAINT_BLOCKED" {
+		t.Fatalf("unexpected mixed CSV reason_code values: row1=%q row6=%q", csvRows[1][15], csvRows[6][15])
 	}
 }

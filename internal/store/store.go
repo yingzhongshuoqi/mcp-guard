@@ -121,7 +121,9 @@ CREATE TABLE IF NOT EXISTS audit_ledger (
     taint_flags   INTEGER NOT NULL DEFAULT 0,
     latency_us    INTEGER NOT NULL,
     prev_hash     TEXT NOT NULL,
-    entry_hash    TEXT NOT NULL
+    entry_hash    TEXT NOT NULL,
+    reason_code   TEXT NOT NULL DEFAULT '',
+    detail        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_session_seq ON audit_ledger(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_ledger(timestamp_utc);`
@@ -192,6 +194,10 @@ func Open(dbPath string, synchronous string) (*Store, error) {
 	if _, err := db.Exec(auditLedgerDDL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create audit_ledger table: %w", err)
+	}
+	if err := migrateAuditLedgerTable(db); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	if _, err := db.Exec(auditSegmentsDDL); err != nil {
 		_ = db.Close()
@@ -866,6 +872,89 @@ func (s *Store) toolPinsHasPrevColumns(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("store: iterate tool_pins columns: %w", err)
 	}
 	return hasPrevHash && hasPrevSnap, nil
+}
+
+// migrateAuditLedgerTable 幂等补齐旧版 15 列 audit_ledger 缺失的 reason_code 与 detail 列。
+func migrateAuditLedgerTable(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(audit_ledger);")
+	if err != nil {
+		return fmt.Errorf("store: inspect audit_ledger schema: %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("store: scan audit_ledger column info: %w", err)
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("store: iterate audit_ledger column info: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("store: close audit_ledger column info: %w", err)
+	}
+
+	if !cols["reason_code"] {
+		if _, err := db.Exec(`ALTER TABLE audit_ledger ADD COLUMN reason_code TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("store: add reason_code column: %w", err)
+		}
+	}
+	if !cols["detail"] {
+		if _, err := db.Exec(`ALTER TABLE audit_ledger ADD COLUMN detail TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("store: add detail column: %w", err)
+		}
+	}
+	return nil
+}
+
+// auditLedgerHasReasonColumns 检测当前数据库连接中的 audit_ledger 是否已包含 17 列扩展字段。
+func auditLedgerHasReasonColumns(ctx context.Context, db *sql.DB) (bool, error) {
+	if db == nil {
+		return false, errors.New("store: nil db")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info(audit_ledger);")
+	if err != nil {
+		return false, fmt.Errorf("store: inspect audit_ledger columns: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var hasReasonCode, hasDetail bool
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return false, fmt.Errorf("store: scan audit_ledger column: %w", err)
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "reason_code":
+			hasReasonCode = true
+		case "detail":
+			hasDetail = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("store: iterate audit_ledger columns: %w", err)
+	}
+	return hasReasonCode && hasDetail, nil
 }
 
 func generateLeaseID() (string, error) {

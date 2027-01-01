@@ -3,6 +3,10 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func makeTestAuditEntry(idx int, decision, risk string) AuditEntry {
@@ -515,5 +520,336 @@ func TestAuditCloseDrainPendingEntries(t *testing.T) {
 	res, err := VerifyAuditDB(ctx, st)
 	if err != nil || !res.Valid || res.Count != count {
 		t.Fatalf("VerifyAuditDB after Close drain: res=%+v err=%v", res, err)
+	}
+}
+
+func TestAuditReasonCodeDetailTruncationAndHashChain(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 当 ReasonCode 与 Detail 均为空时，严格保持既有 13 字段 canonical 拼接。
+	recEmpty := AuditRecord{
+		Seq:          1,
+		TimestampUTC: "2026-12-29T14:00:00Z",
+		TraceID:      "tr1",
+		SpanID:       "sp1",
+		SessionID:    "sess1",
+		ServerID:     "fs",
+		ToolName:     "read_file",
+		ArgsSHA256:   "args1",
+		Decision:     DecisionAllow,
+		ErrorCode:    0,
+		RiskLevel:    "low",
+		TaintFlags:   0,
+		LatencyUs:    42,
+	}
+	canonical13 := "1|2026-12-29T14:00:00Z|tr1|sp1|sess1|fs|read_file|args1|ALLOW|0|low|0|42"
+	sum13 := sha256.Sum256([]byte(AuditGenesisHash + "|" + canonical13))
+	want13 := hex.EncodeToString(sum13[:])
+	if got := ComputeAuditEntryHash(AuditGenesisHash, recEmpty); got != want13 {
+		t.Fatalf("empty ReasonCode/Detail hash = %q, want 13-field %q", got, want13)
+	}
+
+	// 非空 ReasonCode/Detail 时追加 "|reason_code|detail"。
+	recExt := recEmpty
+	recExt.ReasonCode = "RULE_PATH_BOUNDARY"
+	recExt.Detail = "denied outside root"
+	sum15 := sha256.Sum256([]byte(AuditGenesisHash + "|" + canonical13 + "|RULE_PATH_BOUNDARY|denied outside root"))
+	want15 := hex.EncodeToString(sum15[:])
+	if got := ComputeAuditEntryHash(AuditGenesisHash, recExt); got != want15 {
+		t.Fatalf("extended ReasonCode/Detail hash = %q, want %q", got, want15)
+	}
+
+	// 2. 写入含 UTF-8 超长 Detail（>512 字节）与仅 Detail/仅 ReasonCode 的记录并验真。
+	dbPath := filepath.Join(t.TempDir(), "reason_detail.db")
+	st, err := Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	w, err := NewAuditWriter(st, 5)
+	if err != nil {
+		t.Fatalf("NewAuditWriter: %v", err)
+	}
+
+	longUTF8 := strings.Repeat("安全越界拦截明细", 40) // 8*3*40 = 960 bytes
+	entries := []AuditEntry{
+		makeTestAuditEntry(0, DecisionAllow, "low"),
+		{
+			TimestampUTC: "2026-12-29T14:00:01Z",
+			TraceID:      "tr2",
+			SpanID:       "sp2",
+			SessionID:    "sess-r",
+			ServerID:     "fs",
+			ToolName:     "write_file",
+			ArgsSHA256:   "args2",
+			Decision:     DecisionDeny,
+			ErrorCode:    -32013,
+			RiskLevel:    "high",
+			TaintFlags:   1,
+			LatencyUs:    150,
+			ReasonCode:   "RULE_PATH_BOUNDARY",
+			Detail:       "path /etc/passwd outside workspace",
+		},
+		{
+			TimestampUTC: "2026-12-29T14:00:02Z",
+			TraceID:      "tr3",
+			SpanID:       "sp3",
+			SessionID:    "sess-r",
+			ServerID:     "sh",
+			ToolName:     "run_cmd",
+			ArgsSHA256:   "args3",
+			Decision:     DecisionDeny,
+			ErrorCode:    -32014,
+			RiskLevel:    "critical",
+			TaintFlags:   2,
+			LatencyUs:    260,
+			ReasonCode:   "RULE_CLASSIFIER_DENY",
+			Detail:       longUTF8,
+		},
+		{
+			TimestampUTC: "2026-12-29T14:00:03Z",
+			TraceID:      "tr4",
+			SpanID:       "sp4",
+			SessionID:    "sess-r",
+			ServerID:     "fs",
+			ToolName:     "stat_file",
+			ArgsSHA256:   "args4",
+			Decision:     DecisionRedacted,
+			ErrorCode:    0,
+			RiskLevel:    "medium",
+			TaintFlags:   0,
+			LatencyUs:    88,
+			Detail:       "redacted token suffix",
+		},
+	}
+
+	written := make([]AuditRecord, 0, len(entries))
+	for i, e := range entries {
+		rec, rerr := w.Record(ctx, e, true)
+		if rerr != nil {
+			t.Fatalf("Record %d: %v", i, rerr)
+		}
+		written = append(written, rec)
+	}
+	if len(written[2].Detail) > maxAuditDetailBytes {
+		t.Fatalf("Detail length = %d, want <= %d", len(written[2].Detail), maxAuditDetailBytes)
+	}
+	if !utf8.ValidString(written[2].Detail) {
+		t.Fatalf("truncated Detail is not valid UTF-8: %q", written[2].Detail)
+	}
+	if err := w.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	verRes, err := VerifyAuditDB(ctx, st)
+	if err != nil || !verRes.Valid || verRes.Count != 4 {
+		t.Fatalf("VerifyAuditDB: res=%+v err=%v", verRes, err)
+	}
+
+	qRes, err := QueryAudit(ctx, st, AuditQueryFilter{Limit: 10})
+	if err != nil || qRes.Total != 4 || len(qRes.Records) != 4 {
+		t.Fatalf("QueryAudit: res=%+v err=%v", qRes, err)
+	}
+	if qRes.Records[1].ReasonCode != "RULE_PATH_BOUNDARY" || qRes.Records[1].Detail != "path /etc/passwd outside workspace" {
+		t.Fatalf("unexpected queried record[1]: %+v", qRes.Records[1])
+	}
+	if qRes.Records[2].Detail != written[2].Detail {
+		t.Fatalf("queried truncated Detail mismatch")
+	}
+
+	var jsonlBuf bytes.Buffer
+	expRes, err := ExportAuditJSONL(ctx, st, &jsonlBuf)
+	if err != nil || !expRes.Valid || expRes.Count != 4 {
+		t.Fatalf("ExportAuditJSONL: res=%+v err=%v", expRes, err)
+	}
+	verJSONL, err := VerifyAuditJSONL(bytes.NewReader(jsonlBuf.Bytes()))
+	if err != nil || !verJSONL.Valid || verJSONL.Count != 4 || verJSONL.TailHash != verRes.TailHash {
+		t.Fatalf("VerifyAuditJSONL: res=%+v err=%v", verJSONL, err)
+	}
+
+	var csvBuf bytes.Buffer
+	if err := ExportAuditCSV(ctx, st, &csvBuf, AuditQueryFilter{}); err != nil {
+		t.Fatalf("ExportAuditCSV: %v", err)
+	}
+	csvRows, err := csv.NewReader(bytes.NewReader(csvBuf.Bytes())).ReadAll()
+	if err != nil || len(csvRows) != 5 || len(csvRows[0]) != 17 || csvRows[2][15] != "RULE_PATH_BOUNDARY" {
+		t.Fatalf("unexpected CSV output: rows=%d err=%v", len(csvRows), err)
+	}
+
+	// JSONL 篡改 reason_code 应精确检出 seq=2。
+	lines := strings.Split(strings.TrimSpace(jsonlBuf.String()), "\n")
+	lines[1] = strings.Replace(lines[1], `"RULE_PATH_BOUNDARY"`, `"RULE_TAMPERED"`, 1)
+	if _, err := VerifyAuditJSONL(strings.NewReader(strings.Join(lines, "\n"))); err == nil {
+		t.Fatal("expected VerifyAuditJSONL to detect tampered reason_code")
+	} else {
+		var ve *AuditVerifyError
+		if !errors.As(err, &ve) || ve.Seq != 2 {
+			t.Fatalf("JSONL tamper reason_code err = %v, want seq=2", err)
+		}
+	}
+
+	// SQLite 篡改 detail 应精确检出 seq=2。
+	if _, err := st.db.Exec(`UPDATE audit_ledger SET detail = 'tampered' WHERE seq = 2`); err != nil {
+		t.Fatalf("tamper SQLite detail: %v", err)
+	}
+	if _, err := VerifyAuditDB(ctx, st); err == nil {
+		t.Fatal("expected VerifyAuditDB to detect tampered detail")
+	} else {
+		var ve *AuditVerifyError
+		if !errors.As(err, &ve) || ve.Seq != 2 {
+			t.Fatalf("SQLite tamper detail err = %v, want seq=2", err)
+		}
+	}
+}
+
+func TestAuditLegacy15ColDBMigrationAndVerify(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy_15col.db")
+	ctx := context.Background()
+
+	const legacy15ColDDL = `
+CREATE TABLE IF NOT EXISTS audit_ledger (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_utc TEXT NOT NULL,
+    trace_id      TEXT NOT NULL,
+    span_id       TEXT NOT NULL,
+    session_id    TEXT NOT NULL,
+    server_id     TEXT NOT NULL,
+    tool_name     TEXT NOT NULL,
+    args_sha256   TEXT NOT NULL,
+    decision      TEXT NOT NULL CHECK (decision IN (
+                      'ALLOW', 'DENY', 'HITL_APPROVE', 'HITL_DENY',
+                      'KILL', 'TAINT_CLEARED', 'REDACTED',
+                      'CLASSIFIER_TIMEOUT', 'SECRET_LEAK_ATTEMPT'
+                  )),
+    error_code    INTEGER NOT NULL DEFAULT 0,
+    risk_level    TEXT NOT NULL,
+    taint_flags   INTEGER NOT NULL DEFAULT 0,
+    latency_us    INTEGER NOT NULL,
+    prev_hash     TEXT NOT NULL,
+    entry_hash    TEXT NOT NULL
+);`
+	const legacy15InsertSQL = `INSERT INTO audit_ledger (
+		seq, timestamp_utc, trace_id, span_id, session_id, server_id, tool_name,
+		args_sha256, decision, error_code, risk_level, taint_flags, latency_us,
+		prev_hash, entry_hash
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	if _, err := rawDB.Exec("PRAGMA journal_mode = WAL;" + legacy15ColDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("init legacy 15-col table: %v", err)
+	}
+
+	prevHash := AuditGenesisHash
+	for i := 1; i <= 5; i++ {
+		e := makeTestAuditEntry(i, DecisionAllow, "low")
+		rec := AuditRecord{
+			Seq:          int64(i),
+			TimestampUTC: e.TimestampUTC,
+			TraceID:      e.TraceID,
+			SpanID:       e.SpanID,
+			SessionID:    e.SessionID,
+			ServerID:     e.ServerID,
+			ToolName:     e.ToolName,
+			ArgsSHA256:   e.ArgsSHA256,
+			Decision:     e.Decision,
+			ErrorCode:    e.ErrorCode,
+			RiskLevel:    e.RiskLevel,
+			TaintFlags:   e.TaintFlags,
+			LatencyUs:    e.LatencyUs,
+			PrevHash:     prevHash,
+		}
+		rec.EntryHash = ComputeAuditEntryHash(prevHash, rec)
+		prevHash = rec.EntryHash
+		if _, err := rawDB.Exec(
+			legacy15InsertSQL,
+			rec.Seq, rec.TimestampUTC, rec.TraceID, rec.SpanID, rec.SessionID, rec.ServerID, rec.ToolName,
+			rec.ArgsSHA256, rec.Decision, rec.ErrorCode, rec.RiskLevel, rec.TaintFlags, rec.LatencyUs,
+			rec.PrevHash, rec.EntryHash,
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy row %d: %v", i, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy rawDB: %v", err)
+	}
+
+	// 1. 未迁移的 15 列老库以 OpenReadOnly 打开时，查询/导出/验真必须直接兼容。
+	roLegacy, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly legacy: %v", err)
+	}
+	roVer, err := VerifyAuditDB(ctx, roLegacy)
+	if err != nil || !roVer.Valid || roVer.Count != 5 {
+		_ = roLegacy.Close()
+		t.Fatalf("VerifyAuditDB unmigrated 15-col: res=%+v err=%v", roVer, err)
+	}
+	roQuery, err := QueryAudit(ctx, roLegacy, AuditQueryFilter{Limit: 10})
+	if err != nil || roQuery.Total != 5 || len(roQuery.Records) != 5 {
+		_ = roLegacy.Close()
+		t.Fatalf("QueryAudit unmigrated 15-col: res=%+v err=%v", roQuery, err)
+	}
+	_ = roLegacy.Close()
+
+	// 2. 通过 Open() 打开应幂等迁移至 17 列，并能继续追加含 ReasonCode/Detail 的记录。
+	st, err := Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("Open migration: %v", err)
+	}
+	has17, err := auditLedgerHasReasonColumns(ctx, st.db)
+	if err != nil || !has17 {
+		_ = st.Close()
+		t.Fatalf("expected migrated 17 columns, has17=%v err=%v", has17, err)
+	}
+
+	w, err := NewAuditWriter(st, 5)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewAuditWriter after migration: %v", err)
+	}
+	for i := 6; i <= 8; i++ {
+		e := makeTestAuditEntry(i, DecisionDeny, "high")
+		e.ReasonCode = "RULE_UNMAPPED_TOOL"
+		e.Detail = fmt.Sprintf("migrated detail %d", i)
+		rec, rerr := w.Record(ctx, e, true)
+		if rerr != nil {
+			t.Fatalf("Record %d: %v", i, rerr)
+		}
+		if rec.Seq != int64(i) {
+			t.Fatalf("seq = %d, want %d", rec.Seq, i)
+		}
+	}
+	if err := w.Close(ctx); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close st: %v", err)
+	}
+
+	// 3. 再次 Open() 验证迁移幂等性及混合老/新行验真、导出、查询。
+	st2, err := Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("Open idempotent reopen: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	verRes, err := VerifyAuditDB(ctx, st2)
+	if err != nil || !verRes.Valid || verRes.Count != 8 || verRes.TailSeq != 8 {
+		t.Fatalf("VerifyAuditDB after migration: res=%+v err=%v", verRes, err)
+	}
+	var jsonlBuf bytes.Buffer
+	expRes, err := ExportAuditJSONL(ctx, st2, &jsonlBuf)
+	if err != nil || !expRes.Valid || expRes.Count != 8 {
+		t.Fatalf("ExportAuditJSONL after migration: res=%+v err=%v", expRes, err)
+	}
+	verJSONL, err := VerifyAuditJSONL(bytes.NewReader(jsonlBuf.Bytes()))
+	if err != nil || !verJSONL.Valid || verJSONL.Count != 8 || verJSONL.TailHash != verRes.TailHash {
+		t.Fatalf("VerifyAuditJSONL after migration: res=%+v err=%v", verJSONL, err)
 	}
 }

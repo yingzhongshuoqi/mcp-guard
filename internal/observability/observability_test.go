@@ -1087,3 +1087,73 @@ func writeTestClientCert(t *testing.T, dir string) (certPath, keyPath string, ce
 	}
 	return certPath, keyPath, parsed
 }
+
+func TestAlertDispatcher_HITLRequiredSubscription(t *testing.T) {
+	var mu sync.Mutex
+	var got []SecurityAlert
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var a SecurityAlert
+		if err := json.NewDecoder(r.Body).Decode(&a); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		got = append(got, a)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// 1. Default empty Events keeps only the 4 critical default events (ignores HITL_REQUIRED without error).
+	mDefault := NewMetrics()
+	dispDefault, err := NewAlertDispatcher(AlertDispatcherOptions{
+		Enabled:      true,
+		Endpoint:     srv.URL + "/alerts",
+		AllowPrivate: true,
+		Metrics:      mDefault,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertDispatcher default: %v", err)
+	}
+	if dispDefault.Enqueue(SecurityAlert{EventType: AlertEventHITLRequired, Severity: "high"}) {
+		t.Fatal("expected HITL_REQUIRED not to be subscribed by default when Events is empty")
+	}
+	_ = dispDefault.Close(context.Background())
+
+	// 2. Explicit Events containing HITL_REQUIRED delivers it cleanly.
+	mHITL := NewMetrics()
+	dispHITL, err := NewAlertDispatcher(AlertDispatcherOptions{
+		Enabled:      true,
+		Endpoint:     srv.URL + "/alerts",
+		Events:       []string{AlertEventHITLRequired},
+		AllowPrivate: true,
+		Metrics:      mHITL,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertDispatcher HITL_REQUIRED: %v", err)
+	}
+	if !dispHITL.Enqueue(SecurityAlert{
+		EventType: AlertEventHITLRequired,
+		Severity:  "high",
+		ServerID:  "fs",
+		SessionID: "sess-hitl",
+		ToolName:  "delete_file",
+		Decision:  "HITL_REQUIRED",
+		ErrorCode: -32014,
+		Reason:    "requires_approval",
+	}) {
+		t.Fatal("expected HITL_REQUIRED alert to enqueue when explicitly subscribed")
+	}
+	if err := dispHITL.Close(context.Background()); err != nil {
+		t.Fatalf("Close dispHITL: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 || got[0].EventType != AlertEventHITLRequired || got[0].ToolName != "delete_file" {
+		t.Fatalf("unexpected delivered HITL_REQUIRED alerts: %+v", got)
+	}
+	if snap := mHITL.Snapshot(); snap.WebhookAlertsSent != 1 || snap.WebhookAlertsErrors != 0 {
+		t.Fatalf("unexpected metrics: %+v", snap)
+	}
+}
