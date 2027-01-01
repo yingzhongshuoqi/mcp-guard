@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -861,5 +862,203 @@ func TestCanonicalizeJSON_SinglePassEdgeCases(t *testing.T) {
 		if string(got) != tc.want {
 			t.Fatalf("CanonicalizeJSON(%s) = %s, want %s", tc.in, got, tc.want)
 		}
+	}
+}
+
+type stubSSRFResolver struct {
+	addrs []netip.Addr
+	err   error
+}
+
+func (r stubSSRFResolver) LookupNetIP(_ context.Context, _, _ string) ([]netip.Addr, error) {
+	return r.addrs, r.err
+}
+
+func TestM1A_ProtocolErrorDataAndMarshalWithData(t *testing.T) {
+	data := &ProtocolErrorData{
+		RuleID:      "RULE_TAINT_BLOCKED",
+		ServerID:    "github",
+		ToolName:    "push_file",
+		TaintReason: "TAINT_UNTRUSTED_EXTERNAL",
+		Remediation: "Clear taint or request HITL approval",
+	}
+	pe := &ProtocolError{
+		Code:    ErrTaintFlowBlocked,
+		Message: "tainted flow <blocked> & denied",
+		Data:    data,
+	}
+	if pe.ErrorCode() != ErrTaintFlowBlocked {
+		t.Fatalf("ErrorCode() = %d, want %d", pe.ErrorCode(), ErrTaintFlowBlocked)
+	}
+
+	out, err := MarshalErrorResponseWithData(json.RawMessage(`"req-7"`), pe.Code, pe.Message, pe.Data)
+	if err != nil {
+		t.Fatalf("MarshalErrorResponseWithData failed: %v", err)
+	}
+	if bytes.Contains(out, []byte("\n")) {
+		t.Fatalf("expected single-line JSON, got %q", out)
+	}
+	if bytes.Contains(out, []byte(`\u003c`)) || !bytes.Contains(out, []byte("<blocked> & denied")) {
+		t.Fatalf("HTML escaping should be disabled, got %q", out)
+	}
+
+	var decoded struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      string `json:"id"`
+		Error   struct {
+			Code    int                `json:"code"`
+			Message string             `json:"message"`
+			Data    *ProtocolErrorData `json:"data"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(out, &decoded); err != nil {
+		t.Fatalf("Unmarshal failed: %v", err)
+	}
+	if decoded.Error.Data == nil || decoded.Error.Data.RuleID != "RULE_TAINT_BLOCKED" || decoded.Error.Data.ServerID != "github" {
+		t.Fatalf("unexpected decoded Error.Data: %+v", decoded.Error.Data)
+	}
+	if strings.Contains(string(out), `"field"`) {
+		t.Fatalf("expected empty Field omitted via omitempty, got %s", out)
+	}
+
+	// Typed nil *ProtocolErrorData should be omitted cleanly.
+	var nilData *ProtocolErrorData
+	outNil, err := MarshalErrorResponseWithData(nil, ErrPolicyDenied, "denied", nilData)
+	if err != nil {
+		t.Fatalf("MarshalErrorResponseWithData(nilData) failed: %v", err)
+	}
+	if strings.Contains(string(outNil), `"data"`) {
+		t.Fatalf("expected nil data omitted, got %s", outNil)
+	}
+}
+
+func TestM1A_SessionStateInitializingGuidance(t *testing.T) {
+	sm := NewSessionStateMachine()
+	if err := sm.OnInitializeRequest(); err != nil {
+		t.Fatalf("OnInitializeRequest failed: %v", err)
+	}
+
+	for _, method := range []string{"tools/call", "tools/list", "resources/read", "prompts/get"} {
+		err := sm.CheckRequestAllowed(method)
+		pe, ok := AsProtocolError(err)
+		if !ok || pe.Code != ErrPolicyDenied {
+			t.Fatalf("%s in INITIALIZING: got err=%v, want -32012", method, err)
+		}
+		if !strings.Contains(pe.Message, "notifications/initialized") || !strings.Contains(pe.Message, method) {
+			t.Fatalf("%s in INITIALIZING: message %q should guide client to send notifications/initialized", method, pe.Message)
+		}
+	}
+
+	// ping, notifications/cancelled, and notifications/initialized remain permitted in INITIALIZING.
+	for _, allowed := range []string{"ping", "notifications/cancelled", "notifications/initialized"} {
+		if err := sm.CheckRequestAllowed(allowed); err != nil {
+			t.Fatalf("%s should be allowed in INITIALIZING, got %v", allowed, err)
+		}
+	}
+}
+
+func TestM1A_SSRFOptionsCIDRHostAndCloudMetadata(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. AllowedCIDRs permits private IP and ::ffff: mapped IP, while blocking non-matching private IPs.
+	optsCIDR := SSRFOptions{
+		AllowedCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("10.20.0.0/16"),
+			netip.MustParsePrefix("127.0.0.1/32"),
+		},
+	}
+	for _, allowed := range []string{"10.20.1.5", "::ffff:10.20.1.5", "127.0.0.1", "::ffff:127.0.0.1"} {
+		if IsBlockedSSRFIPWithOptions(netip.MustParseAddr(allowed), optsCIDR) {
+			t.Fatalf("expected %s allowed by AllowedCIDRs", allowed)
+		}
+	}
+	for _, blocked := range []string{"10.21.0.1", "192.168.1.1", "169.254.169.254", "100.100.100.200", "fd00:ec2::254"} {
+		if !IsBlockedSSRFIPWithOptions(netip.MustParseAddr(blocked), optsCIDR) {
+			t.Fatalf("expected %s blocked under optsCIDR", blocked)
+		}
+	}
+
+	// 2. AllowPrivate == true still blocks cloud metadata ranges unless explicitly in AllowedCIDRs.
+	optsPrivate := SSRFOptions{AllowPrivate: true}
+	for _, allowed := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.1", "100.64.1.2", "::1"} {
+		if IsBlockedSSRFIPWithOptions(netip.MustParseAddr(allowed), optsPrivate) {
+			t.Fatalf("expected non-metadata private IP %s allowed with AllowPrivate=true", allowed)
+		}
+	}
+	for _, meta := range []string{
+		"169.254.169.254",
+		"169.254.0.1",
+		"::ffff:169.254.169.254",
+		"100.100.100.200",
+		"::ffff:100.100.100.200",
+		"fd00:ec2::254",
+		"64:ff9b::169.254.169.254",
+	} {
+		if !IsBlockedSSRFIPWithOptions(netip.MustParseAddr(meta), optsPrivate) {
+			t.Fatalf("expected cloud metadata IP %s blocked even when AllowPrivate=true", meta)
+		}
+	}
+	for _, metaURL := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://2852039166/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+	} {
+		if err := ValidateSSRFURLStaticWithOptions(metaURL, optsPrivate); !IsSSRFError(err) {
+			t.Fatalf("expected static SSRF block for metadata URL %q with AllowPrivate=true, got %v", metaURL, err)
+		}
+	}
+
+	// Explicit metadata CIDR in AllowedCIDRs permits that exact metadata endpoint.
+	optsExplicitMeta := SSRFOptions{
+		AllowPrivate: true,
+		AllowedCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("169.254.169.254/32"),
+			netip.MustParsePrefix("100.100.100.200/32"),
+			netip.MustParsePrefix("fd00:ec2::254/128"),
+		},
+	}
+	for _, meta := range []string{"169.254.169.254", "100.100.100.200", "fd00:ec2::254"} {
+		if IsBlockedSSRFIPWithOptions(netip.MustParseAddr(meta), optsExplicitMeta) {
+			t.Fatalf("expected explicit metadata CIDR to permit %s", meta)
+		}
+	}
+	if !IsBlockedSSRFIPWithOptions(netip.MustParseAddr("169.254.1.1"), optsExplicitMeta) {
+		t.Fatal("non-listed 169.254.1.1 must remain blocked")
+	}
+
+	// 3. AllowedHosts & DNS resolution via offline stubResolver.
+	optsHost := SSRFOptions{
+		AllowedHosts: []string{"mcp.internal", "localhost", "*.evil.internal"},
+	}
+	if err := ValidateSSRFURLStaticWithOptions("http://localhost:8080/mcp", optsHost); err != nil {
+		t.Fatalf("expected localhost allowed via AllowedHosts, got %v", err)
+	}
+	if err := ValidateSSRFURLStaticWithOptions("http://sub.evil.internal/mcp", optsHost); err != nil {
+		t.Fatalf("static host syntax check passed; DNS should fail or block if private")
+	}
+	addrs, err := ValidateSSRFURLWithOptions(ctx, "https://mcp.internal/v1", optsHost, stubSSRFResolver{
+		addrs: []netip.Addr{netip.MustParseAddr("10.1.2.3")},
+	})
+	if err != nil || len(addrs) != 1 || addrs[0] != netip.MustParseAddr("10.1.2.3") {
+		t.Fatalf("expected mcp.internal -> 10.1.2.3 allowed, got (%v, %v)", addrs, err)
+	}
+	// AllowedHost resolving to cloud metadata must still be blocked.
+	if _, err := ValidateSSRFURLWithOptions(ctx, "https://mcp.internal/v1", optsHost, stubSSRFResolver{
+		addrs: []netip.Addr{netip.MustParseAddr("169.254.169.254")},
+	}); !IsSSRFError(err) {
+		t.Fatalf("expected metadata DNS resolution blocked even for AllowedHost, got %v", err)
+	}
+	// Wildcard AllowedHosts entry must NOT match sub.evil.internal.
+	if _, err := ValidateSSRFURLWithOptions(ctx, "https://sub.evil.internal/v1", optsHost, stubSSRFResolver{
+		addrs: []netip.Addr{netip.MustParseAddr("10.1.2.3")},
+	}); !IsSSRFError(err) {
+		t.Fatalf("expected wildcard AllowedHosts entry ignored, got %v", err)
+	}
+	// AllowPrivate=true with explicit resolver still blocks cloud metadata DNS resolution.
+	if _, err := ValidateSSRFURLWithOptions(ctx, "https://rebind.example/v1", optsPrivate, stubSSRFResolver{
+		addrs: []netip.Addr{netip.MustParseAddr("100.100.100.200")},
+	}); !IsSSRFError(err) {
+		t.Fatalf("expected metadata DNS resolution blocked even with AllowPrivate=true, got %v", err)
 	}
 }

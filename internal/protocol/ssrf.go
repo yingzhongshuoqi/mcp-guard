@@ -12,13 +12,24 @@ import (
 )
 
 var (
-	prefixThisNetwork    = netip.MustParsePrefix("0.0.0.0/8")
-	prefixCGNAT          = netip.MustParsePrefix("100.64.0.0/10")
-	prefixIETFProtocol   = netip.MustParsePrefix("192.0.0.0/24")
-	prefixBenchmarking   = netip.MustParsePrefix("198.18.0.0/15")
-	prefixNAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
-	prefixNAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
+	prefixThisNetwork         = netip.MustParsePrefix("0.0.0.0/8")
+	prefixCGNAT               = netip.MustParsePrefix("100.64.0.0/10")
+	prefixIETFProtocol        = netip.MustParsePrefix("192.0.0.0/24")
+	prefixBenchmarking        = netip.MustParsePrefix("198.18.0.0/15")
+	prefixNAT64WellKnown      = netip.MustParsePrefix("64:ff9b::/96")
+	prefixNAT64Local          = netip.MustParsePrefix("64:ff9b:1::/48")
+	prefixMetadataLinkLocalV4 = netip.MustParsePrefix("169.254.0.0/16")
+	prefixMetadataAlibaba     = netip.MustParsePrefix("100.100.100.200/32")
+	prefixMetadataAWSEC2V6    = netip.MustParsePrefix("fd00:ec2::254/128")
 )
+
+// SSRFOptions configures fine-grained CIDR and hostname allowlisting on top of
+// baseline SSRF protections.
+type SSRFOptions struct {
+	AllowPrivate bool
+	AllowedCIDRs []netip.Prefix
+	AllowedHosts []string
+}
 
 // HostResolver resolves hostnames to IP addresses for SSRF validation.
 type HostResolver interface {
@@ -75,20 +86,52 @@ func IsSSRFError(err error) bool {
 	return false
 }
 
-// IsBlockedSSRFIP checks whether ip (after Unmap of IPv4-mapped IPv6 and
-// embedded IPv4 inspection for NAT64) falls into any restricted SSRF range:
-//   - invalid / unspecified / loopback / RFC 1918 & ULA private
-//   - link-local unicast / link-local multicast / multicast
-//   - 0.0.0.0/8 ("this network")
-//   - 100.64.0.0/10 (RFC 6598 CGNAT, incl. 100.100.100.200)
-//   - 192.0.0.0/24 (IETF protocol assignments)
-//   - 198.18.0.0/15 (Benchmarking)
-//   - 64:ff9b::/96 (NAT64 well-known) & 64:ff9b:1::/48 (NAT64 local-use)
-func IsBlockedSSRFIP(ip netip.Addr) bool {
-	a := ip.Unmap().WithZone("")
-	if !a.IsValid() {
-		return true
+func isCloudMetadataIP(a netip.Addr) bool {
+	if a.Is4() {
+		return prefixMetadataLinkLocalV4.Contains(a) || prefixMetadataAlibaba.Contains(a)
 	}
+	if a.Is6() {
+		if prefixMetadataAWSEC2V6.Contains(a) {
+			return true
+		}
+		if prefixNAT64WellKnown.Contains(a) {
+			b := a.As16()
+			embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			return isCloudMetadataIP(embedded)
+		}
+	}
+	return false
+}
+
+func isAllowedSSRFHost(lowerHost string, allowedHosts []string) bool {
+	if lowerHost == "" || len(allowedHosts) == 0 {
+		return false
+	}
+	for _, h := range allowedHosts {
+		norm := strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
+		if norm != "" && !strings.Contains(norm, "*") && norm == lowerHost {
+			return true
+		}
+	}
+	return false
+}
+
+func isCIDRAllowed(a, orig netip.Addr, allowedCIDRs []netip.Prefix) bool {
+	for _, p := range allowedCIDRs {
+		if !p.IsValid() {
+			continue
+		}
+		if p.Contains(a) {
+			return true
+		}
+		if orig.IsValid() && p.Contains(orig.WithZone("")) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDefaultBlockedSSRFIP(a netip.Addr) bool {
 	if a.IsUnspecified() ||
 		a.IsLoopback() ||
 		a.IsPrivate() ||
@@ -106,15 +149,44 @@ func IsBlockedSSRFIP(ip netip.Addr) bool {
 	if prefixNAT64WellKnown.Contains(a) || prefixNAT64Local.Contains(a) {
 		return true
 	}
-	// Defensive check for embedded IPv4 inside NAT64 prefixes if prefix tables ever expand.
-	if a.Is6() && prefixNAT64WellKnown.Contains(a) {
-		b := a.As16()
-		embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-		if IsBlockedSSRFIP(embedded) {
-			return true
-		}
-	}
 	return false
+}
+
+// IsBlockedSSRFIPWithOptions checks whether ip (after Unmap of IPv4-mapped IPv6)
+// is blocked under opts:
+//   - IPs matching opts.AllowedCIDRs are explicitly permitted first;
+//   - cloud metadata ranges (169.254.0.0/16, 100.100.100.200/32, fd00:ec2::254/128)
+//     remain blocked even when opts.AllowPrivate is true unless explicitly present in opts.AllowedCIDRs;
+//   - otherwise non-metadata private/loopback ranges are permitted when opts.AllowPrivate is true,
+//     and restricted SSRF ranges are blocked when opts.AllowPrivate is false.
+func IsBlockedSSRFIPWithOptions(ip netip.Addr, opts SSRFOptions) bool {
+	a := ip.Unmap().WithZone("")
+	if !a.IsValid() {
+		return true
+	}
+	if isCIDRAllowed(a, ip, opts.AllowedCIDRs) {
+		return false
+	}
+	if isCloudMetadataIP(a) {
+		return true
+	}
+	if opts.AllowPrivate {
+		return false
+	}
+	return isDefaultBlockedSSRFIP(a)
+}
+
+// IsBlockedSSRFIP checks whether ip (after Unmap of IPv4-mapped IPv6 and
+// embedded IPv4 inspection for NAT64) falls into any restricted SSRF range:
+//   - invalid / unspecified / loopback / RFC 1918 & ULA private
+//   - link-local unicast / link-local multicast / multicast
+//   - 0.0.0.0/8 ("this network")
+//   - 100.64.0.0/10 (RFC 6598 CGNAT, incl. 100.100.100.200)
+//   - 192.0.0.0/24 (IETF protocol assignments)
+//   - 198.18.0.0/15 (Benchmarking)
+//   - 64:ff9b::/96 (NAT64 well-known) & 64:ff9b:1::/48 (NAT64 local-use)
+func IsBlockedSSRFIP(ip netip.Addr) bool {
+	return IsBlockedSSRFIPWithOptions(ip, SSRFOptions{})
 }
 
 // IsBlockedSSRFNetIP checks a net.IP against IsBlockedSSRFIP.
@@ -126,10 +198,15 @@ func IsBlockedSSRFNetIP(ip net.IP) bool {
 	return IsBlockedSSRFIP(addr)
 }
 
-// ValidateSSRFURLStatic validates URL scheme (http/https only), non-empty host,
-// localhost/.localhost forms, literal IPv4/IPv6 addresses, and inet_aton-style
-// non-canonical IPv4 literals (integer, octal, hex, shorthand) without DNS lookup.
-func ValidateSSRFURLStatic(rawURL string, allowPrivate bool) (*url.URL, error) {
+// ValidateSSRFURLStaticWithOptions validates URL scheme (http/https only), host,
+// localhost/.localhost rules, and literal/non-canonical IP addresses under opts
+// without performing DNS lookup.
+func ValidateSSRFURLStaticWithOptions(rawURL string, opts SSRFOptions) error {
+	_, err := validateSSRFURLStaticWithOptions(rawURL, opts)
+	return err
+}
+
+func validateSSRFURLStaticWithOptions(rawURL string, opts SSRFOptions) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, &SSRFBlockedError{Target: rawURL, Reason: "invalid url"}
@@ -147,52 +224,66 @@ func ValidateSSRFURLStatic(rawURL string, allowPrivate bool) (*url.URL, error) {
 		return nil, &SSRFBlockedError{Target: rawURL, Reason: "empty hostname"}
 	}
 
-	if !allowPrivate {
-		lowerHost := strings.ToLower(host)
+	lowerHost := strings.ToLower(host)
+	hostAllowed := isAllowedSSRFHost(lowerHost, opts.AllowedHosts)
+	effectiveOpts := opts
+	if hostAllowed {
+		effectiveOpts.AllowPrivate = true
+	}
+
+	if !effectiveOpts.AllowPrivate {
 		if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
 			return nil, &SSRFBlockedError{
 				Target: rawURL,
 				Reason: fmt.Sprintf("host %q resolves to loopback localhost", rawHost),
 			}
 		}
+	}
 
-		// Strip zone if present before parsing IP literal.
-		ipHost := host
-		if pct := strings.IndexByte(ipHost, '%'); pct >= 0 {
-			ipHost = ipHost[:pct]
-		}
-		if ip, err := netip.ParseAddr(ipHost); err == nil {
-			if IsBlockedSSRFIP(ip) {
-				return nil, &SSRFBlockedError{
-					Target: rawURL,
-					Reason: fmt.Sprintf("ip %s is in a blocked range", ip.Unmap()),
-				}
+	// 即使 AllowPrivate 为 true，仍需剥离 zone 后校验字面量 IP 与非规范 IPv4，确保云元数据网段默认拦截。
+	ipHost := host
+	if pct := strings.IndexByte(ipHost, '%'); pct >= 0 {
+		ipHost = ipHost[:pct]
+	}
+	if ip, err := netip.ParseAddr(ipHost); err == nil {
+		if IsBlockedSSRFIPWithOptions(ip, effectiveOpts) {
+			return nil, &SSRFBlockedError{
+				Target: rawURL,
+				Reason: fmt.Sprintf("ip %s is in a blocked range", ip.Unmap()),
 			}
-			return u, nil
 		}
-		if ip, ok := ParseNonCanonicalIPv4(host); ok {
-			if IsBlockedSSRFIP(ip) {
-				return nil, &SSRFBlockedError{
-					Target: rawURL,
-					Reason: fmt.Sprintf("non-canonical ipv4 %q resolves to blocked ip %s", rawHost, ip),
-				}
+		return u, nil
+	}
+	if ip, ok := ParseNonCanonicalIPv4(host); ok {
+		if IsBlockedSSRFIPWithOptions(ip, effectiveOpts) {
+			return nil, &SSRFBlockedError{
+				Target: rawURL,
+				Reason: fmt.Sprintf("non-canonical ipv4 %q resolves to blocked ip %s", rawHost, ip),
 			}
-			return u, nil
 		}
+		return u, nil
 	}
 
 	return u, nil
 }
 
-// ValidateSSRFURL validates rawURL against SSRF rules including DNS resolution
-// via resolver (defaulting to net.DefaultResolver) when allowPrivate is false.
-func ValidateSSRFURL(ctx context.Context, rawURL string, allowPrivate bool, resolver ...HostResolver) (*url.URL, error) {
-	u, err := ValidateSSRFURLStatic(rawURL, allowPrivate)
-	if err != nil {
+// ValidateSSRFURLStatic validates URL scheme (http/https only), non-empty host,
+// localhost/.localhost forms, literal IPv4/IPv6 addresses, and inet_aton-style
+// non-canonical IPv4 literals (integer, octal, hex, shorthand) without DNS lookup.
+func ValidateSSRFURLStatic(rawURL string, allowPrivate bool) (*url.URL, error) {
+	if err := ValidateSSRFURLStaticWithOptions(rawURL, SSRFOptions{AllowPrivate: allowPrivate}); err != nil {
 		return nil, err
 	}
-	if allowPrivate {
-		return u, nil
+	u, _ := url.Parse(strings.TrimSpace(rawURL))
+	return u, nil
+}
+
+// ValidateSSRFURLWithOptions validates rawURL against SSRF rules under opts,
+// including DNS resolution when required, and returns the validated/resolved IPs.
+func ValidateSSRFURLWithOptions(ctx context.Context, rawURL string, opts SSRFOptions, resolver ...HostResolver) ([]netip.Addr, error) {
+	u, err := validateSSRFURLStaticWithOptions(rawURL, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	host := strings.TrimRight(u.Hostname(), ".")
@@ -200,16 +291,33 @@ func ValidateSSRFURL(ctx context.Context, rawURL string, allowPrivate bool, reso
 	if pct := strings.IndexByte(ipHost, '%'); pct >= 0 {
 		ipHost = ipHost[:pct]
 	}
-	if _, err := netip.ParseAddr(ipHost); err == nil {
-		return u, nil
+	if ip, err := netip.ParseAddr(ipHost); err == nil {
+		return []netip.Addr{ip.Unmap()}, nil
 	}
-	if _, ok := ParseNonCanonicalIPv4(host); ok {
-		return u, nil
+	if ip, ok := ParseNonCanonicalIPv4(host); ok {
+		return []netip.Addr{ip.Unmap()}, nil
 	}
 
-	var res HostResolver = net.DefaultResolver
+	lowerHost := strings.ToLower(host)
+	hostAllowed := isAllowedSSRFHost(lowerHost, opts.AllowedHosts)
+	effectiveOpts := opts
+	if hostAllowed {
+		effectiveOpts.AllowPrivate = true
+	}
+
+	var explicitResolver HostResolver
 	if len(resolver) > 0 && resolver[0] != nil {
-		res = resolver[0]
+		explicitResolver = resolver[0]
+	}
+	// 当允许私网且未传入显式 resolver 时，跳过外部 DNS 查询以保持离线/直连场景兼容性；
+	// 若显式传入 resolver（或未开 AllowPrivate），则解析并校验所有返回的 IP（含云元数据拦截）。
+	if effectiveOpts.AllowPrivate && explicitResolver == nil {
+		return nil, nil
+	}
+
+	res := explicitResolver
+	if res == nil {
+		res = net.DefaultResolver
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -228,14 +336,26 @@ func ValidateSSRFURL(ctx context.Context, rawURL string, allowPrivate bool, reso
 			Reason: fmt.Sprintf("dns lookup returned no addresses for %q", host),
 		}
 	}
+	resolved := make([]netip.Addr, 0, len(addrs))
 	for _, addr := range addrs {
-		if IsBlockedSSRFIP(addr) {
+		if IsBlockedSSRFIPWithOptions(addr, effectiveOpts) {
 			return nil, &SSRFBlockedError{
 				Target: rawURL,
 				Reason: fmt.Sprintf("host %q resolved to blocked ip %s", host, addr.Unmap()),
 			}
 		}
+		resolved = append(resolved, addr.Unmap())
 	}
+	return resolved, nil
+}
+
+// ValidateSSRFURL validates rawURL against SSRF rules including DNS resolution
+// via resolver (defaulting to net.DefaultResolver) when allowPrivate is false.
+func ValidateSSRFURL(ctx context.Context, rawURL string, allowPrivate bool, resolver ...HostResolver) (*url.URL, error) {
+	if _, err := ValidateSSRFURLWithOptions(ctx, rawURL, SSRFOptions{AllowPrivate: allowPrivate}, resolver...); err != nil {
+		return nil, err
+	}
+	u, _ := url.Parse(strings.TrimSpace(rawURL))
 	return u, nil
 }
 

@@ -24,10 +24,21 @@ const (
 	ErrControlPlaneUnavailable = -32020 // ERR_CONTROL_PLANE_UNAVAILABLE
 )
 
+// ProtocolErrorData carries sanitized structured metadata explaining a security or protocol rejection.
+type ProtocolErrorData struct {
+	RuleID      string `json:"rule_id,omitempty"`
+	ServerID    string `json:"server_id,omitempty"`
+	ToolName    string `json:"tool_name,omitempty"`
+	Field       string `json:"field,omitempty"`
+	TaintReason string `json:"taint_reason,omitempty"`
+	Remediation string `json:"remediation,omitempty"`
+}
+
 // ProtocolError represents a structured JSON-RPC 2.0 error returned by protocol guards or policy checks.
 type ProtocolError struct {
 	Code    int
 	Message string
+	Data    any
 }
 
 // Error implements the error interface.
@@ -58,6 +69,7 @@ func AsProtocolError(err error) (*ProtocolError, bool) {
 type jsonRPCErrorBody struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 type jsonRPCErrorResponse struct {
@@ -69,6 +81,12 @@ type jsonRPCErrorResponse struct {
 // MarshalErrorResponse emits a single-line JSON-RPC 2.0 error response without HTML escaping.
 // If id is empty or invalid JSON, it falls back to null.
 func MarshalErrorResponse(id json.RawMessage, code int, message string) ([]byte, error) {
+	return MarshalErrorResponseWithData(id, code, message, nil)
+}
+
+// MarshalErrorResponseWithData emits a single-line JSON-RPC 2.0 error response with optional
+// structured error data and without HTML escaping. If id is empty or invalid JSON, it falls back to null.
+func MarshalErrorResponseWithData(id json.RawMessage, code int, message string, data any) ([]byte, error) {
 	trimmedID := bytes.TrimSpace(id)
 	if len(trimmedID) == 0 || !json.Valid(trimmedID) {
 		trimmedID = json.RawMessage("null")
@@ -81,12 +99,17 @@ func MarshalErrorResponse(id json.RawMessage, code int, message string) ([]byte,
 		}
 	}
 
+	if d, ok := data.(*ProtocolErrorData); ok && d == nil {
+		data = nil
+	}
+
 	resp := jsonRPCErrorResponse{
 		JSONRPC: "2.0",
 		ID:      trimmedID,
 		Error: jsonRPCErrorBody{
 			Code:    code,
 			Message: message,
+			Data:    data,
 		},
 	}
 

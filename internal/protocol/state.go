@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 )
 
@@ -333,7 +334,7 @@ func (m *SessionStateMachine) CheckRequestAllowed(method string) error {
 		return nil
 	case "tools/call":
 		if m.sessionState != SessionStateActive {
-			return &ProtocolError{Code: ErrPolicyDenied, Message: "session is not ACTIVE"}
+			return sessionNotActiveError(m.sessionState, method)
 		}
 		switch m.toolCatalogState {
 		case ToolCatalogPinVerified:
@@ -345,7 +346,7 @@ func (m *SessionStateMachine) CheckRequestAllowed(method string) error {
 		}
 	case "resources/read", "prompts/get":
 		if m.sessionState != SessionStateActive {
-			return &ProtocolError{Code: ErrPolicyDenied, Message: "session is not ACTIVE"}
+			return sessionNotActiveError(m.sessionState, method)
 		}
 		if m.toolCatalogState == ToolCatalogDriftBlocked {
 			return &ProtocolError{Code: ErrRugPullDetected, Message: "tool catalog drift detected"}
@@ -353,10 +354,24 @@ func (m *SessionStateMachine) CheckRequestAllowed(method string) error {
 		return nil
 	default:
 		if m.sessionState != SessionStateActive {
-			return &ProtocolError{Code: ErrPolicyDenied, Message: "session is not ACTIVE"}
+			return sessionNotActiveError(m.sessionState, method)
 		}
 		return nil
 	}
+}
+
+func sessionNotActiveError(state SessionState, method string) *ProtocolError {
+	if state == SessionStateInitializing {
+		target := method
+		if target == "" {
+			target = "<method>"
+		}
+		return &ProtocolError{
+			Code:    ErrPolicyDenied,
+			Message: fmt.Sprintf("session is INITIALIZING: client must send notifications/initialized before calling %s", target),
+		}
+	}
+	return &ProtocolError{Code: ErrPolicyDenied, Message: "session is not ACTIVE"}
 }
 
 // Kill forcibly transitions the session into the terminal KILLED state.
