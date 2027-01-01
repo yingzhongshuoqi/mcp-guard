@@ -35,12 +35,14 @@ const (
 	DefaultAuditLowRiskFlushMs = 10
 	DefaultOtelRingBufferBytes = 4194304 // 4 MiB
 	MaxOtelRingBufferBytes     = 8388608 // 8 MiB
-	DefaultServerTimeoutMs     = 5000
-	EnvStateDir                = "WARDCAGE_STATE_DIR"
+	DefaultServerTimeoutMs            = 5000
+	EnvStateDir                       = "WARDCAGE_STATE_DIR"
+	maxExtendsDepth                   = 4
 )
 
 type Config struct {
 	Version       int                     `yaml:"version"`
+	Extends       string                  `yaml:"extends,omitempty"`
 	Daemon        DaemonConfig            `yaml:"daemon"`
 	Security      SecurityConfig          `yaml:"security"`
 	Observability ObservabilityConfig     `yaml:"observability"`
@@ -93,6 +95,7 @@ type ClassifierHookConfig struct {
 type TaintPolicyConfig struct {
 	BlockTagsWhenTainted       []string `yaml:"block_tags_when_tainted"`
 	RequireHitlTagsWhenTainted []string `yaml:"require_hitl_tags_when_tainted"`
+	HitlInsteadOfBlockTags     []string `yaml:"hitl_instead_of_block_tags,omitempty"`
 	TTLSec                     int      `yaml:"ttl_sec,omitempty"`
 }
 
@@ -131,11 +134,14 @@ type ServerConfig struct {
 	Transport            string                `yaml:"transport"` // "stdio" | "streamable-http"
 	UpstreamURL          string                `yaml:"upstream_url"`
 	AllowPrivateUpstream bool                  `yaml:"allow_private_upstream"` // default false
+	AllowedUpstreamCIDRs []string              `yaml:"allowed_upstream_cidrs,omitempty"`
+	AllowedUpstreamHosts []string              `yaml:"allowed_upstream_hosts,omitempty"`
 	AllowRedirects       bool                  `yaml:"allow_redirects,omitempty"`
 	MaxRedirects         int                   `yaml:"max_redirects,omitempty"`
 	TrustOnFirstUse      bool                  `yaml:"trust_on_first_use"`     // default false
 	TrustOnFirstUseSet   bool                  `yaml:"-"`
 	TimeoutMs            int                   `yaml:"timeout_ms"` // default 5000
+	StreamTimeoutMs      int                   `yaml:"stream_timeout_ms,omitempty"`
 	UntrustedSource      bool                  `yaml:"untrusted_source"`
 	UntrustedSourceSet   bool                  `yaml:"-"`
 	WorkspaceRoot        string                `yaml:"workspace_root,omitempty"`
@@ -165,6 +171,8 @@ type SandboxConfig struct {
 	RestrictNetwork     *bool               `yaml:"restrict_network,omitempty"`
 	AllowedNetPorts     []uint16            `yaml:"allowed_net_ports,omitempty"`
 	CPULimitSec         uint64              `yaml:"cpu_limit_sec,omitempty"`
+	LowIntegrity        *bool               `yaml:"low_integrity,omitempty"`
+	MemoryLimitMB       int                 `yaml:"memory_limit_mb,omitempty"`
 	DockerOptions       DockerOptionsConfig `yaml:"docker_options"`
 }
 
@@ -181,6 +189,8 @@ type DockerOptionsConfig struct {
 	MemorySwap     int64    `yaml:"memory_swap,omitempty"`
 	NofileLimit    int64    `yaml:"nofile_limit,omitempty"`
 	AllowedRoots   []string `yaml:"allowed_roots,omitempty"`
+	User           string   `yaml:"user,omitempty"`
+	AutoPull       bool     `yaml:"auto_pull,omitempty"`
 }
 
 type AllowToolConfig struct {
@@ -284,10 +294,10 @@ func (s *SecurityConfig) UnmarshalYAML(value *yaml.Node) error {
 	s.ClassifierHook = raw.ClassifierHook
 	s.TaintPolicy = raw.TaintPolicy
 
-	s.defaultActionSet = present["default_action"]
-	s.namespacePrefixSet = present["namespace_prefix"]
-	s.autoWorkspaceSet = present["auto_workspace_from_args"]
-	s.classifierHookSet = present["classifier_hook"]
+	s.defaultActionSet = s.defaultActionSet || present["default_action"]
+	s.namespacePrefixSet = s.namespacePrefixSet || present["namespace_prefix"]
+	s.autoWorkspaceSet = s.autoWorkspaceSet || present["auto_workspace_from_args"]
+	s.classifierHookSet = s.classifierHookSet || present["classifier_hook"]
 
 	if nsNode != nil {
 		if nsNode.Kind != yaml.ScalarNode {
@@ -633,20 +643,18 @@ func NewGuardedDefaultConfig() *Config {
 	return cfg
 }
 
-// Load reads a YAML configuration file, overlays it onto DefaultConfig(),
-// applies profile and per-server defaults, and validates the resulting configuration.
+// Load reads a YAML configuration file, resolves any extends inheritance chain,
+// overlays it onto DefaultConfig(), applies profile and per-server defaults,
+// and validates the resulting configuration.
 func Load(path string) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("config path cannot be empty")
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config %q: %w", path, err)
-	}
 
-	cfg := DefaultConfig()
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	active := make(map[string]bool)
+	cfg, err := loadConfigLayer(filepath.Clean(path), 0, active)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Servers == nil {
 		cfg.Servers = make(map[string]ServerConfig)
@@ -693,6 +701,144 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func loadConfigLayer(path string, depth int, active map[string]bool) (*Config, error) {
+	canonPath := canonicalExtendsPath(path)
+	if active[canonPath] {
+		return nil, fmt.Errorf("config extends cycle detected: %s", path)
+	}
+	active[canonPath] = true
+	defer delete(active, canonPath)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+
+	var header struct {
+		Extends string `yaml:"extends"`
+	}
+	if err := yaml.Unmarshal(data, &header); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+
+	trimmedExtends := strings.TrimSpace(header.Extends)
+	if trimmedExtends == "" {
+		cfg := DefaultConfig()
+		if err := yaml.Unmarshal(data, cfg); err != nil {
+			return nil, fmt.Errorf("parse config %q: %w", path, err)
+		}
+		return cfg, nil
+	}
+
+	parentPath, err := resolveExtendsPath(path, trimmedExtends)
+	if err != nil {
+		return nil, fmt.Errorf("resolve extends in %q: %w", path, err)
+	}
+	if active[canonicalExtendsPath(parentPath)] {
+		return nil, fmt.Errorf("config extends cycle detected: %s", parentPath)
+	}
+	if depth >= maxExtendsDepth {
+		return nil, fmt.Errorf("config extends depth limit exceeded (max %d)", maxExtendsDepth)
+	}
+
+	baseCfg, err := loadConfigLayer(parentPath, depth+1, active)
+	if err != nil {
+		return nil, err
+	}
+
+	// 记录基准配置的状态，确保合并后 AllowedWorkspaceRoots 去重并集且 strict/deny 不降级。
+	baseRoots := append([]string(nil), baseCfg.Security.AllowedWorkspaceRoots...)
+	baseProfile := strings.ToLower(strings.TrimSpace(baseCfg.Security.Profile))
+	baseDefaultAction := strings.ToLower(strings.TrimSpace(baseCfg.Security.DefaultAction))
+	baseDefaultActionSet := baseCfg.Security.defaultActionSet
+
+	// 探测子配置显式字段，防止把基准配置的 profile/default_action 误判为子配置所设。
+	var childOnly struct {
+		Security SecurityConfig `yaml:"security"`
+	}
+	if err := yaml.Unmarshal(data, &childOnly); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	childProfile := strings.ToLower(strings.TrimSpace(childOnly.Security.Profile))
+	childDefaultAction := strings.ToLower(strings.TrimSpace(childOnly.Security.DefaultAction))
+	childDefaultActionSet := childOnly.Security.defaultActionSet
+
+	if err := yaml.Unmarshal(data, baseCfg); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	baseCfg.Extends = header.Extends
+	baseCfg.Security.AllowedWorkspaceRoots = mergeUniqueStrings(baseRoots, baseCfg.Security.AllowedWorkspaceRoots)
+
+	// 严格模式不降级：任一层显式声明 profile: strict 或 default_action: deny 时，合并结果不可降级为 guarded/allow。
+	if baseProfile == "strict" || childProfile == "strict" {
+		baseCfg.Security.Profile = "strict"
+		baseCfg.Security.DefaultAction = DefaultActionDeny
+		baseCfg.Security.defaultActionSet = true
+	} else if (baseDefaultActionSet && baseDefaultAction == DefaultActionDeny) ||
+		(childDefaultActionSet && childDefaultAction == DefaultActionDeny) {
+		baseCfg.Security.DefaultAction = DefaultActionDeny
+		baseCfg.Security.defaultActionSet = true
+		if strings.EqualFold(baseCfg.Security.Profile, "guarded") || strings.EqualFold(baseCfg.Security.Profile, "observe") {
+			baseCfg.Security.Profile = ""
+		}
+	}
+
+	return baseCfg, nil
+}
+
+func resolveExtendsPath(currentYAMLPath, rawExtends string) (string, error) {
+	trimmed := strings.TrimSpace(rawExtends)
+	if trimmed == "" {
+		return "", errors.New("extends path cannot be empty")
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		if trimmed == "~" {
+			return filepath.Clean(home), nil
+		}
+		return filepath.Clean(filepath.Join(home, trimmed[2:])), nil
+	}
+	if filepath.IsAbs(trimmed) {
+		return filepath.Clean(trimmed), nil
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(currentYAMLPath), trimmed)), nil
+}
+
+func canonicalExtendsPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
+}
+
+func mergeUniqueStrings(base, extra []string) []string {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, s := range base {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range extra {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Validate verifies configuration invariants and constraints.
@@ -809,9 +955,9 @@ func (c *Config) Validate() error {
 		for i, ev := range c.Observability.WebhookAlerts.Events {
 			trimmed := strings.TrimSpace(ev)
 			switch trimmed {
-			case "KILL_SWITCH", "DRIFT_BLOCKED", "POISON_DETECTED", "SECRET_LEAK_ATTEMPT":
+			case "KILL_SWITCH", "DRIFT_BLOCKED", "POISON_DETECTED", "SECRET_LEAK_ATTEMPT", "HITL_REQUIRED":
 			default:
-				return fmt.Errorf("invalid observability.webhook_alerts.events[%d] %q: must be one of KILL_SWITCH, DRIFT_BLOCKED, POISON_DETECTED, SECRET_LEAK_ATTEMPT", i, ev)
+				return fmt.Errorf("invalid observability.webhook_alerts.events[%d] %q: must be one of KILL_SWITCH, DRIFT_BLOCKED, POISON_DETECTED, SECRET_LEAK_ATTEMPT, HITL_REQUIRED", i, ev)
 			}
 		}
 	}
@@ -854,8 +1000,25 @@ func (c *Config) Validate() error {
 		if srv.TimeoutMs < 0 {
 			return fmt.Errorf("server %q: invalid timeout_ms %d: must be >= 0", id, srv.TimeoutMs)
 		}
+		if srv.StreamTimeoutMs < 0 {
+			return fmt.Errorf("server %q: invalid stream_timeout_ms %d: must be >= 0", id, srv.StreamTimeoutMs)
+		}
 		if srv.MaxRedirects < 0 {
 			return fmt.Errorf("server %q: invalid max_redirects %d: must be >= 0", id, srv.MaxRedirects)
+		}
+		for i, rawCIDR := range srv.AllowedUpstreamCIDRs {
+			trimmed := strings.TrimSpace(rawCIDR)
+			if trimmed == "" {
+				return fmt.Errorf("server %q: allowed_upstream_cidrs[%d] cannot be empty", id, i)
+			}
+			if _, err := netip.ParsePrefix(trimmed); err != nil {
+				return fmt.Errorf("server %q: invalid allowed_upstream_cidrs[%d] %q: %w", id, i, rawCIDR, err)
+			}
+		}
+		for i, rawHost := range srv.AllowedUpstreamHosts {
+			if err := validateAllowedUpstreamHost(rawHost); err != nil {
+				return fmt.Errorf("server %q: invalid allowed_upstream_hosts[%d] %q: %w", id, i, rawHost, err)
+			}
 		}
 
 		if err := validateReverseRequestAction(srv.ReverseRequests.Sampling); err != nil {
@@ -874,6 +1037,14 @@ func (c *Config) Validate() error {
 		}
 		if srv.Sandbox.RequireDirIsolation && srv.Sandbox.EnableSeatbelt != nil && !*srv.Sandbox.EnableSeatbelt {
 			return fmt.Errorf("server %q: sandbox.enable_seatbelt cannot be false when sandbox.require_dir_isolation is true", id)
+		}
+		if srv.Sandbox.MemoryLimitMB < 0 {
+			return fmt.Errorf("server %q: invalid sandbox.memory_limit_mb %d: must be >= 0", id, srv.Sandbox.MemoryLimitMB)
+		}
+		if srv.Sandbox.DockerOptions.User != "" {
+			if strings.TrimSpace(srv.Sandbox.DockerOptions.User) == "" || hasControlOrSpace(srv.Sandbox.DockerOptions.User) {
+				return fmt.Errorf("server %q: invalid sandbox.docker_options.user %q: must be non-empty without whitespace or control characters", id, srv.Sandbox.DockerOptions.User)
+			}
 		}
 
 		if srv.Sandbox.DockerOptions.NanoCPUs < 0 {
@@ -1024,12 +1195,60 @@ func normalizeConfigRootPath(raw string) (string, bool) {
 }
 
 func hasHeaderKeyControlOrSpace(s string) bool {
+	return hasControlOrSpace(s)
+}
+
+func hasControlOrSpace(s string) bool {
 	for _, r := range s {
-		if r == 0 || r == '\r' || r == '\n' || unicode.IsSpace(r) {
+		if r == 0 || r == '\r' || r == '\n' || unicode.IsControl(r) || unicode.IsSpace(r) {
 			return true
 		}
 	}
 	return false
+}
+
+func validateAllowedUpstreamHost(raw string) error {
+	if raw == "" || strings.TrimSpace(raw) != raw || hasControlOrSpace(raw) {
+		return errors.New("host cannot be empty or contain whitespace or control characters")
+	}
+	if strings.Contains(raw, "*") {
+		return errors.New("wildcard hosts are forbidden")
+	}
+	if strings.ContainsAny(raw, "/?#@[]") {
+		return errors.New("host must not contain scheme, path, query, fragment, brackets, or userinfo")
+	}
+	trimmed := strings.TrimSuffix(raw, ".")
+	if trimmed == "" {
+		return errors.New("host cannot be empty")
+	}
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		if ip.Zone() != "" {
+			return errors.New("host IP must not include zone")
+		}
+		return nil
+	}
+	if strings.Contains(trimmed, ":") {
+		return errors.New("host must not include port")
+	}
+	if len(trimmed) > 253 || strings.HasPrefix(trimmed, ".") || strings.Contains(trimmed, "..") {
+		return errors.New("invalid hostname syntax")
+	}
+	labels := strings.Split(trimmed, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return errors.New("invalid hostname label length")
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return errors.New("hostname label cannot start or end with '-'")
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return errors.New("hostname contains invalid characters")
+			}
+		}
+	}
+	return nil
 }
 
 func isValidConfigEnvVarName(name string) bool {

@@ -201,6 +201,130 @@ func (c *Client) call(ctx context.Context, req Request) (*Response, error) {
 	return &resp, nil
 }
 
+// isSingleConnPipe 判断当前 Client 是否处于无 stateDir 或 net.Pipe 单连接测试模式。
+func isSingleConnPipe(c *Client) bool {
+	if c == nil || strings.TrimSpace(c.stateDir) == "" || c.conn == nil {
+		return true
+	}
+	if la := c.conn.LocalAddr(); la != nil && la.Network() == "pipe" && la.String() == "pipe" {
+		return true
+	}
+	return false
+}
+
+// callDetached 在非单连接模式下按需拨号独立连接执行慢操作或控制面 RPC，防止持住 c.mu 造成队头阻塞。
+func (c *Client) callDetached(ctx context.Context, req Request) (*Response, error) {
+	if isSingleConnPipe(c) {
+		return c.call(ctx, req)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultIPCTimeout)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.closed.Load() {
+		return nil, ErrUnavailable
+	}
+
+	if req.ID == "" {
+		req.ID = c.genID()
+	}
+
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal ipc request: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	conn, err := dialTransport(ctx, c.stateDir)
+	if err != nil {
+		return nil, err
+	}
+
+	c.subMu.Lock()
+	if c.closed.Load() {
+		c.subMu.Unlock()
+		_ = conn.Close()
+		return nil, ErrUnavailable
+	}
+	c.subs[conn] = struct{}{}
+	c.subMu.Unlock()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	done := make(chan struct{})
+	watchExited := make(chan struct{})
+	go func() {
+		defer close(watchExited)
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	defer func() {
+		close(done)
+		<-watchExited
+		c.removeSub(conn)
+		_ = conn.Close()
+	}()
+
+	if err := writeFull(conn, payload); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if c.closed.Load() {
+			return nil, ErrUnavailable
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if _, ok := ctx.Deadline(); ok {
+				return nil, context.DeadlineExceeded
+			}
+			return nil, fmt.Errorf("%w: %v", ErrTimeout, err)
+		}
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+
+	reader := bufio.NewReaderSize(conn, 8192)
+	line, err := readLineBounded(reader, maxIPCFrameBytes)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if c.closed.Load() {
+			return nil, ErrUnavailable
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if _, ok := ctx.Deadline(); ok {
+				return nil, context.DeadlineExceeded
+			}
+			return nil, fmt.Errorf("%w: %v", ErrTimeout, err)
+		}
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+
+	var resp Response
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return nil, fmt.Errorf("%w: invalid response json: %v", ErrProtocol, err)
+	}
+	if resp.ID != "" && resp.ID != req.ID {
+		return nil, fmt.Errorf("%w: mismatched response id %q (expected %q)", ErrProtocol, resp.ID, req.ID)
+	}
+	if !resp.OK {
+		return &resp, &RemoteError{Code: resp.Code, Message: resp.Error}
+	}
+	return &resp, nil
+}
+
 // Ping checks daemon liveness and returns whether the global kill switch is active.
 func (c *Client) Ping(ctx context.Context) (*Response, error) {
 	return c.call(ctx, Request{Op: OpPing})
@@ -353,7 +477,7 @@ func (c *Client) ExecDockerSandbox(ctx context.Context, sessionID, serverID stri
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(effectiveMs)*time.Millisecond+longOpTransportMargin)
 	defer cancel()
 
-	resp, err := c.call(callCtx, Request{
+	resp, err := c.callDetached(callCtx, Request{
 		Op:            OpExecDockerSandbox,
 		SessionID:     sessionID,
 		ServerID:      serverID,
@@ -431,6 +555,48 @@ func (c *Client) ListObservations(ctx context.Context, serverID string, sinceUni
 		return nil, err
 	}
 	return resp.Observations, nil
+}
+
+// ReloadConfig 触发 Daemon 与已订阅代理重新加载配置文件。
+func (c *Client) ReloadConfig(ctx context.Context) (*Response, error) {
+	return c.callDetached(ctx, Request{Op: OpReloadConfig})
+}
+
+// ListPendingHITL 查询当前待审批的 HITL 请求卡片列表。
+func (c *Client) ListPendingHITL(ctx context.Context) ([]HITLCard, error) {
+	resp, err := c.callDetached(ctx, Request{Op: OpListPendingHITL})
+	if err != nil {
+		return nil, err
+	}
+	return resp.PendingHITL, nil
+}
+
+// ResolveHITL 通过 IPC 批准（单次或租约）或拒绝指定的待审批 HITL 请求。
+func (c *Client) ResolveHITL(ctx context.Context, approvalID, decision string, maxCalls, ttlSec int) (*Response, error) {
+	return c.callDetached(ctx, Request{
+		Op:         OpResolveHITL,
+		ApprovalID: approvalID,
+		Decision:   decision,
+		MaxCalls:   maxCalls,
+		TTLSec:     ttlSec,
+	})
+}
+
+// ListTaintedSessions 查询当前所有存在污点状态的会话列表。
+func (c *Client) ListTaintedSessions(ctx context.Context) ([]TaintState, error) {
+	resp, err := c.callDetached(ctx, Request{Op: OpListTaintedSessions})
+	if err != nil {
+		return nil, err
+	}
+	return resp.TaintedSessions, nil
+}
+
+// QueryAudit 通过 IPC 在线分页检索 Daemon WAL 审计账本记录。
+func (c *Client) QueryAudit(ctx context.Context, filter AuditQueryFilter) (*Response, error) {
+	return c.callDetached(ctx, Request{
+		Op:          OpQueryAudit,
+		AuditFilter: &filter,
+	})
 }
 
 // Subscribe opens a dedicated event subscription channel to receive kill broadcasts

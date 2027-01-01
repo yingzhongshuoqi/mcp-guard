@@ -31,15 +31,22 @@ const (
 	OpExecDockerSandbox  = "exec_docker_sandbox"
 	OpGetSessionTaint    = "get_session_taint"
 	OpSetSessionTaint    = "set_session_taint"
-	OpRecordAudit        = "record_audit"
-	OpRecordObservation  = "record_observation"
-	OpListObservations   = "list_observations"
+	OpRecordAudit         = "record_audit"
+	OpRecordObservation   = "record_observation"
+	OpListObservations    = "list_observations"
+	OpReloadConfig        = "reload_config"
+	OpListPendingHITL     = "list_pending_hitl"
+	OpResolveHITL         = "resolve_hitl"
+	OpListTaintedSessions = "list_tainted_sessions"
+	OpQueryAudit          = "query_audit"
 
 	RuntimeInfoFileName = "runtime.json"
 
-	EventTypeEvent    = "event"
-	EventKill         = "kill"
-	EventTaintUpdated = "taint_updated"
+	EventTypeEvent      = "event"
+	EventKill           = "kill"
+	EventTaintUpdated   = "taint_updated"
+	EventConfigReloaded = "config_reloaded"
+	EventPinTrusted     = "pin_trusted"
 
 	CodePermissionDenied = "permission_denied"
 	CodeInvalidRequest   = "invalid_request"
@@ -188,8 +195,9 @@ type DockerExecResult struct {
 	DurationMs  int64  `json:"duration_ms"`
 }
 
-// AuditRecord represents an audit ledger entry submitted over IPC.
+// AuditRecord represents an audit ledger entry submitted or queried over IPC.
 type AuditRecord struct {
+	Seq               int64  `json:"seq,omitempty"`
 	TimestampUTC      string `json:"timestamp_utc"`
 	TraceID           string `json:"trace_id"`
 	SpanID            string `json:"span_id"`
@@ -205,6 +213,21 @@ type AuditRecord struct {
 	ClassifierTimeout bool   `json:"classifier_timeout,omitempty"`
 	OperationName     string `json:"operation_name,omitempty"`
 	ToolCallID        string `json:"tool_call_id,omitempty"`
+	ReasonCode        string `json:"reason_code,omitempty"`
+	Detail            string `json:"detail,omitempty"`
+}
+
+// AuditQueryFilter defines filtering and pagination parameters for OpQueryAudit over IPC.
+type AuditQueryFilter struct {
+	Limit     int    `json:"limit,omitempty"`
+	Offset    int    `json:"offset,omitempty"`
+	AfterSeq  int64  `json:"after_seq,omitempty"`
+	ServerID  string `json:"server_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	Decision  string `json:"decision,omitempty"`
+	RiskLevel string `json:"risk_level,omitempty"`
+	SinceUTC  string `json:"since_utc,omitempty"`
+	UntilUTC  string `json:"until_utc,omitempty"`
 }
 
 // Request represents a line-JSON control-plane request sent over IPC.
@@ -234,6 +257,11 @@ type Request struct {
 	AuditSync       bool                `json:"audit_sync,omitempty"`
 	Observation     *ObservationInput   `json:"observation,omitempty"`
 	SinceUnixMs     int64               `json:"since_unix_ms,omitempty"`
+	ApprovalID      string              `json:"approval_id,omitempty"`
+	Decision        string              `json:"decision,omitempty"`
+	MaxCalls        int                 `json:"max_calls,omitempty"`
+	TTLSec          int                 `json:"ttl_sec,omitempty"`
+	AuditFilter     *AuditQueryFilter   `json:"audit_filter,omitempty"`
 }
 
 // Response represents a line-JSON control-plane response returned by the daemon.
@@ -260,6 +288,12 @@ type Response struct {
 	AuditSeq          int64               `json:"audit_seq,omitempty"`
 	AuditEntryHash    string              `json:"audit_entry_hash,omitempty"`
 	Observations      []ObservationRecord `json:"observations,omitempty"`
+	PendingHITL       []HITLCard          `json:"pending_hitl,omitempty"`
+	TaintedSessions   []TaintState        `json:"tainted_sessions,omitempty"`
+	AuditRecords      []AuditRecord       `json:"audit_records,omitempty"`
+	AuditTotal        int64               `json:"audit_total,omitempty"`
+	AuditHasMore      bool                `json:"audit_has_more,omitempty"`
+	Reloaded          bool                `json:"reloaded,omitempty"`
 }
 
 // Event represents an asynchronous push notification delivered on a subscribe connection.
@@ -268,6 +302,8 @@ type Event struct {
 	Event      string      `json:"event"`
 	Reason     string      `json:"reason,omitempty"`
 	SessionID  string      `json:"session_id,omitempty"`
+	ServerID   string      `json:"server_id,omitempty"`
+	ToolName   string      `json:"tool_name,omitempty"`
 	TaintState *TaintState `json:"taint_state,omitempty"`
 }
 

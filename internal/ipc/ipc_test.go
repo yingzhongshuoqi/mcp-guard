@@ -1182,128 +1182,133 @@ func TestM2ClientServerRoundTrip(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 
-	done := make(chan struct{})
+	var wg sync.WaitGroup
 	go func() {
-		defer close(done)
-		conn, aerr := ln.Accept()
-		if aerr != nil {
-			return
-		}
-		defer func() { _ = conn.Close() }()
-
-		r := bufio.NewReader(conn)
 		for {
-			line, rerr := r.ReadBytes('\n')
-			if rerr != nil {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
 				return
 			}
-			var req Request
-			if jerr := json.Unmarshal(line, &req); jerr != nil {
-				return
-			}
+			wg.Add(1)
+			go func(c Conn) {
+				defer wg.Done()
+				defer func() { _ = c.Close() }()
 
-			switch req.Op {
-			case OpConsumeScopedLease:
-				if req.SessionID == "sess-hit" && req.ArgScopeHash == "hash-1" && req.TaintEpoch == 0 {
-					_ = writeJSONLine(conn, Response{
-						ID:             req.ID,
-						OK:             true,
-						Consumed:       true,
-						LeaseID:        "lease_001",
-						RemainingCalls: 2,
-					})
-				} else {
-					_ = writeJSONLine(conn, Response{
-						ID:       req.ID,
-						OK:       true,
-						Consumed: false,
-					})
-				}
+				r := bufio.NewReader(c)
+				for {
+					line, rerr := r.ReadBytes('\n')
+					if rerr != nil {
+						return
+					}
+					var req Request
+					if jerr := json.Unmarshal(line, &req); jerr != nil {
+						return
+					}
 
-			case OpGetSessionTaint:
-				_ = writeJSONLine(conn, Response{
-					ID: req.ID,
-					OK: true,
-					TaintState: &TaintState{
-						SessionID:    req.SessionID,
-						TaintFlags:   1,
-						ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
-						TaintEpoch:   2,
-						TaintReason:  "fetched external resource",
-					},
-				})
+					switch req.Op {
+					case OpConsumeScopedLease:
+						if req.SessionID == "sess-hit" && req.ArgScopeHash == "hash-1" && req.TaintEpoch == 0 {
+							_ = writeJSONLine(c, Response{
+								ID:             req.ID,
+								OK:             true,
+								Consumed:       true,
+								LeaseID:        "lease_001",
+								RemainingCalls: 2,
+							})
+						} else {
+							_ = writeJSONLine(c, Response{
+								ID:       req.ID,
+								OK:       true,
+								Consumed: false,
+							})
+						}
 
-			case OpSetSessionTaint:
-				if req.ClearTaint {
-					_ = writeJSONLine(conn, Response{
-						ID: req.ID,
-						OK: true,
-						TaintState: &TaintState{
-							SessionID:    req.SessionID,
-							TaintFlags:   0,
-							ActiveTaints: nil,
-							TaintEpoch:   3,
-						},
-					})
-				} else {
-					_ = writeJSONLine(conn, Response{
-						ID: req.ID,
-						OK: true,
-						TaintState: &TaintState{
-							SessionID:    req.SessionID,
-							TaintFlags:   req.TaintFlags,
-							ActiveTaints: req.ActiveTaints,
-							TaintEpoch:   2,
-							TaintReason:  req.TaintReason,
-						},
-					})
-				}
+					case OpGetSessionTaint:
+						_ = writeJSONLine(c, Response{
+							ID: req.ID,
+							OK: true,
+							TaintState: &TaintState{
+								SessionID:    req.SessionID,
+								TaintFlags:   1,
+								ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
+								TaintEpoch:   2,
+								TaintReason:  "fetched external resource",
+							},
+						})
 
-			case OpRequestHITL:
-				if req.HITLCard == nil || req.TimeoutSec != 30 {
-					_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "invalid hitl payload"})
-					continue
-				}
-				approved := req.HITLCard.ToolName != "rm_rf"
-				decision := "approve_once"
-				maxCalls := 1
-				if !approved {
-					decision = "deny"
-					maxCalls = 0
-				}
-				_ = writeJSONLine(conn, Response{
-					ID:                req.ID,
-					OK:                true,
-					Approved:          approved,
-					Decision:          decision,
-					ApprovalID:        req.HITLCard.ApprovalID,
-					EffectiveMaxCalls: maxCalls,
-				})
+					case OpSetSessionTaint:
+						if req.ClearTaint {
+							_ = writeJSONLine(c, Response{
+								ID: req.ID,
+								OK: true,
+								TaintState: &TaintState{
+									SessionID:    req.SessionID,
+									TaintFlags:   0,
+									ActiveTaints: nil,
+									TaintEpoch:   3,
+								},
+							})
+						} else {
+							_ = writeJSONLine(c, Response{
+								ID: req.ID,
+								OK: true,
+								TaintState: &TaintState{
+									SessionID:    req.SessionID,
+									TaintFlags:   req.TaintFlags,
+									ActiveTaints: req.ActiveTaints,
+									TaintEpoch:   2,
+									TaintReason:  req.TaintReason,
+								},
+							})
+						}
 
-			case OpExecDockerSandbox:
-				if req.DockerRequest == nil || len(req.DockerRequest.Command) == 0 {
-					_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "missing docker command"})
-					continue
-				}
-				if req.DockerRequest.Image == "missing-result" {
-					_ = writeJSONLine(conn, Response{ID: req.ID, OK: true})
-					continue
-				}
-				_ = writeJSONLine(conn, Response{
-					ID: req.ID,
-					OK: true,
-					DockerResult: &DockerExecResult{
-						ExitCode:    0,
-						Stdout:      "hello sandbox\n",
-						Stderr:      "",
-						ContainerID: "ctr_abc",
-						DurationMs:  42,
-					},
-				})
+					case OpRequestHITL:
+						if req.HITLCard == nil || req.TimeoutSec != 30 {
+							_ = writeJSONLine(c, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "invalid hitl payload"})
+							continue
+						}
+						approved := req.HITLCard.ToolName != "rm_rf"
+						decision := "approve_once"
+						maxCalls := 1
+						if !approved {
+							decision = "deny"
+							maxCalls = 0
+						}
+						_ = writeJSONLine(c, Response{
+							ID:                req.ID,
+							OK:                true,
+							Approved:          approved,
+							Decision:          decision,
+							ApprovalID:        req.HITLCard.ApprovalID,
+							EffectiveMaxCalls: maxCalls,
+						})
 
-			default:
-				_ = writeJSONLine(conn, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "unexpected op"})
-			}
+					case OpExecDockerSandbox:
+						if req.DockerRequest == nil || len(req.DockerRequest.Command) == 0 {
+							_ = writeJSONLine(c, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "missing docker command"})
+							continue
+						}
+						if req.DockerRequest.Image == "missing-result" {
+							_ = writeJSONLine(c, Response{ID: req.ID, OK: true})
+							continue
+						}
+						_ = writeJSONLine(c, Response{
+							ID: req.ID,
+							OK: true,
+							DockerResult: &DockerExecResult{
+								ExitCode:    0,
+								Stdout:      "hello sandbox\n",
+								Stderr:      "",
+								ContainerID: "ctr_abc",
+								DurationMs:  42,
+							},
+						})
+
+					default:
+						_ = writeJSONLine(c, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "unexpected op"})
+					}
+				}
+			}(conn)
 		}
 	}()
 
@@ -1316,7 +1321,8 @@ func TestM2ClientServerRoundTrip(t *testing.T) {
 	}
 	defer func() {
 		_ = client.Close()
-		<-done
+		_ = ln.Close()
+		wg.Wait()
 	}()
 
 	consumed, leaseID, rem, err := client.ConsumeScopedLease(ctx, "sess-hit", "fs", "write_file", "hash-1", map[string][]string{"path": {"/workspace/a.txt"}}, 0)
@@ -1463,34 +1469,39 @@ func TestRequestHITLAndDockerLongDeadlineBeyondDefaultTimeout(t *testing.T) {
 		}
 		defer func() { _ = ln.Close() }()
 
-		done := make(chan struct{})
+		var srvWG sync.WaitGroup
 		go func() {
-			defer close(done)
-			conn, aerr := ln.Accept()
-			if aerr != nil {
-				return
-			}
-			defer func() { _ = conn.Close() }()
+			for {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				srvWG.Add(1)
+				go func(c Conn) {
+					defer srvWG.Done()
+					defer func() { _ = c.Close() }()
 
-			r := bufio.NewReader(conn)
-			line, rerr := r.ReadBytes('\n')
-			if rerr != nil {
-				return
+					r := bufio.NewReader(c)
+					line, rerr := r.ReadBytes('\n')
+					if rerr != nil {
+						return
+					}
+					var req Request
+					if jerr := json.Unmarshal(line, &req); jerr != nil {
+						return
+					}
+					time.Sleep(5200 * time.Millisecond)
+					_ = writeJSONLine(c, Response{
+						ID: req.ID,
+						OK: true,
+						DockerResult: &DockerExecResult{
+							ExitCode:   0,
+							Stdout:     "done",
+							DurationMs: 5200,
+						},
+					})
+				}(conn)
 			}
-			var req Request
-			if jerr := json.Unmarshal(line, &req); jerr != nil {
-				return
-			}
-			time.Sleep(5200 * time.Millisecond)
-			_ = writeJSONLine(conn, Response{
-				ID: req.ID,
-				OK: true,
-				DockerResult: &DockerExecResult{
-					ExitCode:   0,
-					Stdout:     "done",
-					DurationMs: 5200,
-				},
-			})
 		}()
 
 		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1501,7 +1512,8 @@ func TestRequestHITLAndDockerLongDeadlineBeyondDefaultTimeout(t *testing.T) {
 		}
 		defer func() {
 			_ = client.Close()
-			<-done
+			_ = ln.Close()
+			srvWG.Wait()
 		}()
 
 		res, err := client.ExecDockerSandbox(context.Background(), "sess-long", "runner", DockerExecRequest{
@@ -1685,5 +1697,334 @@ func TestPhase2B_RuntimeInfoAndLifecycleRPCs(t *testing.T) {
 	obs, err := client.ListObservations(ctx, "fs", 0)
 	if err != nil || len(obs) != 1 || obs[0].ToolName != "read_file" {
 		t.Fatalf("ListObservations: obs=%+v err=%v", obs, err)
+	}
+}
+
+type netPipeCredConn struct {
+	net.Conn
+}
+
+func (c netPipeCredConn) PeerCred() PeerCred {
+	return PeerCred{PID: os.Getpid()}
+}
+
+func serveControlPlaneTestRequests(r *bufio.Reader, w net.Conn) {
+	for {
+		line, rerr := r.ReadBytes('\n')
+		if rerr != nil {
+			return
+		}
+		var req Request
+		if jerr := json.Unmarshal(line, &req); jerr != nil {
+			return
+		}
+		switch req.Op {
+		case OpReloadConfig:
+			_ = writeJSONLine(w, Response{ID: req.ID, OK: true, Reloaded: true})
+		case OpListPendingHITL:
+			_ = writeJSONLine(w, Response{
+				ID: req.ID,
+				OK: true,
+				PendingHITL: []HITLCard{{
+					ApprovalID: "apr_pending_1",
+					SessionID:  "sess-1",
+					ServerID:   "fs",
+					ToolName:   "write_file",
+					RiskLevel:  "high",
+				}},
+			})
+		case OpResolveHITL:
+			_ = writeJSONLine(w, Response{
+				ID:                req.ID,
+				OK:                true,
+				Approved:          req.Decision != "deny",
+				Decision:          req.Decision,
+				ApprovalID:        req.ApprovalID,
+				EffectiveMaxCalls: req.MaxCalls,
+			})
+		case OpListTaintedSessions:
+			_ = writeJSONLine(w, Response{
+				ID: req.ID,
+				OK: true,
+				TaintedSessions: []TaintState{{
+					SessionID:    "sess-tainted",
+					TaintFlags:   1,
+					ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
+					TaintEpoch:   4,
+				}},
+			})
+		case OpQueryAudit:
+			limit := 20
+			if req.AuditFilter != nil && req.AuditFilter.Limit > 0 {
+				limit = req.AuditFilter.Limit
+			}
+			_ = writeJSONLine(w, Response{
+				ID:           req.ID,
+				OK:           true,
+				AuditTotal:   int64(limit),
+				AuditHasMore: true,
+				AuditRecords: []AuditRecord{{
+					Seq:        42,
+					ServerID:   "fs",
+					ToolName:   "read_file",
+					Decision:   "DENY",
+					RiskLevel:  "high",
+					ReasonCode: "RULE_PATH_BOUNDARY",
+					Detail:     "outside workspace",
+				}},
+			})
+		default:
+			_ = writeJSONLine(w, Response{ID: req.ID, OK: false, Code: CodeInvalidRequest, Error: "unknown op"})
+		}
+	}
+}
+
+func TestControlPlaneNewOpsAndSingleConnPipeCompat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	verifyClient := func(t *testing.T, client *Client) {
+		t.Helper()
+		relResp, err := client.ReloadConfig(ctx)
+		if err != nil || !relResp.Reloaded {
+			t.Fatalf("ReloadConfig: resp=%+v err=%v", relResp, err)
+		}
+		cards, err := client.ListPendingHITL(ctx)
+		if err != nil || len(cards) != 1 || cards[0].ApprovalID != "apr_pending_1" {
+			t.Fatalf("ListPendingHITL: cards=%+v err=%v", cards, err)
+		}
+		resResp, err := client.ResolveHITL(ctx, "apr_pending_1", "approve_lease", 3, 120)
+		if err != nil || !resResp.Approved || resResp.EffectiveMaxCalls != 3 || resResp.ApprovalID != "apr_pending_1" {
+			t.Fatalf("ResolveHITL: resp=%+v err=%v", resResp, err)
+		}
+		tainted, err := client.ListTaintedSessions(ctx)
+		if err != nil || len(tainted) != 1 || tainted[0].SessionID != "sess-tainted" {
+			t.Fatalf("ListTaintedSessions: tainted=%+v err=%v", tainted, err)
+		}
+		qResp, err := client.QueryAudit(ctx, AuditQueryFilter{Limit: 5, ServerID: "fs", Decision: "DENY"})
+		if err != nil || qResp.AuditTotal != 5 || !qResp.AuditHasMore || len(qResp.AuditRecords) != 1 {
+			t.Fatalf("QueryAudit: resp=%+v err=%v", qResp, err)
+		}
+		if qResp.AuditRecords[0].ReasonCode != "RULE_PATH_BOUNDARY" || qResp.AuditRecords[0].Detail != "outside workspace" {
+			t.Fatalf("QueryAudit record ReasonCode/Detail mismatch: %+v", qResp.AuditRecords[0])
+		}
+	}
+
+	// 1. Real transport (Dial): independent connections per control-plane RPC.
+	stateDir := t.TempDir()
+	ln, err := Listen(stateDir)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	var wg sync.WaitGroup
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c Conn) {
+				defer wg.Done()
+				defer func() { _ = c.Close() }()
+				serveControlPlaneTestRequests(bufio.NewReader(c), c)
+			}(conn)
+		}
+	}()
+
+	dialClient, err := Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Run("dial_transport", func(t *testing.T) {
+		verifyClient(t, dialClient)
+	})
+	_ = dialClient.Close()
+	_ = ln.Close()
+	wg.Wait()
+
+	// 2. Single-connection net.Pipe() fallback (NewClient with empty stateDir).
+	cSide, sSide := net.Pipe()
+	pipeDone := make(chan struct{})
+	go func() {
+		defer close(pipeDone)
+		defer func() { _ = sSide.Close() }()
+		serveControlPlaneTestRequests(bufio.NewReader(sSide), sSide)
+	}()
+	pipeClient := NewClient(netPipeCredConn{Conn: cSide})
+	t.Run("net_pipe_single_conn", func(t *testing.T) {
+		verifyClient(t, pipeClient)
+	})
+	_ = pipeClient.Close()
+	<-pipeDone
+
+	// 3. EventConfigReloaded & EventPinTrusted JSON roundtrip with ServerID/ToolName.
+	ev := Event{
+		Type:     EventTypeEvent,
+		Event:    EventPinTrusted,
+		Reason:   "trust --force",
+		ServerID: "fs",
+		ToolName: "read_file",
+	}
+	rawEv, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("Marshal Event: %v", err)
+	}
+	var decodedEv Event
+	if err := json.Unmarshal(rawEv, &decodedEv); err != nil {
+		t.Fatalf("Unmarshal Event: %v", err)
+	}
+	if decodedEv != ev || EventConfigReloaded != "config_reloaded" || EventPinTrusted != "pin_trusted" {
+		t.Fatalf("unexpected decoded Event or constants: %+v", decodedEv)
+	}
+}
+
+func TestClientSlowOpsDoNotBlockConcurrentFastRPCs(t *testing.T) {
+	stateDir := t.TempDir()
+	ln, err := Listen(stateDir)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+
+	slowStarted := make(chan struct{})
+	var slowOnce sync.Once
+	releaseSlow := make(chan struct{})
+	var wg sync.WaitGroup
+
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c Conn) {
+				defer wg.Done()
+				defer func() { _ = c.Close() }()
+				r := bufio.NewReader(c)
+				for {
+					line, rerr := r.ReadBytes('\n')
+					if rerr != nil {
+						return
+					}
+					var req Request
+					if jerr := json.Unmarshal(line, &req); jerr != nil {
+						return
+					}
+					switch req.Op {
+					case OpExecDockerSandbox:
+						slowOnce.Do(func() { close(slowStarted) })
+						<-releaseSlow
+						_ = writeJSONLine(c, Response{
+							ID: req.ID,
+							OK: true,
+							DockerResult: &DockerExecResult{
+								ExitCode: 0,
+								Stdout:   "slow-ok",
+							},
+						})
+					case OpGetSessionTaint:
+						_ = writeJSONLine(c, Response{
+							ID: req.ID,
+							OK: true,
+							TaintState: &TaintState{
+								SessionID:  req.SessionID,
+								TaintEpoch: 1,
+							},
+						})
+					case OpVerifyToolPin:
+						_ = writeJSONLine(c, Response{
+							ID: req.ID,
+							OK: true,
+							PinResults: []PinRecord{{
+								ServerID: req.ServerID,
+								ToolName: "echo",
+								Status:   "TRUSTED",
+							}},
+						})
+					default:
+						_ = writeJSONLine(c, Response{ID: req.ID, OK: true})
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() {
+		_ = client.Close()
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	slowErrCh := make(chan error, 1)
+	go func() {
+		res, derr := client.ExecDockerSandbox(ctx, "sess-slow", "runner", DockerExecRequest{
+			Image:     "alpine:3.20",
+			Command:   []string{"sleep", "1"},
+			TimeoutMs: 2000,
+		})
+		if derr != nil {
+			slowErrCh <- derr
+			return
+		}
+		if res.Stdout != "slow-ok" {
+			slowErrCh <- fmt.Errorf("unexpected stdout %q", res.Stdout)
+			return
+		}
+		slowErrCh <- nil
+	}()
+
+	// 确保慢操作已在服务端阻塞，再并发发起 GetSessionTaint / VerifyToolPins。
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		close(releaseSlow)
+		t.Fatal("timed out waiting for slow ExecDockerSandbox to reach server")
+	}
+
+	fastStart := time.Now()
+	var fastWG sync.WaitGroup
+	fastErrs := make(chan error, 20)
+	for i := 0; i < 10; i++ {
+		fastWG.Add(2)
+		go func(idx int) {
+			defer fastWG.Done()
+			if _, gerr := client.GetSessionTaint(ctx, fmt.Sprintf("sess-%d", idx)); gerr != nil {
+				fastErrs <- fmt.Errorf("GetSessionTaint %d: %w", idx, gerr)
+			}
+		}(i)
+		go func(idx int) {
+			defer fastWG.Done()
+			if _, verr := client.VerifyToolPins(ctx, "fs", true, []PinVerifyInput{{
+				ToolName:       "echo",
+				PinHash:        "h1",
+				SchemaSnapshot: "{}",
+			}}); verr != nil {
+				fastErrs <- fmt.Errorf("VerifyToolPins %d: %w", idx, verr)
+			}
+		}(i)
+	}
+	fastWG.Wait()
+	close(fastErrs)
+	fastElapsed := time.Since(fastStart)
+
+	// 此时 ExecDockerSandbox 仍被 releaseSlow 阻塞，所有快操作应已完成且未受 c.mu 队头阻塞。
+	close(releaseSlow)
+
+	for ferr := range fastErrs {
+		t.Fatalf("concurrent fast RPC failed while slow op blocked: %v", ferr)
+	}
+	if fastElapsed > time.Second {
+		t.Fatalf("fast RPCs took too long (%v) while slow op blocked", fastElapsed)
+	}
+	if serr := <-slowErrCh; serr != nil {
+		t.Fatalf("slow ExecDockerSandbox failed: %v", serr)
 	}
 }
