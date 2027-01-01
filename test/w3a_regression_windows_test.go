@@ -73,6 +73,7 @@ func TestW3A_SBX01_WindowsLowILAndJobLimit(t *testing.T) {
 		Layer2: sandbox.Layer2Config{
 			WriteTokenFile:      true,
 			RequireDirIsolation: true,
+			LowIntegrity:        true,
 			MemoryLimitBytes:    256 * 1024 * 1024,
 		},
 	})
@@ -154,6 +155,7 @@ func TestW3AChallenger_SBX01_JobMemoryOverflowClampAndV8Reserve(t *testing.T) {
 		Layer2: sandbox.Layer2Config{
 			WriteTokenFile:      true,
 			RequireDirIsolation: true,
+			LowIntegrity:        true,
 			MemoryLimitBytes:    (^uint64(0)) / 4, // triggers *8 overflow clamping to ^uintptr(0)
 		},
 	})
@@ -166,5 +168,33 @@ func TestW3AChallenger_SBX01_JobMemoryOverflowClampAndV8Reserve(t *testing.T) {
 	_ = mp.Close()
 	if !strings.Contains(outBuf.String(), "IL_SID=S-1-16-4096;V8_OK=1") {
 		t.Fatalf("expected Low IL S-1-16-4096 and V8_OK=1, got stdout=%q stderr=%q", outBuf.String(), errBuf.String())
+	}
+}
+
+func TestW3A_SBX01_DefaultMediumILAndV8Reserve(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var outBuf, errBuf testutil.SyncBuffer
+	mp, err := sandbox.StartProcess(ctx, sandbox.ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperW3AWindowsProcess$"},
+		Env:     []string{"WARDCAGE_W3A_WIN_HELPER=check_low_il_and_v8"},
+		Stdout:  &outBuf,
+		Stderr:  &errBuf,
+		Layer2: sandbox.Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(default medium IL): %v", err)
+	}
+	if err := mp.Wait(); err != nil {
+		t.Fatalf("helper wait failed: %v (stdout=%q stderr=%q)", err, outBuf.String(), errBuf.String())
+	}
+	_ = mp.Close()
+	if !strings.Contains(outBuf.String(), "IL_SID=S-1-16-8192;V8_OK=1") {
+		t.Fatalf("expected Medium IL S-1-16-8192 and V8_OK=1 when LowIntegrity=false, got stdout=%q stderr=%q", outBuf.String(), errBuf.String())
 	}
 }

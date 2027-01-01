@@ -215,6 +215,11 @@ func (h *fpBenchHITLClient) RequestHITL(_ context.Context, card policy.HITLCard,
 
 func fpBenchIsolateEnv(t *testing.T) (homeDir, stateDir, wsDir string) {
 	t.Helper()
+	if os.Getenv("GOPATH") == "" {
+		if origHome, err := os.UserHomeDir(); err == nil && origHome != "" {
+			t.Setenv("GOPATH", filepath.Join(origHome, "go"))
+		}
+	}
 	homeDir = t.TempDir()
 	stateDir = filepath.Join(homeDir, ".wardcage")
 	wsDir = filepath.Join(homeDir, "workspace")
@@ -484,8 +489,8 @@ func fpBenchContextualClassify(t *testing.T, toolName string, args map[string]an
 }
 
 func TestPhase2B_ZeroFPBenchmark(t *testing.T) {
-	_, _, _ = fpBenchIsolateEnv(t)
 	binPath := testutil.BuildCLI(t)
+	_, _, _ = fpBenchIsolateEnv(t)
 
 	samples := fpBenchBuildSamples(t, binPath)
 

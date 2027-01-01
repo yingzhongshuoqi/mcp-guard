@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1269,8 +1270,12 @@ func TestM2_Acceptance_TC15_Docker(t *testing.T) {
 		if len(createdPayloads) != 3 {
 			t.Fatalf("expected 3 created containers, got %d", len(createdPayloads))
 		}
+		wantUser := "10001:10001"
+		if runtime.GOOS == "linux" && os.Getuid() > 0 {
+			wantUser = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+		}
 		p := createdPayloads[0]
-		if p.User != "10001:10001" || !p.HostConfig.ReadonlyRootfs || p.HostConfig.NetworkMode != "none" ||
+		if p.User != wantUser || !p.HostConfig.ReadonlyRootfs || p.HostConfig.NetworkMode != "none" ||
 			p.HostConfig.PidsLimit != 64 || p.HostConfig.Memory != 256*1024*1024 || len(p.HostConfig.Binds) == 0 {
 			t.Fatalf("hardening baseline mismatch in DockerCreatePayload: %+v", p)
 		}
@@ -1348,8 +1353,12 @@ func TestM2_Acceptance_TC15_Docker(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Daemon.ExecDockerSandbox live failed: %v", err)
 		}
+		wantUID := "10001"
+		if runtime.GOOS == "linux" && os.Getuid() > 0 {
+			wantUID = strconv.Itoa(os.Getuid())
+		}
 		combined := res.Stdout + "\n" + res.Stderr
-		if !strings.Contains(combined, "UID=10001") || !strings.Contains(combined, "RO_OK") {
+		if !strings.Contains(combined, "UID="+wantUID) || !strings.Contains(combined, "RO_OK") {
 			t.Fatalf("unexpected live docker sandbox output:\n%s", combined)
 		}
 	})
