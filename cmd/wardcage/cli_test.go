@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
@@ -1008,5 +1009,250 @@ func TestSandboxShimEarlyDispatch(t *testing.T) {
 	}
 	if !strings.Contains(shimErr.String(), "wardcage __sandbox-shim:") {
 		t.Fatalf("expected __sandbox-shim diagnostic on stderr, got %q", shimErr.String())
+	}
+}
+
+func TestM3B_TrustKillJSONAndHITLTaintCommands(t *testing.T) {
+	stateDir := t.TempDir()
+	wsDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
+	cfgYAML := fmt.Sprintf("version: 1\ndaemon:\n  listen: \"127.0.0.1:0\"\nsecurity:\n  allowed_workspace_roots:\n    - %q\n", wsDir)
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dCtx, dCancel := context.WithCancel(context.Background())
+	var dOut, dErr syncBuffer
+	dDone := make(chan int, 1)
+	go func() {
+		dDone <- runWithContext(dCtx, []string{"daemon", "--config", cfgPath, "--state-dir", stateDir, "--listen", "127.0.0.1:0"}, strings.NewReader(""), &dOut, &dErr)
+	}()
+
+	var client *ipc.Client
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		dialCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		c, err := ipc.Dial(dialCtx, stateDir)
+		if err == nil {
+			if _, perr := c.Ping(dialCtx); perr == nil {
+				cancel()
+				client = c
+				break
+			}
+			_ = c.Close()
+		}
+		cancel()
+		time.Sleep(25 * time.Millisecond)
+	}
+	if client == nil {
+		dCancel()
+		<-dDone
+		t.Fatalf("daemon not ready: %s", dErr.String())
+	}
+	defer func() {
+		_ = client.Close()
+		dCancel()
+		if code := <-dDone; code != 0 {
+			t.Fatalf("daemon exited %d: %s", code, dErr.String())
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	// 1. trust --json 输出 agentEnvelope
+	if _, err := client.VerifyToolPins(ctx, "srv_json", false, []ipc.PinVerifyInput{
+		{ToolName: "t_one", PinHash: "hash_t1", SchemaSnapshot: `{"name":"t_one"}`},
+	}); err != nil {
+		t.Fatalf("VerifyToolPins: %v", err)
+	}
+	var trustOut, trustErr bytes.Buffer
+	if code := run([]string{"trust", "srv_json", "--tool", "t_one", "--state-dir", stateDir, "--json"}, nil, &trustOut, &trustErr); code != 0 {
+		t.Fatalf("trust --json failed (%d): %s", code, trustErr.String())
+	}
+	var trustEnv agentEnvelope
+	if err := json.Unmarshal(trustOut.Bytes(), &trustEnv); err != nil || !trustEnv.OK || trustEnv.Command != "trust" {
+		t.Fatalf("unexpected trust --json envelope: %+v err=%v", trustEnv, err)
+	}
+
+	// 2. taint list & taint clear (拒绝无 --confirm / 空 --reason，传 --confirm 审计清污)
+	if _, err := client.SetSessionTaint(ctx, "sess_taint_cli", policy.TaintUntrustedExternal, nil, "fetched external html", false); err != nil {
+		t.Fatalf("SetSessionTaint: %v", err)
+	}
+	var tListOut, tListErr bytes.Buffer
+	if code := run([]string{"taint", "list", "--state-dir", stateDir, "--json"}, nil, &tListOut, &tListErr); code != 0 {
+		t.Fatalf("taint list --json failed (%d): %s", code, tListErr.String())
+	}
+	if !strings.Contains(tListOut.String(), "sess_taint_cli") {
+		t.Fatalf("expected sess_taint_cli in taint list, got:\n%s", tListOut.String())
+	}
+
+	// 缺少 --confirm 拒绝，退出码 2
+	var tRefuseOut, tRefuseErr bytes.Buffer
+	if code := run([]string{"taint", "clear", "--session-id", "sess_taint_cli", "--reason", "reviewed", "--state-dir", stateDir}, nil, &tRefuseOut, &tRefuseErr); code != 2 {
+		t.Fatalf("expected exit 2 when --confirm missing, got %d", code)
+	}
+	// 空 --reason 拒绝，退出码 2
+	var tNoReasonOut, tNoReasonErr bytes.Buffer
+	if code := run([]string{"taint", "clear", "--session-id", "sess_taint_cli", "--reason", "   ", "--confirm", "--state-dir", stateDir}, nil, &tNoReasonOut, &tNoReasonErr); code != 2 {
+		t.Fatalf("expected exit 2 when --reason empty, got %d", code)
+	}
+
+	// 完整参数清污成功
+	var tClearOut, tClearErr bytes.Buffer
+	if code := run([]string{"taint", "clear", "--session-id", "sess_taint_cli", "--reason", "operator verified", "--confirm", "--state-dir", stateDir, "--json"}, nil, &tClearOut, &tClearErr); code != 0 {
+		t.Fatalf("taint clear failed (%d): %s", code, tClearErr.String())
+	}
+	var tClearEnv agentEnvelope
+	if err := json.Unmarshal(tClearOut.Bytes(), &tClearEnv); err != nil || !tClearEnv.OK || tClearEnv.Command != "taint clear" {
+		t.Fatalf("unexpected taint clear envelope: %+v err=%v", tClearEnv, err)
+	}
+	taintedAfter, err := client.ListTaintedSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListTaintedSessions after clear: %v", err)
+	}
+	if len(taintedAfter) != 0 {
+		t.Fatalf("expected 0 tainted sessions after clear, got %+v", taintedAfter)
+	}
+
+	// 3. hitl list / approve (lease) / deny / watch (非交互 JSON + 交互单键 y/k)
+	hitlResp1 := make(chan *ipc.Response, 1)
+	hitlErr1 := make(chan error, 1)
+	go func() {
+		r, rerr := client.RequestHITL(ctx, ipc.HITLCard{
+			ApprovalID:          "hitl_cli_lease",
+			SessionID:           "sess_hitl",
+			ServerID:            "srv_hitl",
+			ToolName:            "write_file",
+			RiskLevel:           "high",
+			AllowMultiCallLease: true,
+			NormalizedArgs: ipc.HITLNormalizedArgs{
+				ResolvedPaths: map[string][]string{"path": {filepath.Join(wsDir, "a.txt")}},
+			},
+			SuggestedLeaseScope: map[string][]string{"path": {filepath.Join(wsDir, "a.txt")}},
+		}, 15)
+		hitlResp1 <- r
+		hitlErr1 <- rerr
+	}()
+
+	// 等待卡片进入 pending 队列
+	waitPending := func(wantID string) {
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			var lOut, lErr bytes.Buffer
+			if c := run([]string{"hitl", "list", "--state-dir", stateDir, "--json"}, nil, &lOut, &lErr); c == 0 && strings.Contains(lOut.String(), wantID) {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("pending HITL card %s did not appear", wantID)
+	}
+	waitPending("hitl_cli_lease")
+
+	var appOut, appErr bytes.Buffer
+	if code := run([]string{"hitl", "approve", "hitl_cli_lease", "--max-calls", "3", "--ttl-sec", "120", "--state-dir", stateDir, "--json"}, nil, &appOut, &appErr); code != 0 {
+		t.Fatalf("hitl approve failed (%d): %s", code, appErr.String())
+	}
+	var appEnv agentEnvelope
+	if err := json.Unmarshal(appOut.Bytes(), &appEnv); err != nil || !appEnv.OK || appEnv.Command != "hitl approve" {
+		t.Fatalf("unexpected hitl approve envelope: %+v err=%v", appEnv, err)
+	}
+	if r1err := <-hitlErr1; r1err != nil {
+		t.Fatalf("RequestHITL 1 err: %v", r1err)
+	}
+	r1 := <-hitlResp1
+	if r1 == nil || !r1.Approved || r1.Decision != "approve_lease" {
+		t.Fatalf("expected approve_lease on RequestHITL 1, got %+v", r1)
+	}
+
+	// 第 2 次 HITL 请求：hitl deny
+	hitlResp2 := make(chan *ipc.Response, 1)
+	hitlErr2 := make(chan error, 1)
+	go func() {
+		r, rerr := client.RequestHITL(ctx, ipc.HITLCard{
+			ApprovalID: "hitl_cli_deny",
+			SessionID:  "sess_hitl",
+			ServerID:   "srv_hitl",
+			ToolName:   "delete_file",
+			RiskLevel:  "critical",
+		}, 15)
+		hitlResp2 <- r
+		hitlErr2 <- rerr
+	}()
+	waitPending("hitl_cli_deny")
+
+	var denyOut, denyErr bytes.Buffer
+	if code := run([]string{"hitl", "deny", "--state-dir", stateDir, "--json", "hitl_cli_deny"}, nil, &denyOut, &denyErr); code != 0 {
+		t.Fatalf("hitl deny failed (%d): %s", code, denyErr.String())
+	}
+	if r2err := <-hitlErr2; r2err != nil {
+		t.Fatalf("RequestHITL 2 err: %v", r2err)
+	}
+	r2 := <-hitlResp2
+	if r2 == nil || r2.Approved || r2.Decision != "deny" {
+		t.Fatalf("expected deny on RequestHITL 2, got %+v", r2)
+	}
+
+	// 第 3 次 HITL 请求：hitl watch 交互模式输入 'y' 批准
+	hitlResp3 := make(chan *ipc.Response, 1)
+	hitlErr3 := make(chan error, 1)
+	go func() {
+		r, rerr := client.RequestHITL(ctx, ipc.HITLCard{
+			ApprovalID: "hitl_cli_watch_y",
+			SessionID:  "sess_hitl",
+			ServerID:   "srv_hitl",
+			ToolName:   "run_test",
+			RiskLevel:  "high",
+		}, 15)
+		hitlResp3 <- r
+		hitlErr3 <- rerr
+	}()
+	waitPending("hitl_cli_watch_y")
+
+	wCtx, wCancel := context.WithCancel(context.Background())
+	inR, inW := io.Pipe()
+	var wOut, wErr syncBuffer
+	wDone := make(chan int, 1)
+	go func() {
+		wDone <- runWithContext(wCtx, []string{"hitl", "watch", "--interval", "50ms", "--state-dir", stateDir}, inR, &wOut, &wErr)
+	}()
+
+	dlWatch := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dlWatch) {
+		if strings.Contains(wOut.String(), "hitl_cli_watch_y") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_, _ = io.WriteString(inW, "y\n")
+	if r3err := <-hitlErr3; r3err != nil {
+		wCancel()
+		_ = inW.Close()
+		<-wDone
+		t.Fatalf("RequestHITL 3 err: %v", r3err)
+	}
+	r3 := <-hitlResp3
+	if r3 == nil || !r3.Approved || r3.Decision != "approve_once" {
+		wCancel()
+		_ = inW.Close()
+		<-wDone
+		t.Fatalf("expected approve_once via hitl watch [y], got %+v", r3)
+	}
+	wCancel()
+	_ = inW.Close()
+	if code := <-wDone; code != 0 {
+		t.Fatalf("hitl watch exited %d: %s", code, wErr.String())
+	}
+
+	// 4. kill --json 输出标准 agentEnvelope
+	var killOut, killErr bytes.Buffer
+	if code := run([]string{"kill", "--state-dir", stateDir, "--json"}, nil, &killOut, &killErr); code != 0 {
+		t.Fatalf("kill --json failed (%d): %s", code, killErr.String())
+	}
+	var killEnv agentEnvelope
+	if err := json.Unmarshal(killOut.Bytes(), &killEnv); err != nil || !killEnv.OK || killEnv.Command != "kill" {
+		t.Fatalf("unexpected kill --json envelope: %+v err=%v", killEnv, err)
+	}
+	if strings.Contains(killOut.String(), "#token=") {
+		t.Fatalf("kill --json leaked #token=: %s", killOut.String())
 	}
 }

@@ -2,13 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 )
 
@@ -376,5 +380,248 @@ func TestInitCLISubprocessNeverMutatesUserClientConfigs(t *testing.T) {
 		if string(got) != want {
 			t.Fatalf("client config %q was modified! got=%q want=%q", p, string(got), want)
 		}
+	}
+}
+
+func TestM3B_GlobalFlagsLevenshteinAndCompletion(t *testing.T) {
+	// 1. 任意位置全局标志（--lang / -q / --no-color / --non-interactive）及 "--" 透传隔离。
+	t.Setenv("WARDCAGE_STATE_DIR", t.TempDir())
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
+	cfgYAML := "version: 1\nsecurity:\n  default_action: deny\n  namespace_prefix: false\nservers:\n  s1:\n    transport: stdio\n    trust_on_first_use: true\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 将 -q 和 --no-color 置于子命令之后、"--" 之前，同时在 "--" 之后携带同名子进程参数；
+	// 期望：-q 抑制 "loaded config" stderr 提示，且 "--" 之后参数原样透传给 mock-stdio。
+	t.Setenv(envCLITestHelper, "mock-stdio")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var errBuf syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		defer func() { _ = outW.Close() }()
+		done <- runWithContext(context.Background(), []string{
+			"--no-color",
+			"wrap",
+			"--standalone",
+			"--server-id", "s1",
+			"--config", cfgPath,
+			"--state-dir", t.TempDir(),
+			"-q",
+			"--",
+			exe, "--no-color", "-q", "--lang", "en",
+		}, inR, outW, &errBuf)
+	}()
+
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`+"\n")
+	var initLine string
+	buf := make([]byte, 4096)
+	n, _ := outR.Read(buf)
+	initLine = string(buf[:n])
+	_ = inW.Close()
+	if code := <-done; code != 0 {
+		t.Fatalf("wrap with -q failed (%d): stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(initLine, `"protocolVersion"`) {
+		t.Fatalf("expected valid initialize response, got %q", initLine)
+	}
+	if strings.Contains(errBuf.String(), "loaded config") {
+		t.Fatalf("-q/--quiet must suppress loaded config stderr message, got %q", errBuf.String())
+	}
+
+	// 2. 未知子命令 Levenshtein 距离 <= 2 拼写纠错（双语）与不误报。
+	for _, tc := range []struct {
+		args    []string
+		wantSub string
+	}{
+		{[]string{"--lang", "en", "statu"}, `Did you mean "status"?`},
+		{[]string{"--lang", "en", "confg"}, `Did you mean "config"?`},
+		{[]string{"--lang", "zh", "loogs"}, `你是不是想输入 "logs"`},
+		{[]string{"--lang", "en", "taintz"}, `Did you mean "taint"?`},
+	} {
+		var out, eBuf bytes.Buffer
+		code := run(tc.args, nil, &out, &eBuf)
+		if code != 2 {
+			t.Fatalf("args %v: expected exit 2, got %d", tc.args, code)
+		}
+		if !strings.Contains(eBuf.String(), tc.wantSub) {
+			t.Fatalf("args %v: expected stderr to contain %q, got:\n%s", tc.args, tc.wantSub, eBuf.String())
+		}
+	}
+
+	// 距离 > 2 或以 "-" 开头的非法标志不应误报 Did you mean。
+	for _, args := range [][]string{{"zzzzzzzz"}, {"--bogus-flag"}} {
+		var out, eBuf bytes.Buffer
+		if code := run(args, nil, &out, &eBuf); code != 2 {
+			t.Fatalf("args %v: expected exit 2, got %d", args, code)
+		}
+		if strings.Contains(eBuf.String(), "Did you mean") {
+			t.Fatalf("args %v: unexpected Did you mean suggestion in:\n%s", args, eBuf.String())
+		}
+	}
+
+	// 3. completion <bash|zsh|fish|powershell> 与 help 覆盖。
+	for _, tc := range []struct {
+		shell string
+		want  string
+	}{
+		{"bash", "_wardcage_completions"},
+		{"zsh", "#compdef wardcage"},
+		{"fish", "complete -c wardcage"},
+		{"powershell", "Register-ArgumentCompleter"},
+	} {
+		var out, eBuf bytes.Buffer
+		code := run([]string{"completion", tc.shell}, nil, &out, &eBuf)
+		if code != 0 || eBuf.Len() != 0 {
+			t.Fatalf("completion %s failed: code=%d stderr=%q", tc.shell, code, eBuf.String())
+		}
+		s := out.String()
+		for _, sub := range []string{tc.want, "status", "logs", "config", "hitl", "taint", "completion"} {
+			if !strings.Contains(s, sub) {
+				t.Fatalf("completion %s missing %q", tc.shell, sub)
+			}
+		}
+	}
+	var badCompOut, badCompErr bytes.Buffer
+	if code := run([]string{"completion", "tcsh"}, nil, &badCompOut, &badCompErr); code != 2 {
+		t.Fatalf("expected exit 2 for unsupported shell, got %d", code)
+	}
+
+	// 4. 顶层 help 与各新命令 help 均应正常返回 0。
+	for _, sub := range []string{"logs", "config", "status", "hitl", "taint", "completion"} {
+		var out, eBuf bytes.Buffer
+		if code := run([]string{"help", sub}, nil, &out, &eBuf); code != 0 || out.Len() == 0 {
+			t.Fatalf("help %s failed: code=%d stderr=%q", sub, code, eBuf.String())
+		}
+	}
+}
+
+func TestM3B_TrailingGlobalFlagsRegression(t *testing.T) {
+	// 1. wrap 后置 --lang zh --non-interactive（在 `--` 之前生效，而 `--` 之后参数原样透传给子进程）
+	stateDir := t.TempDir()
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "wardcage.yaml")
+	cfgYAML := "version: 1\nsecurity:\n  default_action: deny\n  namespace_prefix: false\nservers:\n  s1:\n    transport: stdio\n    trust_on_first_use: true\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(envCLITestHelper, "mock-stdio")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var errBuf syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		defer func() { _ = outW.Close() }()
+		done <- runWithContext(context.Background(), []string{
+			"wrap",
+			"--standalone",
+			"--config", cfgPath,
+			"--state-dir", stateDir,
+			"--server-id", "s1",
+			"--lang", "zh",
+			"--non-interactive",
+			"--",
+			exe, "--lang", "en", "--non-interactive",
+		}, inR, outW, &errBuf)
+	}()
+
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`+"\n")
+	buf := make([]byte, 4096)
+	n, _ := outR.Read(buf)
+	initLine := string(buf[:n])
+	_ = inW.Close()
+	if code := <-done; code != 0 {
+		t.Fatalf("wrap with trailing --lang/--non-interactive failed (%d): stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(initLine, `"protocolVersion"`) {
+		t.Fatalf("expected valid initialize response, got %q", initLine)
+	}
+	if !strings.Contains(errBuf.String(), "已加载配置") {
+		t.Fatalf("expected zh loaded config message on stderr, got %q", errBuf.String())
+	}
+
+	// 2. proxy --help --lang zh 不得报 rc=2
+	var proxyOut, proxyErr bytes.Buffer
+	if code := run([]string{"proxy", "--help", "--lang", "zh"}, nil, &proxyOut, &proxyErr); code != 0 || proxyErr.Len() != 0 {
+		t.Fatalf("proxy --help --lang zh failed: code=%d stderr=%q", code, proxyErr.String())
+	}
+
+	// 3. completion bash --lang zh 与直调 runCompletionCommand([]string{"bash", "--lang", "zh"}) 均返回 0
+	var compOut, compErr bytes.Buffer
+	if code := run([]string{"completion", "bash", "--lang", "zh"}, nil, &compOut, &compErr); code != 0 || compErr.Len() != 0 {
+		t.Fatalf("completion bash --lang zh failed: code=%d stderr=%q", code, compErr.String())
+	}
+	if !strings.Contains(compOut.String(), "_wardcage_completions") {
+		t.Fatalf("unexpected completion bash output: %q", compOut.String())
+	}
+
+	compOut.Reset()
+	compErr.Reset()
+	if code := runCompletionCommand(context.Background(), []string{"bash", "--lang", "zh", "--non-interactive"}, &compOut, &compErr); code != 0 || compErr.Len() != 0 {
+		t.Fatalf("direct runCompletionCommand trailing flags failed: code=%d stderr=%q", code, compErr.String())
+	}
+
+	// 4. ui --open --lang zh --non-interactive 不打开浏览器且返回 0
+	uiStateDir := t.TempDir()
+	dCtx, dCancel := context.WithCancel(context.Background())
+	var dOut, dErr syncBuffer
+	dDone := make(chan int, 1)
+	go func() {
+		dDone <- runWithContext(dCtx, []string{"daemon", "--state-dir", uiStateDir, "--listen", "127.0.0.1:0"}, strings.NewReader(""), &dOut, &dErr)
+	}()
+	defer func() {
+		dCancel()
+		<-dDone
+	}()
+
+	// 等待 daemon 就绪
+	var uiReady bool
+	dl := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		dialCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		c, derr := ipc.Dial(dialCtx, uiStateDir)
+		if derr == nil {
+			_, perr := c.Ping(dialCtx)
+			_ = c.Close()
+			if perr == nil {
+				cancel()
+				uiReady = true
+				break
+			}
+		}
+		cancel()
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !uiReady {
+		t.Fatalf("daemon for ui test not ready: %s", dErr.String())
+	}
+
+	origOpenBrowser := openBrowserFn
+	browserCalled := false
+	openBrowserFn = func(string) error {
+		browserCalled = true
+		return nil
+	}
+	t.Cleanup(func() { openBrowserFn = origOpenBrowser })
+
+	var uiOut, uiErr bytes.Buffer
+	if code := run([]string{"ui", "--open", "--state-dir", uiStateDir, "--lang", "zh", "--non-interactive"}, nil, &uiOut, &uiErr); code != 0 {
+		t.Fatalf("ui --open --lang zh --non-interactive failed: code=%d stderr=%q", code, uiErr.String())
+	}
+	if browserCalled {
+		t.Fatal("ui --non-interactive must not launch browser")
+	}
+	if !strings.Contains(uiOut.String(), "http://127.0.0.1:") {
+		t.Fatalf("expected launch URL on stdout, got %q", uiOut.String())
 	}
 }

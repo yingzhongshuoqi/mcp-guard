@@ -13,22 +13,32 @@ import (
 	"time"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
 func runPolicyKeygen(args []string, stdout, stderr io.Writer) int {
+	return runPolicyKeygenWithContext(context.Background(), args, stdout, stderr)
+}
+
+func runPolicyKeygenWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage policy keygen --priv <path> --pub <path> [--force] [--json]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("policy keygen", flag.ContinueOnError)
 	var (
-		privPath string
-		pubPath  string
-		force    bool
-		jsonFlag bool
+		privPath       string
+		pubPath        string
+		force          bool
+		langFlag       string
+		nonInteractive bool
+		jsonFlag       bool
 	)
 	fs.StringVar(&privPath, "priv", "", "Output path for Ed25519 private key PEM (0600)")
 	fs.StringVar(&pubPath, "pub", "", "Output path for Ed25519 public key PEM (0644)")
 	fs.BoolVar(&force, "force", false, "Overwrite existing key files")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -44,6 +54,19 @@ func runPolicyKeygen(args []string, stdout, stderr io.Writer) int {
 		}
 		return code
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage policy keygen: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "policy keygen",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	_ = nonInteractive
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 		fmt.Fprintf(stderr, "wardcage policy keygen: %s\n", msg)
@@ -203,21 +226,30 @@ func runPolicyKeygen(args []string, stdout, stderr io.Writer) int {
 }
 
 func runPolicyBundle(args []string, stdout, stderr io.Writer) int {
+	return runPolicyBundleWithContext(context.Background(), args, stdout, stderr)
+}
+
+func runPolicyBundleWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage policy bundle --config <yaml> --key <priv> --out <bundle.json> [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("policy bundle", flag.ContinueOnError)
 	var (
-		configPath   string
-		keyPath      string
-		outPath      string
-		pinsLockPath string
-		expiresFlag  string
-		jsonFlag     bool
+		configPath     string
+		keyPath        string
+		outPath        string
+		pinsLockPath   string
+		expiresFlag    string
+		langFlag       string
+		nonInteractive bool
+		jsonFlag       bool
 	)
 	fs.StringVar(&configPath, "config", "", "Input wardcage.yaml policy file path")
 	fs.StringVar(&keyPath, "key", "", "Ed25519 private key file path")
 	fs.StringVar(&outPath, "out", "", "Output signed bundle JSON path")
 	fs.StringVar(&pinsLockPath, "pins-lock", "", "Optional wardcage-pins.lock file to embed in the bundle")
 	fs.StringVar(&expiresFlag, "expires", "", "Optional expiration duration from now (e.g. 720h, 24h)")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -233,6 +265,19 @@ func runPolicyBundle(args []string, stdout, stderr io.Writer) int {
 		}
 		return code
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage policy bundle: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "policy bundle",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	_ = nonInteractive
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 		fmt.Fprintf(stderr, "wardcage policy bundle: %s\n", msg)
@@ -422,19 +467,28 @@ func runPolicyBundle(args []string, stdout, stderr io.Writer) int {
 }
 
 func runPolicyVerify(args []string, stdout, stderr io.Writer) int {
+	return runPolicyVerifyWithContext(context.Background(), args, stdout, stderr)
+}
+
+func runPolicyVerifyWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage policy verify --bundle <bundle.json> --pub <pub> [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("policy verify", flag.ContinueOnError)
 	var (
 		bundlePath        string
 		pubPath           string
 		extractConfigPath string
 		extractPinsPath   string
+		langFlag          string
+		nonInteractive    bool
 		jsonFlag          bool
 	)
 	fs.StringVar(&bundlePath, "bundle", "", "Signed policy bundle JSON path")
 	fs.StringVar(&pubPath, "pub", "", "Ed25519 public key file path")
 	fs.StringVar(&extractConfigPath, "extract-config", "", "Optional output path to extract verified policy YAML")
 	fs.StringVar(&extractPinsPath, "extract-pins", "", "Optional output path to extract verified wardcage-pins.lock JSON")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -450,6 +504,19 @@ func runPolicyVerify(args []string, stdout, stderr io.Writer) int {
 		}
 		return code
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage policy verify: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "policy verify",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	_ = nonInteractive
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 		fmt.Fprintf(stderr, "wardcage policy verify: %s\n", msg)
@@ -692,18 +759,23 @@ Run "wardcage policy pins <subcommand> --help" for subcommand flags.
 
 func runPolicyPinsExport(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage policy pins export --out <wardcage-pins.lock> [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("policy pins export", flag.ContinueOnError)
 	var (
-		outPath      string
-		serverID     string
-		stateDirFlag string
-		configPath   string
-		jsonFlag     bool
+		outPath        string
+		serverID       string
+		stateDirFlag   string
+		configPath     string
+		langFlag       string
+		nonInteractive bool
+		jsonFlag       bool
 	)
 	fs.StringVar(&outPath, "out", "", "Output wardcage-pins.lock file path")
 	fs.StringVar(&serverID, "server-id", "", "Filter exported pins to a single server_id")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -719,6 +791,19 @@ func runPolicyPinsExport(ctx context.Context, args []string, stdout, stderr io.W
 		}
 		return code
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage policy pins export: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "policy pins export",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	_ = nonInteractive
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 		fmt.Fprintf(stderr, "wardcage policy pins export: %s\n", msg)
@@ -847,18 +932,23 @@ func runPolicyPinsExport(ctx context.Context, args []string, stdout, stderr io.W
 
 func runPolicyPinsVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage policy pins verify --lock <wardcage-pins.lock> [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("policy pins verify", flag.ContinueOnError)
 	var (
-		lockPath     string
-		serverID     string
-		stateDirFlag string
-		configPath   string
-		jsonFlag     bool
+		lockPath       string
+		serverID       string
+		stateDirFlag   string
+		configPath     string
+		langFlag       string
+		nonInteractive bool
+		jsonFlag       bool
 	)
 	fs.StringVar(&lockPath, "lock", "", "Path to wardcage-pins.lock file")
 	fs.StringVar(&serverID, "server-id", "", "Filter live pins to a single server_id")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -874,6 +964,19 @@ func runPolicyPinsVerify(ctx context.Context, args []string, stdout, stderr io.W
 		}
 		return code
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage policy pins verify: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "policy pins verify",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	_ = nonInteractive
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 		fmt.Fprintf(stderr, "wardcage policy pins verify: %s\n", msg)

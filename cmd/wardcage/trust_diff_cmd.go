@@ -225,6 +225,19 @@ func RunTrustDiffCommand(
 	lang i18n.Lang,
 	stdout, stderr io.Writer,
 ) int {
+	return RunTrustDiffCommandWithJSON(ctx, cfg, stateDir, serverID, toolName, force, false, lang, stdout, stderr)
+}
+
+// RunTrustDiffCommandWithJSON executes `wardcage trust --diff` with optional `--json`
+// standard agentEnvelope output while keeping non-`--json` output unchanged.
+func RunTrustDiffCommandWithJSON(
+	ctx context.Context,
+	cfg *config.Config,
+	stateDir, serverID, toolName string,
+	force, jsonFlag bool,
+	lang i18n.Lang,
+	stdout, stderr io.Writer,
+) int {
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -237,6 +250,15 @@ func RunTrustDiffCommand(
 	pins, err := ListToolPinsForTrust(ctx, cfg, stateDir, serverID)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "trust",
+				OK:       false,
+				ExitCode: 1,
+				Daemon:   collectDaemonStatus(ctx, stateDir),
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
@@ -249,12 +271,40 @@ func RunTrustDiffCommand(
 	}
 	if len(matched) == 0 {
 		fmt.Fprintf(stderr, "wardcage trust: %v\n", store.ErrPinNotFound)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "trust",
+				OK:       false,
+				ExitCode: 1,
+				Daemon:   collectDaemonStatus(ctx, stateDir),
+				Errors:   []string{store.ErrPinNotFound.Error()},
+			})
+		}
 		return 1
 	}
 
-	fmt.Fprint(stdout, RenderTrustDiffReport(lang, serverID, matched))
+	reportText := RenderTrustDiffReport(lang, serverID, matched)
+	if !jsonFlag {
+		fmt.Fprint(stdout, reportText)
+	}
 
 	if !force {
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "trust",
+				OK:       true,
+				ExitCode: 0,
+				Daemon:   collectDaemonStatus(ctx, stateDir),
+				Data: map[string]any{
+					"status":      "diff_preview",
+					"server_id":   serverID,
+					"tool_name":   toolName,
+					"tools_count": len(matched),
+					"pins":        matched,
+					"report":      reportText,
+				},
+			})
+		}
 		return 0
 	}
 
@@ -262,13 +312,50 @@ func RunTrustDiffCommand(
 	if err != nil {
 		if !errors.Is(err, ipc.ErrUnavailable) {
 			fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "trust",
+					OK:       false,
+					ExitCode: 1,
+					Daemon:   collectDaemonStatus(ctx, stateDir),
+					Errors:   []string{err.Error()},
+				})
+			}
 			return 1
 		}
 		updated, err = trustWithLockAndOfflineFallback(ctx, cfg, stateDir, serverID, toolName, true)
 		if err != nil {
 			fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "trust",
+					OK:       false,
+					ExitCode: 1,
+					Daemon:   collectDaemonStatus(ctx, stateDir),
+					Errors:   []string{err.Error()},
+				})
+			}
 			return 1
 		}
+	}
+
+	if jsonFlag {
+		_ = writeAgentEnvelope(stdout, agentEnvelope{
+			Command:  "trust",
+			OK:       true,
+			ExitCode: 0,
+			Daemon:   collectDaemonStatus(ctx, stateDir),
+			Data: map[string]any{
+				"status":      "trusted",
+				"server_id":   serverID,
+				"tool_name":   toolName,
+				"updated":     updated,
+				"tools_count": len(matched),
+				"pins":        matched,
+				"report":      reportText,
+			},
+		})
+		return 0
 	}
 
 	out, err := json.Marshal(struct {

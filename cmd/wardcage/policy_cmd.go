@@ -16,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
@@ -37,12 +38,18 @@ func runPolicyCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 				return runPolicySuggest(ctx, []string{"--help"}, stdout, stderr)
 			case "converge":
 				return runPolicyConverge(ctx, []string{"--help"}, stdout, stderr)
+			case "validate":
+				return runPolicyValidate(ctx, []string{"--help"}, stdout, stderr)
+			case "explain":
+				return runPolicyExplain(ctx, []string{"--help"}, stdout, stderr)
+			case "allow":
+				return runPolicyAllow(ctx, []string{"--help"}, stdout, stderr)
 			case "keygen":
-				return runPolicyKeygen([]string{"--help"}, stdout, stderr)
+				return runPolicyKeygenWithContext(ctx, []string{"--help"}, stdout, stderr)
 			case "bundle":
-				return runPolicyBundle([]string{"--help"}, stdout, stderr)
+				return runPolicyBundleWithContext(ctx, []string{"--help"}, stdout, stderr)
 			case "verify":
-				return runPolicyVerify([]string{"--help"}, stdout, stderr)
+				return runPolicyVerifyWithContext(ctx, []string{"--help"}, stdout, stderr)
 			case "pins":
 				return runPolicyPins(ctx, rest[1:], stdout, stderr, true)
 			default:
@@ -57,12 +64,18 @@ func runPolicyCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 		return runPolicySuggest(ctx, rest, stdout, stderr)
 	case "converge":
 		return runPolicyConverge(ctx, rest, stdout, stderr)
+	case "validate":
+		return runPolicyValidate(ctx, rest, stdout, stderr)
+	case "explain":
+		return runPolicyExplain(ctx, rest, stdout, stderr)
+	case "allow":
+		return runPolicyAllow(ctx, rest, stdout, stderr)
 	case "keygen":
-		return runPolicyKeygen(rest, stdout, stderr)
+		return runPolicyKeygenWithContext(ctx, rest, stdout, stderr)
 	case "bundle":
-		return runPolicyBundle(rest, stdout, stderr)
+		return runPolicyBundleWithContext(ctx, rest, stdout, stderr)
 	case "verify":
-		return runPolicyVerify(rest, stdout, stderr)
+		return runPolicyVerifyWithContext(ctx, rest, stdout, stderr)
 	case "pins":
 		return runPolicyPins(ctx, rest, stdout, stderr, false)
 	default:
@@ -78,6 +91,9 @@ func printPolicyUsage(w io.Writer) {
 Subcommands:
   suggest    Generate least-privilege allow_tools YAML suggestions from observed tool calls
   converge   Preview or atomically apply observed least-privilege rules to a policy YAML file
+  validate   Validate YAML syntax, schema, CEL/JSON-Schema compilation, and workspace roots
+  explain    Simulate and trace policy evaluation for a tool call without executing it
+  allow      Add or update an allow_tools rule with YAML comment preservation
   keygen     Generate an Ed25519 keypair for signing and verifying policy bundles
   bundle     Create a signed Ed25519 policy bundle (wardcage-policy.bundle.json)
   verify     Verify an Ed25519 signed policy bundle and optionally extract config/pins
@@ -89,12 +105,14 @@ Run "wardcage policy <subcommand> --help" for subcommand flags.
 
 func runPolicySuggest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage policy suggest [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("policy suggest", flag.ContinueOnError)
 	var (
 		serverID       string
 		sinceFlag      string
 		stateDirFlag   string
 		configPath     string
+		langFlag       string
 		nonInteractive bool
 		jsonFlag       bool
 	)
@@ -102,7 +120,8 @@ func runPolicySuggest(ctx context.Context, args []string, stdout, stderr io.Writ
 	fs.StringVar(&sinceFlag, "since", "", "Filter observations seen within duration (e.g. 24h, 30m)")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -127,6 +146,18 @@ func runPolicySuggest(ctx context.Context, args []string, stdout, stderr io.Writ
 				OK:       false,
 				ExitCode: 2,
 				Errors:   []string{msg},
+			})
+		}
+		return 2
+	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage policy suggest: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "policy suggest",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
 			})
 		}
 		return 2
@@ -233,12 +264,14 @@ func runPolicySuggest(ctx context.Context, args []string, stdout, stderr io.Writ
 
 func runPolicyConverge(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage policy converge [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("policy converge", flag.ContinueOnError)
 	var (
 		configPath     string
 		serverID       string
 		applyFlag      bool
 		stateDirFlag   string
+		langFlag       string
 		nonInteractive bool
 		jsonFlag       bool
 	)
@@ -246,7 +279,8 @@ func runPolicyConverge(ctx context.Context, args []string, stdout, stderr io.Wri
 	fs.StringVar(&serverID, "server-id", "", "Converge only the specified server_id")
 	fs.BoolVar(&applyFlag, "apply", false, "Atomically apply converged rules to the policy file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -271,6 +305,18 @@ func runPolicyConverge(ctx context.Context, args []string, stdout, stderr io.Wri
 				OK:       false,
 				ExitCode: 2,
 				Errors:   []string{msg},
+			})
+		}
+		return 2
+	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage policy converge: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "policy converge",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
 			})
 		}
 		return 2
@@ -674,6 +720,38 @@ func mergeUniqueSortedCLI(a, b []string) []string {
 }
 
 func marshalConfigPreservingHeaderCLI(origBytes []byte, cfg *config.Config) ([]byte, error) {
+	var yamlBuf bytes.Buffer
+	enc := yaml.NewEncoder(&yamlBuf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+
+	// 基于 gopkg.in/yaml.v3 yaml.Node AST 原位修补，保留段间注释与行内注释。
+	if len(bytes.TrimSpace(origBytes)) > 0 {
+		var origDoc, newDoc yaml.Node
+		if err := yaml.Unmarshal(origBytes, &origDoc); err == nil &&
+			origDoc.Kind == yaml.DocumentNode && len(origDoc.Content) > 0 &&
+			origDoc.Content[0].Kind == yaml.MappingNode {
+			if err := yaml.Unmarshal(yamlBuf.Bytes(), &newDoc); err == nil &&
+				newDoc.Kind == yaml.DocumentNode && len(newDoc.Content) > 0 &&
+				newDoc.Content[0].Kind == yaml.MappingNode {
+				mergeYAMLMappingNodesCLI(origDoc.Content[0], newDoc.Content[0])
+				var astBuf bytes.Buffer
+				astEnc := yaml.NewEncoder(&astBuf)
+				astEnc.SetIndent(2)
+				if err := astEnc.Encode(&origDoc); err == nil {
+					if err := astEnc.Close(); err == nil {
+						return astBuf.Bytes(), nil
+					}
+				}
+			}
+		}
+	}
+
 	var header strings.Builder
 	for _, line := range strings.Split(strings.ReplaceAll(string(origBytes), "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -685,16 +763,6 @@ func marshalConfigPreservingHeaderCLI(origBytes []byte, cfg *config.Config) ([]b
 		break
 	}
 
-	var yamlBuf bytes.Buffer
-	enc := yaml.NewEncoder(&yamlBuf)
-	enc.SetIndent(2)
-	if err := enc.Encode(cfg); err != nil {
-		return nil, err
-	}
-	if err := enc.Close(); err != nil {
-		return nil, err
-	}
-
 	if header.Len() == 0 {
 		return yamlBuf.Bytes(), nil
 	}
@@ -703,4 +771,161 @@ func marshalConfigPreservingHeaderCLI(origBytes []byte, cfg *config.Config) ([]b
 	out.WriteString("\n\n")
 	out.Write(yamlBuf.Bytes())
 	return out.Bytes(), nil
+}
+
+func mergeYAMLMappingNodesCLI(origMap, newMap *yaml.Node) {
+	if origMap == nil || newMap == nil || origMap.Kind != yaml.MappingNode || newMap.Kind != yaml.MappingNode {
+		return
+	}
+	if len(newMap.Content) > 0 && origMap.Style&yaml.FlowStyle != 0 {
+		origMap.Style &^= yaml.FlowStyle
+	}
+	origIndex := make(map[string]int, len(origMap.Content)/2)
+	for i := 0; i+1 < len(origMap.Content); i += 2 {
+		origIndex[origMap.Content[i].Value] = i
+	}
+
+	for i := 0; i+1 < len(newMap.Content); i += 2 {
+		nk := newMap.Content[i]
+		nv := newMap.Content[i+1]
+		idx, ok := origIndex[nk.Value]
+		if !ok {
+			origIndex[nk.Value] = len(origMap.Content)
+			origMap.Content = append(origMap.Content, cloneYAMLNodeCLI(nk), cloneYAMLNodeCLI(nv))
+			continue
+		}
+		ov := origMap.Content[idx+1]
+		mergeYAMLValueNodeCLI(ov, nv)
+	}
+}
+
+func mergeYAMLValueNodeCLI(ov, nv *yaml.Node) {
+	if ov == nil || nv == nil {
+		return
+	}
+	switch {
+	case ov.Kind == yaml.MappingNode && nv.Kind == yaml.MappingNode:
+		mergeYAMLMappingNodesCLI(ov, nv)
+	case ov.Kind == yaml.SequenceNode && nv.Kind == yaml.SequenceNode:
+		mergeYAMLSequenceNodesCLI(ov, nv)
+	case ov.Kind == yaml.ScalarNode && nv.Kind == yaml.ScalarNode:
+		if ov.Tag != nv.Tag || ov.Value != nv.Value {
+			ov.Tag = nv.Tag
+			ov.Value = nv.Value
+			ov.Style = nv.Style
+		}
+	default:
+		head, line, foot := ov.HeadComment, ov.LineComment, ov.FootComment
+		*ov = *cloneYAMLNodeCLI(nv)
+		if ov.HeadComment == "" {
+			ov.HeadComment = head
+		}
+		if ov.LineComment == "" {
+			ov.LineComment = line
+		}
+		if ov.FootComment == "" {
+			ov.FootComment = foot
+		}
+	}
+}
+
+func mergeYAMLSequenceNodesCLI(origSeq, newSeq *yaml.Node) {
+	if origSeq == nil || newSeq == nil {
+		return
+	}
+	if len(newSeq.Content) > 0 && origSeq.Style&yaml.FlowStyle != 0 {
+		origSeq.Style &^= yaml.FlowStyle
+	}
+
+	if idKey, ok := detectSequenceIdentityKeyCLI(newSeq); ok {
+		origByID := make(map[string]*yaml.Node, len(origSeq.Content))
+		for _, elem := range origSeq.Content {
+			if elem.Kind == yaml.MappingNode {
+				if idVal, hasID := mappingScalarValueCLI(elem, idKey); hasID {
+					origByID[idVal] = elem
+				}
+			}
+		}
+		merged := make([]*yaml.Node, 0, len(newSeq.Content))
+		for _, ne := range newSeq.Content {
+			if idVal, hasID := mappingScalarValueCLI(ne, idKey); hasID {
+				if oe, found := origByID[idVal]; found {
+					cloned := cloneYAMLNodeCLI(oe)
+					mergeYAMLMappingNodesCLI(cloned, ne)
+					merged = append(merged, cloned)
+					continue
+				}
+			}
+			merged = append(merged, cloneYAMLNodeCLI(ne))
+		}
+		origSeq.Content = merged
+		return
+	}
+
+	origScalars := make(map[string]*yaml.Node, len(origSeq.Content))
+	for _, elem := range origSeq.Content {
+		if elem.Kind == yaml.ScalarNode {
+			origScalars[elem.Value] = elem
+		}
+	}
+	merged := make([]*yaml.Node, 0, len(newSeq.Content))
+	for _, ne := range newSeq.Content {
+		if ne.Kind == yaml.ScalarNode {
+			if oe, found := origScalars[ne.Value]; found {
+				merged = append(merged, cloneYAMLNodeCLI(oe))
+				continue
+			}
+		}
+		merged = append(merged, cloneYAMLNodeCLI(ne))
+	}
+	origSeq.Content = merged
+}
+
+func detectSequenceIdentityKeyCLI(seq *yaml.Node) (string, bool) {
+	if seq == nil || len(seq.Content) == 0 {
+		return "", false
+	}
+	for _, candidateKey := range []string{"name", "uri_prefix"} {
+		allMatch := true
+		for _, elem := range seq.Content {
+			if elem.Kind != yaml.MappingNode {
+				allMatch = false
+				break
+			}
+			if _, ok := mappingScalarValueCLI(elem, candidateKey); !ok {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return candidateKey, true
+		}
+	}
+	return "", false
+}
+
+func mappingScalarValueCLI(m *yaml.Node, key string) (string, bool) {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return "", false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key && m.Content[i+1].Kind == yaml.ScalarNode {
+			return m.Content[i+1].Value, true
+		}
+	}
+	return "", false
+}
+
+func cloneYAMLNodeCLI(n *yaml.Node) *yaml.Node {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	if len(n.Content) > 0 {
+		cp.Content = make([]*yaml.Node, len(n.Content))
+		for i, child := range n.Content {
+			cp.Content[i] = cloneYAMLNodeCLI(child)
+		}
+	}
+	return &cp
 }

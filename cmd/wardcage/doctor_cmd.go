@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/oobe"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
@@ -28,7 +30,12 @@ type doctorCheckResult struct {
 }
 
 func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return runDoctorCommandWithContext(ctx, args, stdout, stderr)
+}
+
+func runDoctorCommandWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage doctor [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	var (
 		fixFlag        bool
@@ -37,6 +44,7 @@ func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 		stateDirFlag   string
 		homeDirFlag    string
 		workspaceFlag  string
+		langFlag       string
 		nonInteractive bool
 		jsonFlag       bool
 	)
@@ -46,7 +54,8 @@ func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&homeDirFlag, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Override workspace directory used for project-local configs")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -71,6 +80,19 @@ func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 				OK:       false,
 				ExitCode: 2,
 				Errors:   []string{msg},
+			})
+		}
+		return 2
+	}
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "wardcage doctor: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "doctor",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
 			})
 		}
 		return 2
@@ -228,7 +250,7 @@ func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 	}
 
 	// 6. live_probe check.
-	probeCheck, probeCode := runDoctorLiveProbeCheck(ctx, parsedServers, probeFlag)
+	probeCheck, probeCode := runDoctorLiveProbeCheck(ctx, parsedServers, probeFlag, lang)
 	checks = append(checks, probeCheck)
 	if probeCode != 0 {
 		raiseExit(probeCode)
@@ -241,6 +263,20 @@ func runDoctorCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 		raiseExit(auditCode)
 		if auditCode == 1 {
 			errorsOut = append(errorsOut, auditCheck.Message)
+		}
+	}
+
+	// 8. env_reachability check (env:VAR_NAME reachability without ever printing values).
+	envCheck, envCode := runDoctorEnvReachabilityCheck(cfg, resolvedCfgPath, cfgErr, lang)
+	checks = append(checks, envCheck)
+	if envCode != 0 {
+		raiseExit(envCode)
+		if envCheck.Status == "warn" {
+			if lang == i18n.ZH {
+				nextSteps = append(nextSteps, "补全缺失的 env:VAR_NAME 环境变量，或从已导出变量的终端启动 GUI IDE（如 Cursor/Claude Desktop/VS Code）")
+			} else {
+				nextSteps = append(nextSteps, "Export missing env:VAR_NAME variables in your GUI IDE environment or launch the IDE from a shell where they are set")
+			}
 		}
 	}
 
@@ -697,15 +733,23 @@ func runDoctorWindowsCompatCheck(servers []scanner.ParsedServerInfo, localAppDat
 	}
 
 	cmdTargets := 0
+	var forbiddenCmdServers []string
 	for _, s := range servers {
-		origCmd, _ := unwrapServerCommandForDoctor(s.Command, s.Args)
+		origCmd, origArgs := unwrapServerCommandForDoctor(s.Command, s.Args)
 		lower := strings.ToLower(strings.TrimSpace(origCmd))
-		if strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat") || lower == "npx" || lower == "npm" {
+		if strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat") || lower == "npx" || lower == "npm" || lower == "pnpm" {
 			cmdTargets++
+			if containsWindowsCmdForbiddenChar(origCmd) || anyArgContainsWindowsCmdForbiddenChar(origArgs) {
+				forbiddenCmdServers = append(forbiddenCmdServers, s.Name)
+				issues++
+			}
 		}
 	}
 	if cmdTargets > 0 {
 		details = append(details, fmt.Sprintf("%d server(s) use Windows .cmd/.bat/npm targets (handled via COMSPEC wrapper)", cmdTargets))
+	}
+	if len(forbiddenCmdServers) > 0 {
+		details = append(details, fmt.Sprintf("server(s) %v contain cmd.exe forbidden characters (CR, LF, NUL, \", %%, !); use direct 'node <entry.js>' invocation to bypass cmd.exe limits", forbiddenCmdServers))
 	}
 
 	msixPaths := scanner.WindowsMSIXClaudeConfigPaths(localAppData)
@@ -736,7 +780,7 @@ func runDoctorWindowsCompatCheck(servers []scanner.ParsedServerInfo, localAppDat
 	}, 0
 }
 
-func runDoctorLiveProbeCheck(ctx context.Context, servers []scanner.ParsedServerInfo, enabled bool) (doctorCheckResult, int) {
+func runDoctorLiveProbeCheck(ctx context.Context, servers []scanner.ParsedServerInfo, enabled bool, lang i18n.Lang) (doctorCheckResult, int) {
 	if !enabled {
 		return doctorCheckResult{
 			Name:    "live_probe",
@@ -769,7 +813,7 @@ func runDoctorLiveProbeCheck(ctx context.Context, servers []scanner.ParsedServer
 				continue
 			}
 			seen[key] = true
-			pr := oobe.ProbeSTDIOServer(ctx, srv.Name, origCmd, origArgs, mapEnvToSlice(srv.Env), oobe.DefaultProbeTimeout)
+			pr := oobe.ProbeSTDIOServer(ctx, srv.Name, origCmd, origArgs, mapEnvToSlice(srv.Env), 0)
 			if pr.OK {
 				passed++
 				details = append(details, fmt.Sprintf("OK %s (stdio, tools=%d, %dms)", srv.Name, pr.ToolsCount, pr.LatencyMs))
@@ -778,7 +822,7 @@ func runDoctorLiveProbeCheck(ctx context.Context, servers []scanner.ParsedServer
 				if len(pr.PoisonFindings) > 0 {
 					poisonFound = true
 				}
-				details = append(details, fmt.Sprintf("FAIL %s (stdio): %s", srv.Name, pr.Error))
+				details = append(details, fmt.Sprintf("FAIL %s (stdio): %s", srv.Name, appendWindowsCmdNodeHint(pr.Error, lang)))
 			}
 		} else if srv.URL != "" && !scanner.IsWrappedHTTPURL(srv.URL) {
 			key := "http\x00" + srv.Name + "\x00" + srv.URL
@@ -906,4 +950,139 @@ func mapEnvToSlice(envMap map[string]string) []string {
 		out = append(out, k+"="+v)
 	}
 	return out
+}
+
+type envRefEntry struct {
+	Field   string
+	VarName string
+}
+
+// collectConfigEnvRefs 收集有效配置中的所有 env:VAR_NAME 引用（绝不读取或暴露变量值）。
+func collectConfigEnvRefs(cfg *config.Config) []envRefEntry {
+	if cfg == nil {
+		return nil
+	}
+	var refs []envRefEntry
+	addIfEnv := func(field, raw string) {
+		if varName, ok := strings.CutPrefix(strings.TrimSpace(raw), "env:"); ok && strings.TrimSpace(varName) != "" {
+			refs = append(refs, envRefEntry{Field: field, VarName: strings.TrimSpace(varName)})
+		}
+	}
+	addMap := func(prefix string, m map[string]string) {
+		if len(m) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			addIfEnv(fmt.Sprintf("%s[%s]", prefix, k), m[k])
+		}
+	}
+
+	addIfEnv("daemon.mcp_auth_token", cfg.Daemon.MCPAuthToken)
+	addMap("observability.otel_headers", cfg.Observability.OtelHeaders)
+	addMap("observability.webhook_alerts.headers", cfg.Observability.WebhookAlerts.Headers)
+	addIfEnv("observability.webhook_alerts.secret", cfg.Observability.WebhookAlerts.Secret)
+
+	srvIDs := make([]string, 0, len(cfg.Servers))
+	for id := range cfg.Servers {
+		srvIDs = append(srvIDs, id)
+	}
+	slices.Sort(srvIDs)
+	for _, id := range srvIDs {
+		srv := cfg.Servers[id]
+		addIfEnv(fmt.Sprintf("servers.%s.auth_bearer_secret", id), srv.AuthBearerSecret)
+		addMap(fmt.Sprintf("servers.%s.upstream_headers", id), srv.UpstreamHeaders)
+		addMap(fmt.Sprintf("servers.%s.injected_secrets", id), srv.InjectedSecrets)
+	}
+	return refs
+}
+
+func runDoctorEnvReachabilityCheck(cfg *config.Config, resolvedPath string, loadErr error, lang i18n.Lang) (doctorCheckResult, int) {
+	if loadErr != nil || cfg == nil {
+		return doctorCheckResult{
+			Name:    "env_reachability",
+			Status:  "skip",
+			Message: "skipped env:VAR_NAME reachability check because configuration could not be loaded",
+		}, 0
+	}
+
+	refs := collectConfigEnvRefs(cfg)
+	if len(refs) == 0 {
+		return doctorCheckResult{
+			Name:    "env_reachability",
+			Status:  "pass",
+			Message: "no env:VAR_NAME references declared in active configuration",
+		}, 0
+	}
+
+	var (
+		missingVars []string
+		missingSeen = make(map[string]bool)
+		details     []string
+	)
+	for _, ref := range refs {
+		val, ok := os.LookupEnv(ref.VarName)
+		if !ok || val == "" {
+			if !missingSeen[ref.VarName] {
+				missingSeen[ref.VarName] = true
+				missingVars = append(missingVars, ref.VarName)
+			}
+			details = append(details, fmt.Sprintf("missing or empty env var %s (referenced at %s)", ref.VarName, ref.Field))
+		}
+	}
+
+	if len(missingVars) > 0 {
+		slices.Sort(missingVars)
+		if lang == i18n.ZH {
+			details = append(details, "排查提示: 通过桌面图标启动的 GUI IDE（Claude Desktop/Cursor/VS Code）通常不会继承终端 shell 的 export 环境变量，请在系统/IDE 环境变量配置中设置或从终端启动 IDE")
+		} else {
+			details = append(details, "Troubleshooting: GUI IDEs (Claude Desktop, Cursor, VS Code) launched from the desktop often do not inherit terminal shell exports; configure variables in system/IDE environment or launch the IDE from your shell")
+		}
+		src := resolvedPath
+		if src == "" {
+			src = "active config"
+		}
+		return doctorCheckResult{
+			Name:    "env_reachability",
+			Status:  "warn",
+			Message: fmt.Sprintf("%d env:VAR_NAME reference(s) missing or empty in %s: %s", len(missingVars), src, strings.Join(missingVars, ", ")),
+			Details: details,
+		}, 3
+	}
+
+	return doctorCheckResult{
+		Name:    "env_reachability",
+		Status:  "pass",
+		Message: fmt.Sprintf("all %d env:VAR_NAME reference(s) are set and non-empty", len(refs)),
+	}, 0
+}
+
+func containsWindowsCmdForbiddenChar(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00\"%!")
+}
+
+func anyArgContainsWindowsCmdForbiddenChar(args []string) bool {
+	for _, a := range args {
+		if containsWindowsCmdForbiddenChar(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendWindowsCmdNodeHint(errMsg string, lang i18n.Lang) string {
+	lower := strings.ToLower(errMsg)
+	if !strings.Contains(lower, "forbidden character") &&
+		!strings.Contains(lower, "cr, lf, nul") &&
+		!strings.Contains(lower, "cmd.exe") {
+		return errMsg
+	}
+	if lang == i18n.ZH {
+		return errMsg + "（建议改用 `node <entry.js>` 直连配置，以绕过 Windows cmd.exe 对 CR/LF/NUL/\"/%/! 的字符限制）"
+	}
+	return errMsg + " (hint: switch to direct `node <entry.js>` invocation to bypass Windows cmd.exe restrictions on CR, LF, NUL, \", %, !)"
 }

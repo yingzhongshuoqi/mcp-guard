@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/daemon"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
@@ -324,8 +326,17 @@ func TestV03_DoctorChecksFixProbeAndExitCodes(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &docEnv); err != nil {
 		t.Fatalf("unmarshal doctor json: %v\n%s", err, out.String())
 	}
-	if len(docEnv.Checks) != 7 {
-		t.Fatalf("expected 7 doctor checks, got %d", len(docEnv.Checks))
+	if len(docEnv.Checks) != 8 {
+		t.Fatalf("expected 8 doctor checks, got %d", len(docEnv.Checks))
+	}
+	foundEnvCheck := false
+	for _, c := range docEnv.Checks {
+		if c.Name == "env_reachability" {
+			foundEnvCheck = true
+		}
+	}
+	if !foundEnvCheck {
+		t.Fatalf("expected env_reachability check in doctor output: %+v", docEnv.Checks)
 	}
 
 	// `--fix` repairs the stale path (daemon still stopped -> exit 3 warning, binary_path Fixed=true).
@@ -872,5 +883,517 @@ func TestV03_DoctorBrokenLocalConfigNotMaskedByManagedYAML(t *testing.T) {
 	}
 	if policyCheck == nil || policyCheck.Status != "fail" || !strings.Contains(policyCheck.Message, "wardcage.yaml") {
 		t.Fatalf("expected policy_config fail mentioning wardcage.yaml (not masked by managed.yaml), got %+v", policyCheck)
+	}
+}
+
+func TestM3A_SetupWrapRemoteForceResetAndProbeTimeout(t *testing.T) {
+	homeDir, stateDir, wsDir := isolateV03Env(t)
+
+	claudeMCPPath := filepath.Join(homeDir, ".mcp.json")
+	if err := os.WriteFile(filepath.Join(wsDir, ".mcp.json"), []byte(`{
+  "mcpServers": {
+    "remote_api": {
+      "url": "https://api.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer example-token-placeholder"
+      }
+    },
+    "local_fs": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "`+filepath.ToSlash(wsDir)+`"]
+    }
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = claudeMCPPath
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(wsDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Default setup leaves remote URL unchanged and reports unwrapped_remote_servers + hint.
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"setup",
+		"--non-interactive",
+		"--profile", "guarded",
+		"--home", homeDir,
+		"--state-dir", stateDir,
+		"--workspace", wsDir,
+		"--binary-path", "wardcage",
+		"--skip-daemon",
+		"--skip-probe",
+		"--json",
+	}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("setup default failed (code=%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	var env struct {
+		OK        bool     `json:"ok"`
+		NextSteps []string `json:"next_steps"`
+		Data      struct {
+			UnwrappedRemoteServers []string `json:"unwrapped_remote_servers"`
+			WrapRemote             bool     `json:"wrap_remote"`
+			ForceReset             bool     `json:"force_reset"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal setup json: %v\n%s", err, out.String())
+	}
+	if !env.OK || env.Data.WrapRemote || len(env.Data.UnwrappedRemoteServers) != 1 || env.Data.UnwrappedRemoteServers[0] != "remote_api" {
+		t.Fatalf("expected unwrapped_remote_servers=[remote_api], got %+v", env)
+	}
+	hasHint := false
+	for _, s := range env.NextSteps {
+		if strings.Contains(s, "--wrap-remote") {
+			hasHint = true
+		}
+	}
+	if !hasHint {
+		t.Fatalf("expected --wrap-remote in next_steps, got %v", env.NextSteps)
+	}
+
+	wsCfgAfterDefault, _ := os.ReadFile(filepath.Join(wsDir, ".mcp.json"))
+	if !strings.Contains(string(wsCfgAfterDefault), "https://api.example.com/mcp") {
+		t.Fatalf("default setup should NOT rewrite remote URL:\n%s", string(wsCfgAfterDefault))
+	}
+
+	// 2. Customize managed.yaml via `policy allow --apply` and re-run setup without --force-reset -> incremental merge preserves custom rule.
+	managedPath := filepath.Join(stateDir, "managed.yaml")
+	var allowOut, allowErr bytes.Buffer
+	if c := runPolicyCommand(context.Background(), []string{
+		"allow", "--config", managedPath, "--state-dir", stateDir,
+		"--server", "local_fs", "--tool", "custom_manual_tool", "--risk", "low", "--apply",
+	}, &allowOut, &allowErr); c != 0 {
+		t.Fatalf("policy allow on managed.yaml failed (%d): out=%s err=%s", c, allowOut.String(), allowErr.String())
+	}
+
+	// 3. Re-run with --wrap-remote -> rewrites remote URL to 127.0.0.1:8787/mcp/remote_api and preserves custom rule!
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"setup",
+		"--wrap-remote",
+		"--non-interactive",
+		"--profile", "guarded",
+		"--home", homeDir,
+		"--state-dir", stateDir,
+		"--workspace", wsDir,
+		"--binary-path", "wardcage",
+		"--skip-daemon",
+		"--skip-probe",
+		"--probe-timeout", "2s",
+	}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("setup --wrap-remote failed (code=%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	wsCfgWrapped, _ := os.ReadFile(filepath.Join(wsDir, ".mcp.json"))
+	if !strings.Contains(string(wsCfgWrapped), "http://127.0.0.1:8787/mcp/remote_api") {
+		t.Fatalf("expected --wrap-remote to rewrite remote URL, got:\n%s", string(wsCfgWrapped))
+	}
+	managedAfterMerge, _ := os.ReadFile(managedPath)
+	if !strings.Contains(string(managedAfterMerge), "custom_manual_tool") {
+		t.Fatalf("incremental merge lost manual allow_tools entry:\n%s", string(managedAfterMerge))
+	}
+
+	// 4. --force-reset overwrites managed.yaml from scratch (removes custom_manual_tool).
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"setup",
+		"--force-reset",
+		"--non-interactive",
+		"--profile", "guarded",
+		"--home", homeDir,
+		"--state-dir", stateDir,
+		"--workspace", wsDir,
+		"--binary-path", "wardcage",
+		"--skip-daemon",
+		"--skip-probe",
+		"--json",
+	}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("setup --force-reset failed (code=%d): out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	managedAfterReset, _ := os.ReadFile(managedPath)
+	if strings.Contains(string(managedAfterReset), "custom_manual_tool") {
+		t.Fatalf("--force-reset should overwrite managed.yaml from scratch:\n%s", string(managedAfterReset))
+	}
+
+	// 5. Invalid --probe-timeout exits 2.
+	out.Reset()
+	errBuf.Reset()
+	if c := run([]string{"setup", "--probe-timeout", "-1s", "--json"}, nil, &out, &errBuf); c != 2 {
+		t.Fatalf("expected exit 2 for negative --probe-timeout, got %d", c)
+	}
+}
+
+func TestM3A_DoctorEnvReachabilityAndCmdHint(t *testing.T) {
+	homeDir, stateDir, wsDir := isolateV03Env(t)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const secretVal = "M3A_Super_Secret_Never_Print_12345"
+	t.Setenv("TEST_PRESENT_WARDCAGE_TOKEN", secretVal)
+	t.Setenv("TEST_MISSING_WARDCAGE_TOKEN", "")
+
+	cfgPath := filepath.Join(stateDir, "wardcage.yaml")
+	cfgYAML := `version: 1
+security:
+  profile: guarded
+  allowed_workspace_roots:
+    - "` + filepath.ToSlash(wsDir) + `"
+servers:
+  github:
+    transport: stdio
+    injected_secrets:
+      PRESENT_KEY: "env:TEST_PRESENT_WARDCAGE_TOKEN"
+      MISSING_KEY: "env:TEST_MISSING_WARDCAGE_TOKEN"
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := run([]string{"doctor", "--config", cfgPath, "--home", homeDir, "--state-dir", stateDir, "--workspace", wsDir, "--non-interactive", "--json"}, nil, &out, &errBuf)
+	if code != 3 {
+		t.Fatalf("expected exit 3 (warn) for missing env:VAR_NAME, got %d\nout=%s\nerr=%s", code, out.String(), errBuf.String())
+	}
+	if strings.Contains(out.String(), secretVal) || strings.Contains(errBuf.String(), secretVal) {
+		t.Fatalf("security violation: doctor printed env variable value!")
+	}
+
+	var docEnv struct {
+		Checks []doctorCheckResult `json:"checks"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &docEnv); err != nil {
+		t.Fatalf("unmarshal doctor json: %v", err)
+	}
+	var envCheck *doctorCheckResult
+	for i := range docEnv.Checks {
+		if docEnv.Checks[i].Name == "env_reachability" {
+			envCheck = &docEnv.Checks[i]
+			break
+		}
+	}
+	if envCheck == nil || envCheck.Status != "warn" || !strings.Contains(envCheck.Message, "TEST_MISSING_WARDCAGE_TOKEN") {
+		t.Fatalf("unexpected env_reachability check: %+v", envCheck)
+	}
+	if !strings.Contains(strings.Join(envCheck.Details, "\n"), "GUI IDE") {
+		t.Fatalf("expected GUI IDE troubleshooting hint in details: %+v", envCheck.Details)
+	}
+
+	// Once variable is set, env_reachability passes (never printing value).
+	t.Setenv("TEST_MISSING_WARDCAGE_TOKEN", "AnotherSecret_NeverPrint_67890")
+	out.Reset()
+	errBuf.Reset()
+	_ = run([]string{"doctor", "--config", cfgPath, "--home", homeDir, "--state-dir", stateDir, "--workspace", wsDir, "--non-interactive", "--json"}, nil, &out, &errBuf)
+	if strings.Contains(out.String(), "AnotherSecret_NeverPrint_67890") {
+		t.Fatalf("security violation: doctor printed env variable value!")
+	}
+	if err := json.Unmarshal(out.Bytes(), &docEnv); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range docEnv.Checks {
+		if c.Name == "env_reachability" && c.Status != "pass" {
+			t.Fatalf("expected env_reachability=pass after setting env var, got %+v", c)
+		}
+	}
+
+	// Verify Windows .cmd forbidden character diagnostic hint helper.
+	hintEn := appendWindowsCmdNodeHint(`probe stdio: sandbox: batch argument contains forbidden character (CR, LF, NUL, ", %, or !)`, i18n.EN)
+	if !strings.Contains(hintEn, "node <entry.js>") {
+		t.Fatalf("expected node <entry.js> hint in EN: %s", hintEn)
+	}
+	hintZh := appendWindowsCmdNodeHint(`probe stdio: sandbox: COMSPEC contains forbidden character`, i18n.ZH)
+	if !strings.Contains(hintZh, "node <entry.js>") {
+		t.Fatalf("expected node <entry.js> hint in ZH: %s", hintZh)
+	}
+}
+
+func TestM3A_PolicyValidateExplainAllowAndCommentPreservingConverge(t *testing.T) {
+	_, stateDir, wsDir := isolateV03Env(t)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(wsDir, "wardcage.yaml")
+	validYAML := `# Top policy header
+version: 1
+security:
+  # Keep strict posture
+  profile: strict # inline strict comment
+  default_action: deny
+  allowed_workspace_roots:
+    - "` + filepath.ToSlash(wsDir) + `"
+servers:
+  fs:
+    transport: stdio
+    allow_tools:
+      - name: read_file # inline tool comment
+        risk_level: low
+        tags: ["read_fs"]
+        path_arg_fields: ["path"]
+        path_prefixes: ["` + filepath.ToSlash(wsDir) + `"]
+        cel_condition: 'args.path.startsWith("` + filepath.ToSlash(wsDir) + `")'
+      - name: write_file
+        risk_level: medium
+        tags: ["write_fs"]
+        require_hitl: true
+        path_arg_fields: ["path"]
+        path_prefixes: ["` + filepath.ToSlash(wsDir) + `"]
+`
+	if err := os.WriteFile(cfgPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. `policy validate` passes on valid config (exit 0).
+	var out, errBuf bytes.Buffer
+	if c := runPolicyCommand(context.Background(), []string{"validate", "--config", cfgPath, "--json"}, &out, &errBuf); c != 0 {
+		t.Fatalf("policy validate failed (%d): out=%s err=%s", c, out.String(), errBuf.String())
+	}
+	var valEnv struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Valid bool `json:"valid"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &valEnv); err != nil || !valEnv.OK || !valEnv.Data.Valid {
+		t.Fatalf("unexpected validate json: err=%v out=%s", err, out.String())
+	}
+
+	// Missing workspace root -> exit 1.
+	badRootCfg := filepath.Join(wsDir, "bad-root.yaml")
+	_ = os.WriteFile(badRootCfg, []byte("version: 1\nsecurity:\n  profile: strict\n  allowed_workspace_roots:\n    - "+filepath.ToSlash(filepath.Join(wsDir, "does-not-exist"))+"\n"), 0o600)
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{"validate", "--config", badRootCfg, "--json"}, &out, &errBuf); c != 1 {
+		t.Fatalf("expected exit 1 for missing workspace root, got %d", c)
+	}
+
+	// Invalid CEL -> exit 1.
+	badCELCfg := filepath.Join(wsDir, "bad-cel.yaml")
+	_ = os.WriteFile(badCELCfg, []byte("version: 1\nsecurity:\n  profile: strict\nservers:\n  fs:\n    transport: stdio\n    allow_tools:\n      - name: read_file\n        cel_condition: 'invalid_syntax(('\n"), 0o600)
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{"validate", "--config", badCELCfg}, &out, &errBuf); c != 1 {
+		t.Fatalf("expected exit 1 for invalid CEL, got %d", c)
+	}
+
+	// 2. `policy explain` ALLOW, HITL, DENY traces.
+	safeFile := filepath.ToSlash(filepath.Join(wsDir, "hello.txt"))
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{"explain", "--config", cfgPath, "--server", "fs", "--tool", "read_file", "--args", `{"path":"` + safeFile + `"}`, "--json"}, &out, &errBuf); c != 0 {
+		t.Fatalf("policy explain ALLOW failed (%d): %s", c, errBuf.String())
+	}
+	var expEnv struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Verdict    string               `json:"verdict"`
+			ReasonCode string               `json:"reason_code"`
+			Stages     []explainStageResult `json:"stages"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &expEnv); err != nil || expEnv.Data.Verdict != "ALLOW" || len(expEnv.Data.Stages) < 4 {
+		t.Fatalf("unexpected explain ALLOW: err=%v out=%s", err, out.String())
+	}
+
+	// Explain DENY (CEL / path escape).
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{"explain", "--config", cfgPath, "--server", "fs", "--tool", "read_file", "--args", `{"path":"/etc/passwd"}`, "--json"}, &out, &errBuf); c != 0 {
+		t.Fatalf("policy explain DENY failed (%d): %s", c, errBuf.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &expEnv); err != nil || expEnv.Data.Verdict != "DENY" {
+		t.Fatalf("expected DENY verdict, got err=%v out=%s", err, out.String())
+	}
+
+	// Explain HITL (tainted session + write_file).
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{"explain", "--config", cfgPath, "--server", "fs", "--tool", "write_file", "--args", `{"path":"` + safeFile + `"}`, "--tainted", "TAINT_UNTRUSTED_EXTERNAL", "--json"}, &out, &errBuf); c != 0 {
+		t.Fatalf("policy explain HITL failed (%d): %s", c, errBuf.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &expEnv); err != nil || expEnv.Data.Verdict != "HITL" {
+		t.Fatalf("expected HITL verdict, got err=%v out=%s", err, out.String())
+	}
+
+	// Explain DENY for undeclared tool in strict mode.
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{"explain", "--config", cfgPath, "--server", "fs", "--tool", "exec_shell", "--json"}, &out, &errBuf); c != 0 {
+		t.Fatalf("policy explain undeclared failed (%d): %s", c, errBuf.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &expEnv); err != nil || expEnv.Data.Verdict != "DENY" {
+		t.Fatalf("expected DENY for undeclared tool, got err=%v out=%s", err, out.String())
+	}
+
+	// 3. `policy allow` preview (no --apply) leaves file untouched, `--apply` preserves comments and records tx_id.
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{
+		"allow", "--config", cfgPath, "--state-dir", stateDir,
+		"--server", "fs", "--tool", "list_dir", "--risk", "low", "--path-prefix", filepath.ToSlash(wsDir),
+	}, &out, &errBuf); c != 0 {
+		t.Fatalf("policy allow preview failed (%d): %s", c, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "+") || !strings.Contains(out.String(), "list_dir") {
+		t.Fatalf("expected unified diff preview for list_dir:\n%s", out.String())
+	}
+	afterAllowPreview, _ := os.ReadFile(cfgPath)
+	if string(afterAllowPreview) != validYAML {
+		t.Fatalf("policy allow without --apply mutated config")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{
+		"allow", "--config", cfgPath, "--state-dir", stateDir,
+		"--server", "fs", "--tool", "list_dir", "--risk", "low", "--path-prefix", filepath.ToSlash(wsDir),
+		"--apply", "--json",
+	}, &out, &errBuf); c != 0 {
+		t.Fatalf("policy allow --apply failed (%d): out=%s err=%s", c, out.String(), errBuf.String())
+	}
+	var allowEnv struct {
+		OK   bool   `json:"ok"`
+		TxID string `json:"tx_id"`
+		Data struct {
+			Applied bool `json:"applied"`
+			Changed bool `json:"changed"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &allowEnv); err != nil || !allowEnv.OK || !allowEnv.Data.Applied || allowEnv.TxID == "" {
+		t.Fatalf("unexpected policy allow --apply result: err=%v out=%s", err, out.String())
+	}
+	afterAllowApply, _ := os.ReadFile(cfgPath)
+	for _, wantComment := range []string{"# Keep strict posture", "# inline strict comment", "# inline tool comment", "list_dir"} {
+		if !strings.Contains(string(afterAllowApply), wantComment) {
+			t.Fatalf("yaml.Node AST patch lost %q:\n%s", wantComment, string(afterAllowApply))
+		}
+	}
+
+	// Verify rollback restores original bytes verbatim.
+	out.Reset()
+	errBuf.Reset()
+	if c := runRollbackCommand(context.Background(), []string{"--tx", allowEnv.TxID, "--state-dir", stateDir, "--json"}, &out, &errBuf); c != 0 {
+		t.Fatalf("rollback policy allow failed (%d): out=%s err=%s", c, out.String(), errBuf.String())
+	}
+	afterRollback, _ := os.ReadFile(cfgPath)
+	if string(afterRollback) != validYAML {
+		t.Fatalf("rollback did not restore original YAML verbatim")
+	}
+
+	// 4. `policy converge --apply` preserves section & inline comments via yaml.Node AST.
+	dbPath := filepath.Join(stateDir, "ledger.db")
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordObservation(context.Background(), store.ObservationInput{
+		ServerID:     "fs",
+		ToolName:     "stat_file",
+		ArgShape:     "path",
+		ServerKind:   store.ServerKindLocalResource,
+		LastDecision: "ALLOW",
+		InferredRisk: "low",
+		InferredTags: []string{"read_fs"},
+		ArgKeys:      []string{"path"},
+		PathRoots:    []string{filepath.ToSlash(wsDir)},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	if c := runPolicyCommand(context.Background(), []string{"converge", "--config", cfgPath, "--state-dir", stateDir, "--apply"}, &out, &errBuf); c != 0 {
+		t.Fatalf("policy converge --apply failed (%d): out=%s err=%s", c, out.String(), errBuf.String())
+	}
+	afterConverge, _ := os.ReadFile(cfgPath)
+	for _, wantComment := range []string{"# Keep strict posture", "# inline strict comment", "# inline tool comment", "stat_file"} {
+		if !strings.Contains(string(afterConverge), wantComment) {
+			t.Fatalf("policy converge lost comment or tool %q:\n%s", wantComment, string(afterConverge))
+		}
+	}
+}
+
+func TestM3A_DaemonReloadCommand(t *testing.T) {
+	_, stateDir, wsDir := isolateV03Env(t)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(stateDir, "wardcage.yaml")
+	cfgYAML := `version: 1
+security:
+  profile: guarded
+  allowed_workspace_roots:
+    - "` + filepath.ToSlash(wsDir) + `"
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Daemon stopped -> reload returns exit 1.
+	var out, errBuf bytes.Buffer
+	if c := runDaemonReload(context.Background(), []string{"--state-dir", stateDir, "--json"}, &out, &errBuf); c != 1 {
+		t.Fatalf("expected exit 1 when daemon is stopped, got %d", c)
+	}
+
+	// 2. Start daemon with ConfigPath and invoke runDaemonReload.
+	d, err := daemon.New(daemon.Options{
+		Config:     cfg,
+		ConfigPath: cfgPath,
+		StateDir:   stateDir,
+		ListenAddr: "127.0.0.1:0",
+		Version:    version,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := d.Start(runCtx); err != nil {
+		t.Fatalf("d.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	out.Reset()
+	errBuf.Reset()
+	if c := runDaemonReload(context.Background(), []string{"--state-dir", stateDir, "--json"}, &out, &errBuf); c != 0 {
+		t.Fatalf("daemon reload --json failed (%d): out=%s err=%s", c, out.String(), errBuf.String())
+	}
+	assertNoControlTokenLeak(t, out.String())
+	var relEnv struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Status   string `json:"status"`
+			Reloaded bool   `json:"reloaded"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &relEnv); err != nil || !relEnv.OK || !relEnv.Data.Reloaded || relEnv.Data.Status != "reloaded" {
+		t.Fatalf("unexpected daemon reload --json response: err=%v out=%s", err, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if c := runDaemonReload(context.Background(), []string{"--state-dir", stateDir}, &out, &errBuf); c != 0 {
+		t.Fatalf("daemon reload failed (%d): out=%s err=%s", c, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"status":"reloaded"`) {
+		t.Fatalf("expected compact json output from daemon reload, got %q", out.String())
 	}
 }

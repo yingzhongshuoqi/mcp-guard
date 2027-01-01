@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
@@ -58,10 +60,18 @@ func isWriterTTY(w io.Writer) bool {
 }
 
 func runScanCommand(args []string, stdout, stderr io.Writer) int {
-	return runScanCommandWithLang(args, "", stdout, stderr)
+	return runScanCommandWithContext(context.Background(), args, "", stdout, stderr)
 }
 
 func runScanCommandWithLang(args []string, defaultLangFlag string, stdout, stderr io.Writer) int {
+	return runScanCommandWithContext(context.Background(), args, defaultLangFlag, stdout, stderr)
+}
+
+func runScanCommandWithContext(ctx context.Context, args []string, defaultLangFlag string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
+	if strings.TrimSpace(defaultLangFlag) == "" {
+		defaultLangFlag = globalOpts.Lang
+	}
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	var (
 		formatFlag     string
@@ -83,7 +93,7 @@ func runScanCommandWithLang(args []string, defaultLangFlag string, stdout, stder
 	fs.BoolVar(&summaryFlag, "summary", false, "Print a concise <=5-line scan summary")
 	fs.BoolVar(&cardFlag, "card", false, "Print a 100%-redacted, shareable security scorecard")
 	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language for --card: zh or en (defaults to WARDCAGE_LANG or OS locale)")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -292,7 +302,7 @@ func runScanCommandWithLang(args []string, defaultLangFlag string, stdout, stder
 			}
 		}
 		card := scanner.BuildSecurityCard(report, clients)
-		color := !nonInteractive && isWriterTTY(stdout) && os.Getenv("NO_COLOR") == ""
+		color := !nonInteractive && !EffectiveNoColor(ctx) && isWriterTTY(stdout)
 		fmt.Fprint(stdout, scanner.FormatSecurityCard(card, string(lang), color))
 	case summaryFlag:
 		fmt.Fprint(stdout, scanner.FormatReportSummary(report))
@@ -338,6 +348,11 @@ func resolveWrapConfigPathLock(configPath, stateDirFlag, homeDir string) string 
 }
 
 func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
+	return runWrapConfigCommandWithContext(context.Background(), args, stdout, stderr)
+}
+
+func runWrapConfigCommandWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("wrap-config", flag.ContinueOnError)
 	var (
 		pathFlag       string
@@ -349,6 +364,9 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 		binaryPathFlag string
 		dryRun         bool
 		backupDir      string
+		wrapRemote     bool
+		portFlag       int
+		langFlag       string
 		nonInteractive bool
 		jsonFlag       bool
 	)
@@ -361,7 +379,10 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override wardcage executable path written into client configs")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview planned changes without modifying any file")
 	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .wardcage.bak files are stored")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.BoolVar(&wrapRemote, "wrap-remote", false, "Rewrite remote streamable-http server URLs to route through WardCage proxy")
+	fs.IntVar(&portFlag, "port", 0, "Override proxy HTTP port for --wrap-remote (defaults to daemon.listen port or 8787)")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -379,6 +400,32 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage wrap-config: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "wrap-config",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
+		return 2
+	}
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "wardcage wrap-config: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "wrap-config",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	if portFlag < 0 || portFlag > 65535 {
+		msg := fmt.Sprintf("invalid --port %d (expected 0..65535)", portFlag)
 		fmt.Fprintf(stderr, "wardcage wrap-config: %s\n", msg)
 		if jsonFlag {
 			_ = writeAgentEnvelope(stdout, agentEnvelope{
@@ -425,6 +472,7 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	lockedConfigPath := resolveWrapConfigPathLock(configPath, stateDirFlag, homeDir)
+	stateDir, _ := resolveSetupStateDir(stateDirFlag, homeDir)
 
 	var localAppData string
 	if strings.TrimSpace(homeDir) != "" {
@@ -441,6 +489,9 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 		BinaryPath:   binaryPathFlag,
 		DryRun:       dryRun,
 		BackupDir:    backupDir,
+		WrapRemote:   wrapRemote,
+		ProxyPort:    portFlag,
+		StateDir:     stateDir,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage wrap-config: %v\n", err)
@@ -453,6 +504,11 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 			})
 		}
 		return 1
+	}
+
+	var unwrappedRemoteServers []string
+	if !wrapRemote {
+		unwrappedRemoteServers = collectSkippedRemoteServers(report.Files)
 	}
 
 	var secretWarnings []any
@@ -469,21 +525,32 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if jsonFlag {
+		var nextSteps []string
+		if !wrapRemote && len(unwrappedRemoteServers) > 0 {
+			nextSteps = append(nextSteps, "Run 'wardcage wrap-config --wrap-remote' to proxy remote streamable-http servers")
+		}
 		env := agentEnvelope{
-			Command:  "wrap-config",
-			OK:       true,
-			ExitCode: 0,
-			Changes:  report.Files,
-			Warnings: secretWarnings,
+			Command:   "wrap-config",
+			OK:        true,
+			ExitCode:  0,
+			Changes:   report.Files,
+			Warnings:  secretWarnings,
+			NextSteps: nextSteps,
 			Data: map[string]any{
-				"dry_run":            report.DryRun,
-				"locked_config_path": lockedConfigPath,
+				"dry_run":                  report.DryRun,
+				"locked_config_path":       lockedConfigPath,
+				"wrap_remote":              wrapRemote,
+				"unwrapped_remote_servers": unwrappedRemoteServers,
 			},
 		}
 		if err := writeAgentEnvelope(stdout, env); err != nil {
 			fmt.Fprintf(stderr, "wardcage wrap-config: encode json: %v\n", err)
 			return 1
 		}
+		return 0
+	}
+
+	if globalOpts.Quiet {
 		return 0
 	}
 
@@ -508,19 +575,63 @@ func runWrapConfigCommand(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout)
 		}
 	}
+	if !wrapRemote && len(unwrappedRemoteServers) > 0 {
+		if lang == i18n.ZH {
+			fmt.Fprintf(stdout, "提示: 跳过远程 HTTP Server %v；如需通过代理转发请传入 `--wrap-remote`。\n", unwrappedRemoteServers)
+		} else {
+			fmt.Fprintf(stdout, "Note: skipped remote HTTP server(s) %v; pass `--wrap-remote` to rewrite them to the WardCage proxy.\n", unwrappedRemoteServers)
+		}
+	}
 	return 0
 }
 
+func collectSkippedRemoteServers(files []scanner.ConfigTransformFileResult) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, f := range files {
+		if len(f.SkippedServers) == 0 {
+			continue
+		}
+		srvs, _, err := scanner.ParseClientConfigFile(f.FilePath)
+		if err != nil {
+			continue
+		}
+		remoteByName := make(map[string]bool, len(srvs))
+		for _, s := range srvs {
+			if s.Command == "" && s.URL != "" && !scanner.IsWrappedHTTPURL(s.URL) {
+				remoteByName[s.Name] = true
+			}
+		}
+		for _, name := range f.SkippedServers {
+			if remoteByName[name] && !seen[name] {
+				seen[name] = true
+				out = append(out, name)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
+	return runUnwrapCommandWithContext(context.Background(), args, stdout, stderr)
+}
+
+func runUnwrapCommandWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("unwrap", flag.ContinueOnError)
 	var (
 		pathFlag       string
 		clientFlag     string
 		homeDir        string
 		workspaceFlag  string
+		stateDirFlag   string
 		fromBackup     bool
 		backupDir      string
 		dryRun         bool
+		wrapRemote     bool
+		portFlag       int
+		langFlag       string
 		nonInteractive bool
 		jsonFlag       bool
 	)
@@ -528,10 +639,14 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&clientFlag, "client", "", "Target client: claude, cursor, vscode, windsurf, codex, opencode, antigravity, hermes, or all")
 	fs.StringVar(&homeDir, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Override workspace directory used for project-local configs")
+	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.BoolVar(&fromBackup, "from-backup", false, "Restore original configuration from the latest .wardcage.bak backup")
 	fs.StringVar(&backupDir, "backup-dir", "", "Directory where timestamped .wardcage.bak files are stored")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview planned unwrap changes without modifying any file")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.BoolVar(&wrapRemote, "wrap-remote", false, "Restore wrapped remote streamable-http server URLs from backup/state")
+	fs.IntVar(&portFlag, "port", 0, "Override proxy HTTP port hint when unwrapping remote URLs")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -549,6 +664,31 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage unwrap: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "unwrap",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
+		return 2
+	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage unwrap: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "unwrap",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	if portFlag < 0 || portFlag > 65535 {
+		msg := fmt.Sprintf("invalid --port %d (expected 0..65535)", portFlag)
 		fmt.Fprintf(stderr, "wardcage unwrap: %s\n", msg)
 		if jsonFlag {
 			_ = writeAgentEnvelope(stdout, agentEnvelope{
@@ -598,6 +738,7 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(homeDir) != "" {
 		localAppData = filepath.Join(filepath.Clean(homeDir), "AppData", "Local")
 	}
+	stateDir, _ := resolveSetupStateDir(stateDirFlag, homeDir)
 
 	report, err := scanner.UnwrapConfig(scanner.UnwrapConfigOptions{
 		Path:         pathFlag,
@@ -608,6 +749,9 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 		FromBackup:   fromBackup,
 		BackupDir:    backupDir,
 		DryRun:       dryRun,
+		WrapRemote:   wrapRemote,
+		ProxyPort:    portFlag,
+		StateDir:     stateDir,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage unwrap: %v\n", err)
@@ -629,13 +773,18 @@ func runUnwrapCommand(args []string, stdout, stderr io.Writer) int {
 			ExitCode: 0,
 			Changes:  report.Files,
 			Data: map[string]any{
-				"dry_run": report.DryRun,
+				"dry_run":     report.DryRun,
+				"wrap_remote": wrapRemote,
 			},
 		}
 		if err := writeAgentEnvelope(stdout, env); err != nil {
 			fmt.Fprintf(stderr, "wardcage unwrap: encode json: %v\n", err)
 			return 1
 		}
+		return 0
+	}
+
+	if globalOpts.Quiet {
 		return 0
 	}
 

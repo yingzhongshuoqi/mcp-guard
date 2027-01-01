@@ -90,24 +90,28 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return 2
 	}
 
-	globalLangFlag, filteredArgs, langErr := extractLeadingLangFlag(args)
-	if langErr != nil {
-		fmt.Fprintf(stderr, "wardcage: %v\n", langErr)
-		return 2
+	cleanedArgs, globalOpts := ExtractGlobalCLIFlags(args)
+	if strings.TrimSpace(globalOpts.Lang) != "" {
+		if _, lerr := i18n.Resolve(globalOpts.Lang); lerr != nil {
+			fmt.Fprintf(stderr, "wardcage: %v\n", lerr)
+			return 2
+		}
 	}
-	lang, err := i18n.Resolve(globalLangFlag)
+	lang, err := i18n.Resolve(globalOpts.Lang)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage: %v\n", err)
 		return 2
 	}
+	globalLangFlag := globalOpts.Lang
+	ctx = WithCLIGlobalOpts(ctx, globalOpts)
 
-	if len(filteredArgs) == 0 {
+	if len(cleanedArgs) == 0 {
 		printTopLevelUsage(stderr, lang)
 		return 2
 	}
 
-	cmd := filteredArgs[0]
-	rest := filteredArgs[1:]
+	cmd := cleanedArgs[0]
+	rest := cleanedArgs[1:]
 
 	switch cmd {
 	case "help", "--help", "-h":
@@ -123,9 +127,11 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 				return 2
 			}
 			globalLangFlag = helpLangFlag
+			globalOpts.Lang = helpLangFlag
+			ctx = WithCLIGlobalOpts(ctx, globalOpts)
 		}
 		if cmd == "help" && len(helpRest) > 0 {
-			return runSubcommandHelp(helpRest[0], lang, globalLangFlag, stdout, stderr)
+			return runSubcommandHelpWithContext(ctx, helpRest[0], lang, globalLangFlag, stdout, stderr)
 		}
 		printTopLevelUsage(stdout, lang)
 		return 0
@@ -151,7 +157,7 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return runSetupCommand(ctx, rest, stdout, stderr)
 
 	case "doctor":
-		return runDoctorCommand(ctx, rest, stdout, stderr)
+		return runDoctorCommandWithContext(ctx, rest, stdout, stderr)
 
 	case "rollback":
 		return runRollbackCommand(ctx, rest, stdout, stderr)
@@ -187,13 +193,13 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return runTrust(ctx, rest, globalLangFlag, stdout, stderr)
 
 	case "scan":
-		return runScanCommandWithLang(rest, globalLangFlag, stdout, stderr)
+		return runScanCommandWithContext(ctx, rest, globalLangFlag, stdout, stderr)
 
 	case "wrap-config":
-		return runWrapConfigCommand(rest, stdout, stderr)
+		return runWrapConfigCommandWithContext(ctx, rest, stdout, stderr)
 
 	case "unwrap":
-		return runUnwrapCommand(rest, stdout, stderr)
+		return runUnwrapCommandWithContext(ctx, rest, stdout, stderr)
 
 	case "hook":
 		return runHookCommandWithLang(ctx, rest, globalLangFlag, stdin, stdout, stderr)
@@ -201,35 +207,37 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	case "audit":
 		return runAudit(ctx, rest, stdout, stderr)
 
+	case "logs":
+		return runAuditQueryCommand(ctx, rest, stdout, stderr)
+
+	case "config":
+		return runConfigCommand(ctx, rest, stdout, stderr)
+
+	case "status":
+		return runStatusCommand(ctx, rest, stdout, stderr)
+
+	case "hitl":
+		return runHITLCommand(ctx, rest, stdin, stdout, stderr)
+
+	case "taint":
+		return runTaintCommand(ctx, rest, stdout, stderr)
+
+	case "completion":
+		return runCompletionCommand(ctx, rest, stdout, stderr)
+
 	default:
-		fmt.Fprintf(stderr, "wardcage: unknown subcommand %q\n\n", cmd)
+		if best := suggestTopLevelCommand(cmd); best != "" {
+			if lang == i18n.ZH {
+				fmt.Fprintf(stderr, "wardcage: 未知子命令 %q\n\n你是不是想输入 %q？ (Did you mean %q?)\n\n", cmd, best, best)
+			} else {
+				fmt.Fprintf(stderr, "wardcage: unknown subcommand %q\n\nDid you mean %q?\n\n", cmd, best)
+			}
+		} else {
+			fmt.Fprintf(stderr, "wardcage: unknown subcommand %q\n\n", cmd)
+		}
 		printTopLevelUsage(stderr, lang)
 		return 2
 	}
-}
-
-func extractLeadingLangFlag(args []string) (langFlag string, rest []string, err error) {
-	i := 0
-	for i < len(args) {
-		a := args[i]
-		switch {
-		case a == "--lang" || a == "-lang":
-			if i+1 >= len(args) {
-				return "", nil, errors.New("flag needs an argument: --lang (supported: zh, en)")
-			}
-			langFlag = args[i+1]
-			i += 2
-		case strings.HasPrefix(a, "--lang="):
-			langFlag = strings.TrimPrefix(a, "--lang=")
-			i++
-		case strings.HasPrefix(a, "-lang="):
-			langFlag = strings.TrimPrefix(a, "-lang=")
-			i++
-		default:
-			return langFlag, args[i:], nil
-		}
-	}
-	return langFlag, nil, nil
 }
 
 func extractHelpLangFlag(args []string) (langFlag string, rest []string, err error) {
@@ -254,6 +262,10 @@ func extractHelpLangFlag(args []string) (langFlag string, rest []string, err err
 }
 
 func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout, stderr io.Writer) int {
+	return runSubcommandHelpWithContext(context.Background(), sub, lang, globalLangFlag, stdout, stderr)
+}
+
+func runSubcommandHelpWithContext(ctx context.Context, sub string, lang i18n.Lang, globalLangFlag string, stdout, stderr io.Writer) int {
 	switch sub {
 	case "version":
 		fmt.Fprintln(stdout, "Usage: wardcage version")
@@ -261,41 +273,53 @@ func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout
 	case "init":
 		return runInit([]string{"--help"}, globalLangFlag, stdout, stderr)
 	case "setup", "onboard", "enable":
-		return runSetupCommand(context.Background(), []string{"--help"}, stdout, stderr)
+		return runSetupCommand(ctx, []string{"--help"}, stdout, stderr)
 	case "doctor":
-		return runDoctorCommand(context.Background(), []string{"--help"}, stdout, stderr)
+		return runDoctorCommandWithContext(ctx, []string{"--help"}, stdout, stderr)
 	case "rollback":
-		return runRollbackCommand(context.Background(), []string{"--help"}, stdout, stderr)
+		return runRollbackCommand(ctx, []string{"--help"}, stdout, stderr)
 	case "disable":
-		return runDisableCommand(context.Background(), []string{"--help"}, stdout, stderr)
+		return runDisableCommand(ctx, []string{"--help"}, stdout, stderr)
 	case "policy":
-		return runPolicyCommand(context.Background(), []string{"--help"}, stdout, stderr)
+		return runPolicyCommand(ctx, []string{"--help"}, stdout, stderr)
 	case "demo":
-		return runDemo(context.Background(), []string{"--help"}, globalLangFlag, stdout, stderr)
+		return runDemo(ctx, []string{"--help"}, globalLangFlag, stdout, stderr)
 	case "top":
-		return runTop(context.Background(), []string{"--help"}, globalLangFlag, strings.NewReader(""), stdout, stderr)
+		return runTop(ctx, []string{"--help"}, globalLangFlag, strings.NewReader(""), stdout, stderr)
 	case "daemon":
-		return runDaemon(context.Background(), []string{"--help"}, stdout, stderr)
+		return runDaemon(ctx, []string{"--help"}, stdout, stderr)
 	case "wrap":
-		return runWrap(context.Background(), []string{"--help"}, strings.NewReader(""), stdout, stderr)
+		return runWrap(ctx, []string{"--help"}, strings.NewReader(""), stdout, stderr)
 	case "proxy":
-		return runProxy(context.Background(), []string{"--help"}, stdout, stderr)
+		return runProxy(ctx, []string{"--help"}, stdout, stderr)
 	case "ui":
-		return runUI(context.Background(), []string{"--help"}, stdout, stderr)
+		return runUI(ctx, []string{"--help"}, stdout, stderr)
 	case "kill":
-		return runKill(context.Background(), []string{"--help"}, stdout, stderr)
+		return runKill(ctx, []string{"--help"}, stdout, stderr)
 	case "trust":
-		return runTrust(context.Background(), []string{"--help"}, globalLangFlag, stdout, stderr)
+		return runTrust(ctx, []string{"--help"}, globalLangFlag, stdout, stderr)
 	case "scan":
-		return runScanCommandWithLang([]string{"--help"}, globalLangFlag, stdout, stderr)
+		return runScanCommandWithContext(ctx, []string{"--help"}, globalLangFlag, stdout, stderr)
 	case "wrap-config":
-		return runWrapConfigCommand([]string{"--help"}, stdout, stderr)
+		return runWrapConfigCommandWithContext(ctx, []string{"--help"}, stdout, stderr)
 	case "unwrap":
-		return runUnwrapCommand([]string{"--help"}, stdout, stderr)
+		return runUnwrapCommandWithContext(ctx, []string{"--help"}, stdout, stderr)
 	case "hook":
-		return runHookCommandWithIO(context.Background(), []string{"help"}, strings.NewReader(""), stdout, stderr)
+		return runHookCommandWithIO(ctx, []string{"help"}, strings.NewReader(""), stdout, stderr)
 	case "audit":
-		return runAudit(context.Background(), []string{"--help"}, stdout, stderr)
+		return runAudit(ctx, []string{"--help"}, stdout, stderr)
+	case "logs":
+		return runAuditQueryCommand(ctx, []string{"--help"}, stdout, stderr)
+	case "config":
+		return runConfigCommand(ctx, []string{"--help"}, stdout, stderr)
+	case "status":
+		return runStatusCommand(ctx, []string{"--help"}, stdout, stderr)
+	case "hitl":
+		return runHITLCommand(ctx, []string{"--help"}, strings.NewReader(""), stdout, stderr)
+	case "taint":
+		return runTaintCommand(ctx, []string{"--help"}, stdout, stderr)
+	case "completion":
+		return runCompletionCommand(ctx, []string{"--help"}, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "wardcage help: unknown subcommand %q\n\n", sub)
 		printTopLevelUsage(stderr, lang)
@@ -303,38 +327,111 @@ func runSubcommandHelp(sub string, lang i18n.Lang, globalLangFlag string, stdout
 	}
 }
 
+var topLevelCommandList = []string{
+	"setup", "onboard", "enable", "doctor", "rollback", "disable",
+	"policy", "demo", "top", "init", "version", "daemon",
+	"wrap", "proxy", "ui", "kill", "trust", "scan",
+	"wrap-config", "unwrap", "hook", "audit", "logs", "config",
+	"status", "hitl", "taint", "completion", "help",
+}
+
+func suggestTopLevelCommand(input string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(input))
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return ""
+	}
+	best := ""
+	bestDist := 3
+	for _, cand := range topLevelCommandList {
+		d := levenshteinDistance(trimmed, cand)
+		if d > 0 && d < bestDist {
+			bestDist = d
+			best = cand
+		}
+	}
+	return best
+}
+
+func levenshteinDistance(a, b string) int {
+	ra := []rune(a)
+	rb := []rune(b)
+	la, lb := len(ra), len(rb)
+	if la == 0 {
+		return lb
+	}
+	if lb == 0 {
+		return la
+	}
+	prev := make([]int, lb+1)
+	curr := make([]int, lb+1)
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		curr[0] = i
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			del := prev[j] + 1
+			ins := curr[j-1] + 1
+			sub := prev[j-1] + cost
+			m := del
+			if ins < m {
+				m = ins
+			}
+			if sub < m {
+				m = sub
+			}
+			curr[j] = m
+		}
+		prev, curr = curr, prev
+	}
+	return prev[lb]
+}
+
 func printTopLevelUsage(w io.Writer, lang i18n.Lang) {
 	if lang == i18n.ZH {
 		fmt.Fprint(w, `wardcage - 面向 AI Coding Agent 的零信任 MCP 安全网关与代理
 
 用法 (Usage):
-  wardcage [--lang zh|en] <command> [flags]
+  wardcage [global flags] <command> [flags]
 
 命令 (Commands):
-  setup        一键自动化接入与加固本机 9 大 MCP 客户端（alias: onboard, enable）
-  doctor       7 项系统健康检查与自愈（--fix 修复包装路径，--probe 实时握手探测）
+  setup        一键自动化接入与加固本机 MCP 客户端（alias: onboard, enable）
+  status       汇总 Daemon、生效配置、8 大客户端保护度、HITL 与污点状态
+  doctor       系统健康检查与自愈（--fix 修复包装路径，--probe 实时握手探测）
   rollback     按 SHA-256 事务快照原子回滚配置变更（--list, --tx, --dry-run, --force）
   disable      无损解除客户端包装与原生 Hook 注入（保留策略与审计账本）
-  policy       策略运维与签名管理（suggest / converge / keygen / bundle / verify / pins）
+  policy       策略运维与签名管理（suggest / converge / validate / explain / allow / keygen / bundle / verify / pins）
+  config       查看或校验配置（show [--effective] / path / validate）
   demo         零配置离线 3 幕安全攻防交互演示（不触碰真实配置）
   top          实时终端监控面板（Daemon 状态、PID 树、RPS 与拦截统计）
   init         生成零信任入门配置 wardcage.yaml 及客户端接入片段（不修改本机配置）
   version      输出版本号与运行平台信息
-  daemon       启动或管理控制面守护进程（支持 stop / resume 与防 CSRF HTTP 控制台）
-  wrap         零侵入包装本地 STDIO MCP Server
+  daemon       启动或管理控制面守护进程（支持 stop / resume / reload 与防 CSRF HTTP 控制台）
+  wrap         零侵入包装本地 STDIO MCP Server（支持热加载订阅）
   proxy        启动 Streamable HTTP POST/GET SSE 代理 (/mcp/{server_id})
   trust        晋升 PENDING_TRUST（或 --force 确认 DRIFT_BLOCKED）工具指纹；--diff 预览语义差异
-  scan         只读安全体检本机 9 大客户端 / 工作区 MCP 配置（支持 --card、--summary、--format sarif、--fail-on、--workspace、--paths）
-  wrap-config  原子、可逆地批量包装本地或工作区 MCP 客户端配置（支持 --dry-run 与自动备份）
-  unwrap       确定性还原被 wrap-config 包装的客户端配置（支持 --from-backup）
+  scan         只读安全体检本机客户端 / 工作区 MCP 配置（支持 --card、--summary、--format sarif、--fail-on）
+  wrap-config  原子、可逆地批量包装本地或工作区 MCP 客户端配置（支持 --wrap-remote 与 --dry-run）
+  unwrap       确定性还原被 wrap-config 包装的客户端配置（支持 --from-backup 与 --wrap-remote）
   hook         原生 IDE 生命周期 Hook 评估模式（支持 claude-code / cursor，纯 JSON 标准输出）
-  audit        导出或验真防篡改 SQLite WAL SHA-256 哈希链审计账本
+  audit        查询、导出或验真防篡改 SQLite WAL SHA-256 哈希链审计账本（query / export / verify）
+  logs         快速检索与实时跟踪审计日志（audit query 顶层别名）
+  hitl         无头/终端 HITL 审批管理（list / watch / approve / deny）
+  taint        会话污点管理（list / clear --session-id ... --reason ... --confirm）
+  completion   生成 Shell 自动补全脚本（bash / zsh / fish / powershell）
   ui           输出（或打开）带内存态 #token= 的本地控制面 URL
   kill         立即触发全局 Kill Switch 熔断并终止全部受管进程树
   help         查看指定子命令帮助
 
-全局参数 (Global Flags):
-  --lang zh|en   指定输出语言（默认读取 WARDCAGE_LANG 或系统语言）
+全局参数 (Global Flags，可在 "--" 前任意位置使用):
+  --lang zh|en        指定输出语言（默认读取 WARDCAGE_LANG 或系统语言）
+  --no-color          禁用 ANSI 颜色输出（同样受 NO_COLOR 环境变量控制）
+  -q, --quiet         抑制非错误类 stderr 提示（如 loaded config）
+  --non-interactive   禁用交互提示与自动拉起浏览器
 
 运行 "wardcage <command> --help" 查看子命令详细参数。
 `)
@@ -344,33 +441,42 @@ func printTopLevelUsage(w io.Writer, lang i18n.Lang) {
 	fmt.Fprint(w, `wardcage - Zero-trust MCP security gateway and proxy
 
 Usage:
-  wardcage [--lang zh|en] <command> [flags]
+  wardcage [global flags] <command> [flags]
 
 Commands:
-  setup        One-command OOBE setup & protection across 9 MCP clients (aliases: onboard, enable)
-  doctor       Run 7 runtime health checks (--fix repairs paths, --probe runs live handshakes)
+  setup        One-command OOBE setup & protection across MCP clients (aliases: onboard, enable)
+  status       Show unified summary of daemon, config, 8 clients, HITL, taints, and pins
+  doctor       Run runtime health checks (--fix repairs paths, --probe runs live handshakes)
   rollback     Atomically restore a SHA-256 transaction snapshot (--list, --tx, --dry-run, --force)
   disable      Reversibly unwrap client configs and remove WardCage hooks (keeps policy & ledger)
-  policy       Policy operations & Ed25519 bundles (suggest / converge / keygen / bundle / verify / pins)
+  policy       Policy operations & Ed25519 bundles (suggest / converge / validate / explain / allow / keygen / bundle / verify / pins)
+  config       Inspect or validate configuration (show [--effective] / path / validate)
   demo         Zero-config offline 3-act interactive security walkthrough
   top          Real-time terminal dashboard for daemon status, PID trees, RPS, and blocks
   init         Generate a starter wardcage.yaml and client integration snippets
   version      Print version and runtime information
-  daemon       Run or manage the control-plane daemon (supports stop / resume)
+  daemon       Run or manage the control-plane daemon (supports stop / resume / reload)
   wrap         Wrap a local STDIO MCP server over zero-trust stdio proxy
   proxy        Run the Streamable HTTP POST proxy (/mcp/{server_id})
   trust        Promote PENDING_TRUST (or --force DRIFT_BLOCKED) tool pins; --diff previews semantic diff
-  scan         Audit local 9-client / workspace MCP configs (--card, --summary, --format sarif, --fail-on, --workspace, --paths)
-  wrap-config  Atomically wrap bare MCP client configs with reversible backups (--dry-run supported)
-  unwrap       Deterministically restore wrapped client configs (or --from-backup)
+  scan         Audit local client / workspace MCP configs (--card, --summary, --format sarif, --fail-on)
+  wrap-config  Atomically wrap bare MCP client configs with reversible backups (--wrap-remote, --dry-run)
+  unwrap       Deterministically restore wrapped client configs (--from-backup, --wrap-remote)
   hook         Native IDE lifecycle hook evaluator (claude-code / cursor, pure JSON stdout)
-  audit        Export or verify the tamper-evident SQLite WAL audit ledger
+  audit        Query, export, or verify the tamper-evident SQLite WAL audit ledger (query / export / verify)
+  logs         Query or tail audit records (top-level alias for audit query)
+  hitl         Manage pending HITL approvals from terminal/SSH (list / watch / approve / deny)
+  taint        Inspect or clear session taint states (list / clear --session-id ... --reason ... --confirm)
+  completion   Generate shell completion scripts (bash / zsh / fish / powershell)
   ui           Print (or open) the localhost control-plane UI launch URL
   kill         Trigger the global kill switch across all managed servers
   help         Show help for a subcommand
 
-Global Flags:
-  --lang zh|en   Display language (defaults to WARDCAGE_LANG or OS locale)
+Global Flags (usable anywhere before "--"):
+  --lang zh|en        Display language (defaults to WARDCAGE_LANG or OS locale)
+  --no-color          Disable ANSI colors (also respected via NO_COLOR)
+  -q, --quiet         Suppress non-error stderr informational messages
+  --non-interactive   Disable interactive prompts and browser launch
 
 Run "wardcage <command> --help" for subcommand flags.
 `)
@@ -541,10 +647,12 @@ func defaultEnsureDoubleClickConsole(ctx context.Context) (string, func(), error
 	})
 
 	d, err := daemon.New(daemon.Options{
-		Config:     cfg,
-		StateDir:   stateDir,
-		MCPHandler: mcpHandler,
-		Version:    version,
+		Config:         cfg,
+		ConfigPath:     ensureCfgPath,
+		OnConfigReload: mcpHandler.ReloadConfig,
+		StateDir:       stateDir,
+		MCPHandler:     mcpHandler,
+		Version:        version,
 	})
 	if err != nil {
 		return "", nil, err
@@ -564,6 +672,8 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			return runDaemonStop(ctx, args[1:], stdout, stderr)
 		case "resume":
 			return runDaemonResume(ctx, args[1:], stdout, stderr)
+		case "reload":
+			return runDaemonReload(ctx, args[1:], stdout, stderr)
 		case "help":
 			if len(args) > 1 {
 				switch args[1] {
@@ -571,11 +681,14 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 					return runDaemonStop(ctx, []string{"--help"}, stdout, stderr)
 				case "resume":
 					return runDaemonResume(ctx, []string{"--help"}, stdout, stderr)
+				case "reload":
+					return runDaemonReload(ctx, []string{"--help"}, stdout, stderr)
 				}
 			}
 		}
 	}
 
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	var (
 		configPath     string
@@ -584,6 +697,8 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		writeTokenFile bool
 		strictPort     bool
 		idleTimeout    time.Duration
+		langFlag       string
+		nonInteractive bool
 	)
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
@@ -591,8 +706,10 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.BoolVar(&writeTokenFile, "write-token-file", false, "Write control token to <state-dir>/control.token (0600)")
 	fs.BoolVar(&strictPort, "strict-port", false, "Fail immediately if the configured port is in use without adaptive fallback")
 	fs.DurationVar(&idleTimeout, "idle-timeout", 0, "Automatically exit after continuous idle duration (e.g. 15m; 0 disables)")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and interactive actions")
 
-	const daemonUsageHeader = "Usage: wardcage daemon [flags] | wardcage daemon <stop|resume> [flags]"
+	const daemonUsageHeader = "Usage: wardcage daemon [flags] | wardcage daemon <stop|resume|reload> [flags]"
 	visited, code, ok := parseSubcommandFlags(fs, args, daemonUsageHeader, stdout, stderr)
 	if !ok {
 		return code
@@ -601,6 +718,11 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		fmt.Fprintf(stderr, "wardcage daemon: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage daemon: %v\n", lerr)
+		return 2
+	}
+	_ = nonInteractive
 	if visited["idle-timeout"] && idleTimeout < 0 {
 		fmt.Fprintf(stderr, "wardcage daemon: invalid --idle-timeout %s (must be >= 0)\n", idleTimeout)
 		return 2
@@ -611,8 +733,15 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		fmt.Fprintf(stderr, "wardcage daemon: %v\n", err)
 		return 1
 	}
-	if resolvedCfgPath != "" {
+	if resolvedCfgPath != "" && !globalOpts.Quiet {
 		fmt.Fprintf(stderr, "wardcage daemon: loaded config %s\n", resolvedCfgPath)
+	}
+
+	absCfgPath := resolvedCfgPath
+	if absCfgPath != "" {
+		if abs, aerr := filepath.Abs(absCfgPath); aerr == nil {
+			absCfgPath = abs
+		}
 	}
 
 	if visited["listen"] {
@@ -668,6 +797,8 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	d, err := daemon.New(daemon.Options{
 		Config:         cfg,
+		ConfigPath:     absCfgPath,
+		OnConfigReload: mcpHandler.ReloadConfig,
 		StateDir:       stateDir,
 		ListenAddr:     listenFlag,
 		StrictPort:     strictPort,
@@ -722,16 +853,19 @@ func runDaemon(ctx context.Context, args []string, stdout, stderr io.Writer) int
 }
 
 func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
 	var (
-		serverID      string
-		configPath    string
-		stateDirFlag  string
-		sessionKey    string
-		workspaceRoot string
-		passEnvFlag   string
-		strictDaemon  bool
-		standalone    bool
+		serverID       string
+		configPath     string
+		stateDirFlag   string
+		sessionKey     string
+		workspaceRoot  string
+		passEnvFlag    string
+		strictDaemon   bool
+		standalone     bool
+		langFlag       string
+		nonInteractive bool
 	)
 	fs.StringVar(&serverID, "server-id", "", "Configured server identifier")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
@@ -741,20 +875,37 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	fs.StringVar(&passEnvFlag, "pass-env", "", "Comma-separated host environment variable names to pass through")
 	fs.BoolVar(&strictDaemon, "strict-daemon", false, "Fail closed (-32020) when daemon control plane is unavailable")
 	fs.BoolVar(&standalone, "standalone", false, "Run isolated without connecting to daemon control plane")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and interactive actions")
 
 	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage wrap [flags] -- <command> [args...]", stdout, stderr)
 	if !ok {
 		return code
 	}
 
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "wardcage wrap: %v\n", lerr)
+		return 2
+	}
+	_ = nonInteractive
+
 	if visited["strict-daemon"] && strictDaemon && standalone {
-		fmt.Fprintln(stderr, "wardcage wrap: --strict-daemon and --standalone cannot both be enabled")
+		if lang == i18n.ZH {
+			fmt.Fprintln(stderr, "wardcage wrap: --strict-daemon 与 --standalone 不能同时启用")
+		} else {
+			fmt.Fprintln(stderr, "wardcage wrap: --strict-daemon and --standalone cannot both be enabled")
+		}
 		return 2
 	}
 
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(stderr, "wardcage wrap: missing target command after --")
+		if lang == i18n.ZH {
+			fmt.Fprintln(stderr, "wardcage wrap: 缺少 \"--\" 之后的目标命令 (missing target command after --)")
+		} else {
+			fmt.Fprintln(stderr, "wardcage wrap: missing target command after --")
+		}
 		fmt.Fprint(stderr, formatUsage("Usage: wardcage wrap [flags] -- <command> [args...]", fs))
 		return 2
 	}
@@ -772,8 +923,12 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		fmt.Fprintf(stderr, "wardcage wrap: %v\n", err)
 		return 1
 	}
-	if resolvedCfgPath != "" {
-		fmt.Fprintf(stderr, "wardcage wrap: loaded config %s\n", resolvedCfgPath)
+	if resolvedCfgPath != "" && !globalOpts.Quiet {
+		if lang == i18n.ZH {
+			fmt.Fprintf(stderr, "wardcage wrap: 已加载配置 (loaded config %s)\n", resolvedCfgPath)
+		} else {
+			fmt.Fprintf(stderr, "wardcage wrap: loaded config %s\n", resolvedCfgPath)
+		}
 	}
 
 	classifierHook, err := buildClassifierHook(cfg)
@@ -841,19 +996,24 @@ func runWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 }
 
 func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("proxy", flag.ContinueOnError)
 	var (
-		configPath   string
-		stateDirFlag string
-		listenFlag   string
-		strictDaemon bool
-		standalone   bool
+		configPath     string
+		stateDirFlag   string
+		listenFlag     string
+		strictDaemon   bool
+		standalone     bool
+		langFlag       string
+		nonInteractive bool
 	)
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&listenFlag, "listen", "", "HTTP listen address (default from config or 127.0.0.1:8787)")
 	fs.BoolVar(&strictDaemon, "strict-daemon", false, "Fail closed (-32020) when daemon control plane is unavailable")
 	fs.BoolVar(&standalone, "standalone", false, "Run standalone without connecting to daemon control plane")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and interactive actions")
 
 	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage proxy [flags]", stdout, stderr)
 	if !ok {
@@ -863,8 +1023,18 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "wardcage proxy: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "wardcage proxy: %v\n", lerr)
+		return 2
+	}
+	_ = nonInteractive
 	if visited["strict-daemon"] && strictDaemon && standalone {
-		fmt.Fprintln(stderr, "wardcage proxy: --strict-daemon and --standalone cannot both be enabled")
+		if lang == i18n.ZH {
+			fmt.Fprintln(stderr, "wardcage proxy: --strict-daemon 与 --standalone 不能同时启用")
+		} else {
+			fmt.Fprintln(stderr, "wardcage proxy: --strict-daemon and --standalone cannot both be enabled")
+		}
 		return 2
 	}
 
@@ -873,8 +1043,12 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "wardcage proxy: %v\n", err)
 		return 1
 	}
-	if resolvedCfgPath != "" {
-		fmt.Fprintf(stderr, "wardcage proxy: loaded config %s\n", resolvedCfgPath)
+	if resolvedCfgPath != "" && !globalOpts.Quiet {
+		if lang == i18n.ZH {
+			fmt.Fprintf(stderr, "wardcage proxy: 已加载配置 (loaded config %s)\n", resolvedCfgPath)
+		} else {
+			fmt.Fprintf(stderr, "wardcage proxy: loaded config %s\n", resolvedCfgPath)
+		}
 	}
 
 	if err := applyDaemonEnvOverrides(cfg, visited["listen"]); err != nil {
@@ -1075,15 +1249,20 @@ func runProxy(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 }
 
 func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
 	var (
-		configPath   string
-		stateDirFlag string
-		openBrowser  bool
+		configPath     string
+		stateDirFlag   string
+		openBrowser    bool
+		langFlag       string
+		nonInteractive bool
 	)
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.BoolVar(&openBrowser, "open", false, "Open the launch URL in the default browser")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and browser launch")
 
 	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage ui [flags]", stdout, stderr)
 	if !ok {
@@ -1091,6 +1270,11 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "wardcage ui: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "wardcage ui: %v\n", lerr)
 		return 2
 	}
 
@@ -1136,7 +1320,15 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, launchURL)
 
 	if openBrowser {
-		if err := openBrowserFn(launchURL); err != nil {
+		if nonInteractive {
+			if !globalOpts.Quiet {
+				if lang == i18n.ZH {
+					fmt.Fprintln(stderr, "wardcage ui: --non-interactive 已启用，跳过自动拉起浏览器")
+				} else {
+					fmt.Fprintln(stderr, "wardcage ui: --non-interactive enabled, skipping browser launch")
+				}
+			}
+		} else if err := openBrowserFn(launchURL); err != nil {
 			fmt.Fprintf(stderr, "wardcage ui: warning: failed to launch browser: %v\n", err)
 		}
 	}
@@ -1144,32 +1336,86 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
 	var (
-		configPath   string
-		stateDirFlag string
+		configPath     string
+		stateDirFlag   string
+		jsonFlag       bool
+		langFlag       string
+		nonInteractive bool
 	)
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
+	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 
+	wantJSON := argsWantJSON(args)
 	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage kill [flags]", stdout, stderr)
 	if !ok {
+		if code == 2 && wantJSON {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "kill",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{"invalid CLI flags for wardcage kill"},
+			})
+		}
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "wardcage kill: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage kill: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "kill",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage kill: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "kill",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	_ = nonInteractive
 
 	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage kill: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "kill",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
 	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage kill: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "kill",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
@@ -1179,6 +1425,15 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	client, err := ipc.Dial(dialCtx, stateDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage kill: connect daemon: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "kill",
+				OK:       false,
+				ExitCode: 1,
+				Daemon:   collectDaemonStatus(ctx, stateDir),
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 	defer func() { _ = client.Close() }()
@@ -1186,7 +1441,35 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	resp, err := client.KillAll(dialCtx)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage kill: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "kill",
+				OK:       false,
+				ExitCode: 1,
+				Daemon:   collectDaemonStatus(ctx, stateDir),
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
+	}
+
+	if jsonFlag {
+		env := agentEnvelope{
+			Command:  "kill",
+			OK:       true,
+			ExitCode: 0,
+			Daemon:   collectDaemonStatus(ctx, stateDir),
+			Data: map[string]any{
+				"status":           "killed",
+				"killed":           resp.Killed,
+				"terminated_trees": resp.TerminatedTrees,
+			},
+		}
+		if merr := writeAgentEnvelope(stdout, env); merr != nil {
+			fmt.Fprintf(stderr, "wardcage kill: marshal output: %v\n", merr)
+			return 1
+		}
+		return 0
 	}
 
 	out, err := json.Marshal(struct {
@@ -1207,43 +1490,79 @@ func runKill(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func runTrust(ctx context.Context, args []string, defaultLangFlag string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
+	if strings.TrimSpace(defaultLangFlag) == "" {
+		defaultLangFlag = globalOpts.Lang
+	}
 	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
 	var (
-		toolName     string
-		force        bool
-		diffFlag     bool
-		stateDirFlag string
-		configPath   string
-		langFlag     string
+		toolName       string
+		force          bool
+		diffFlag       bool
+		jsonFlag       bool
+		stateDirFlag   string
+		configPath     string
+		langFlag       string
+		nonInteractive bool
 	)
 	fs.StringVar(&toolName, "tool", "", "Specific tool name to trust (omit to trust all tools of server_id)")
 	fs.BoolVar(&force, "force", false, "Force promotion of DRIFT_BLOCKED pins after inspection")
 	fs.BoolVar(&diffFlag, "diff", false, "Preview semantic diff for tool pins (read-only unless combined with --force)")
+	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
 	fs.StringVar(&langFlag, "lang", defaultLangFlag, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 
+	wantJSON := argsWantJSON(args)
 	flagArgs, positional := ReorderTrustArgsWithDiff(args)
 	_, code, ok := parseSubcommandFlags(fs, flagArgs, "Usage: wardcage trust [--diff] <server_id> [flags]", stdout, stderr)
 	if !ok {
+		if code == 2 && wantJSON {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "trust",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{"invalid CLI flags for wardcage trust"},
+			})
+		}
 		return code
 	}
 
 	lang, lerr := i18n.Resolve(langFlag)
 	if lerr != nil {
 		fmt.Fprintf(stderr, "wardcage trust: %v\n", lerr)
-		fmt.Fprint(stderr, formatUsage("Usage: wardcage trust [--diff] <server_id> [flags]", fs))
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "trust",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		} else {
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage trust [--diff] <server_id> [flags]", fs))
+		}
 		return 2
 	}
+	_ = nonInteractive
 
 	allPositional := append(positional, fs.Args()...)
 	if len(allPositional) != 1 || strings.TrimSpace(allPositional[0]) == "" {
-		if len(allPositional) == 0 {
-			fmt.Fprintln(stderr, "wardcage trust: missing required <server_id>")
-		} else {
-			fmt.Fprintf(stderr, "wardcage trust: expected exactly 1 <server_id>, got %d (%s)\n", len(allPositional), strings.Join(allPositional, " "))
+		msg := "missing required <server_id>"
+		if len(allPositional) > 0 {
+			msg = fmt.Sprintf("expected exactly 1 <server_id>, got %d (%s)", len(allPositional), strings.Join(allPositional, " "))
 		}
-		fmt.Fprint(stderr, formatUsage("Usage: wardcage trust [--diff] <server_id> [flags]", fs))
+		fmt.Fprintf(stderr, "wardcage trust: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "trust",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		} else {
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage trust [--diff] <server_id> [flags]", fs))
+		}
 		return 2
 	}
 
@@ -1253,30 +1572,84 @@ func runTrust(ctx context.Context, args []string, defaultLangFlag string, stdout
 	cfg, _, err := loadConfigOrDefault(configPath, stateDirFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "trust",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
 	stateDir, err := resolveEffectiveStateDir(stateDirFlag, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "trust",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
 	if diffFlag {
-		return RunTrustDiffCommand(ctx, cfg, stateDir, serverID, toolName, force, lang, stdout, stderr)
+		return RunTrustDiffCommandWithJSON(ctx, cfg, stateDir, serverID, toolName, force, jsonFlag, lang, stdout, stderr)
 	}
 
 	updated, err := trustViaIPC(ctx, stateDir, serverID, toolName, force)
 	if err != nil {
 		if !errors.Is(err, ipc.ErrUnavailable) {
 			fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "trust",
+					OK:       false,
+					ExitCode: 1,
+					Daemon:   collectDaemonStatus(ctx, stateDir),
+					Errors:   []string{err.Error()},
+				})
+			}
 			return 1
 		}
 		updated, err = trustWithLockAndOfflineFallback(ctx, cfg, stateDir, serverID, toolName, force)
 		if err != nil {
 			fmt.Fprintf(stderr, "wardcage trust: %v\n", err)
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "trust",
+					OK:       false,
+					ExitCode: 1,
+					Daemon:   collectDaemonStatus(ctx, stateDir),
+					Errors:   []string{err.Error()},
+				})
+			}
 			return 1
 		}
+	}
+
+	if jsonFlag {
+		env := agentEnvelope{
+			Command:  "trust",
+			OK:       true,
+			ExitCode: 0,
+			Daemon:   collectDaemonStatus(ctx, stateDir),
+			Data: map[string]any{
+				"status":    "trusted",
+				"server_id": serverID,
+				"tool_name": toolName,
+				"updated":   updated,
+			},
+		}
+		if merr := writeAgentEnvelope(stdout, env); merr != nil {
+			fmt.Fprintf(stderr, "wardcage trust: marshal output: %v\n", merr)
+			return 1
+		}
+		return 0
 	}
 
 	out, err := json.Marshal(struct {
@@ -1578,6 +1951,8 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 				return runAuditExport(ctx, []string{"--help"}, stdout, stderr)
 			case "verify":
 				return runAuditVerify(ctx, []string{"--help"}, stdout, stderr)
+			case "query":
+				return runAuditQueryCommand(ctx, []string{"--help"}, stdout, stderr)
 			default:
 				fmt.Fprintf(stderr, "wardcage audit help: unknown subcommand %q\n\n", rest[0])
 				printAuditUsage(stderr)
@@ -1590,6 +1965,8 @@ func runAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return runAuditExport(ctx, rest, stdout, stderr)
 	case "verify":
 		return runAuditVerify(ctx, rest, stdout, stderr)
+	case "query":
+		return runAuditQueryCommand(ctx, rest, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "wardcage audit: unknown subcommand %q\n\n", sub)
 		printAuditUsage(stderr)
@@ -1601,6 +1978,7 @@ func printAuditUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: wardcage audit <subcommand> [flags]
 
 Subcommands:
+  query     Query or tail the audit ledger via daemon IPC or read-only SQLite (alias: wardcage logs)
   export    Stream the SQLite WAL audit ledger to a JSONL file
   verify    Verify hash-chain integrity of an audit SQLite DB or JSONL export
 
@@ -1624,31 +2002,79 @@ func resolveAuditDBPath(dbFlag, stateDirFlag, configPath string) (string, error)
 }
 
 func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("audit export", flag.ContinueOnError)
 	var (
-		jsonlPath    string
-		dbPathFlag   string
-		stateDirFlag string
-		configPath   string
+		jsonlPath      string
+		dbPathFlag     string
+		stateDirFlag   string
+		configPath     string
+		jsonFlag       bool
+		langFlag       string
+		nonInteractive bool
 	)
 	fs.StringVar(&jsonlPath, "jsonl", "", "Output JSONL file path (required)")
 	fs.StringVar(&dbPathFlag, "db", "", "Path to SQLite audit ledger database")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
+	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 
+	wantJSON := argsWantJSON(args)
 	_, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage audit export --jsonl <path> [flags]", stdout, stderr)
 	if !ok {
+		if code == 2 && wantJSON {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{"invalid CLI flags for wardcage audit export"},
+			})
+		}
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "wardcage audit export: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage audit export: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage audit export: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	_ = nonInteractive
 
 	jsonlPath = strings.TrimSpace(jsonlPath)
 	if jsonlPath == "" {
-		fmt.Fprintln(stderr, "wardcage audit export: missing required --jsonl <path>")
-		fmt.Fprint(stderr, formatUsage("Usage: wardcage audit export --jsonl <path> [flags]", fs))
+		msg := "missing required --jsonl <path>"
+		fmt.Fprintf(stderr, "wardcage audit export: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		} else {
+			fmt.Fprint(stderr, formatUsage("Usage: wardcage audit export --jsonl <path> [flags]", fs))
+		}
 		return 2
 	}
 	jsonlPath = filepath.Clean(jsonlPath)
@@ -1656,12 +2082,28 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 	dbPath, err := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
 	st, err := store.OpenReadOnly(dbPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 	defer func() { _ = st.Close() }()
@@ -1669,12 +2111,28 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 	parentDir := filepath.Dir(jsonlPath)
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: create output dir: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
 	tmpFile, err := os.CreateTemp(parentDir, ".audit-export-*.jsonl.tmp")
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: create temp file: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 	tmpPath := tmpFile.Name()
@@ -1688,6 +2146,14 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 
 	if err := tmpFile.Chmod(0o600); err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: chmod temp file: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 
@@ -1695,25 +2161,84 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 	res, err := store.ExportAuditJSONL(ctx, st, bw)
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 	if err := bw.Flush(); err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: flush output: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 	if err := tmpFile.Close(); err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: close temp file: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: chmod temp file: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 	if err := os.Rename(tmpPath, jsonlPath); err != nil {
 		fmt.Fprintf(stderr, "wardcage audit export: rename output file: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit export",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
 	}
 	committed = true
+
+	if jsonFlag {
+		env := agentEnvelope{
+			Command:  "audit export",
+			OK:       true,
+			ExitCode: 0,
+			Data: map[string]any{
+				"jsonl_path": jsonlPath,
+				"exported":   res.Count,
+				"tail_seq":   res.TailSeq,
+				"tail_hash":  res.TailHash,
+			},
+		}
+		if merr := writeAgentEnvelope(stdout, env); merr != nil {
+			fmt.Fprintf(stderr, "wardcage audit export: marshal summary: %v\n", merr)
+			return 1
+		}
+		return 0
+	}
 
 	out, err := json.Marshal(struct {
 		Exported int64  `json:"exported"`
@@ -1733,37 +2258,102 @@ func runAuditExport(ctx context.Context, args []string, stdout, stderr io.Writer
 }
 
 func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
 	var (
-		dbPathFlag   string
-		jsonlPath    string
-		stateDirFlag string
-		configPath   string
+		dbPathFlag     string
+		jsonlPath      string
+		stateDirFlag   string
+		configPath     string
+		jsonFlag       bool
+		langFlag       string
+		nonInteractive bool
 	)
 	fs.StringVar(&dbPathFlag, "db", "", "Path to SQLite audit ledger database")
 	fs.StringVar(&jsonlPath, "jsonl", "", "Path to exported audit JSONL file")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&configPath, "config", "", "Path to wardcage.yaml configuration file")
+	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 
+	wantJSON := argsWantJSON(args)
 	visited, code, ok := parseSubcommandFlags(fs, args, "Usage: wardcage audit verify [flags]", stdout, stderr)
 	if !ok {
+		if code == 2 && wantJSON {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit verify",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{"invalid CLI flags for wardcage audit verify"},
+			})
+		}
 		return code
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "wardcage audit verify: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage audit verify: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit verify",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage audit verify: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit verify",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	_ = nonInteractive
 
 	if (visited["db"] && visited["jsonl"]) || (strings.TrimSpace(dbPathFlag) != "" && strings.TrimSpace(jsonlPath) != "") {
-		fmt.Fprintln(stderr, "wardcage audit verify: --db and --jsonl cannot be used together")
+		msg := "--db and --jsonl cannot be used together"
+		fmt.Fprintf(stderr, "wardcage audit verify: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit verify",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
 	if visited["jsonl"] && strings.TrimSpace(jsonlPath) == "" {
-		fmt.Fprintln(stderr, "wardcage audit verify: --jsonl path cannot be empty")
+		msg := "--jsonl path cannot be empty"
+		fmt.Fprintf(stderr, "wardcage audit verify: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit verify",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
 	if visited["db"] && strings.TrimSpace(dbPathFlag) == "" {
-		fmt.Fprintln(stderr, "wardcage audit verify: --db path cannot be empty")
+		msg := "--db path cannot be empty"
+		fmt.Fprintf(stderr, "wardcage audit verify: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit verify",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
 		return 2
 	}
 
@@ -1775,6 +2365,14 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 		f, oerr := os.Open(filepath.Clean(jsonlPath))
 		if oerr != nil {
 			fmt.Fprintf(stderr, "wardcage audit verify: %v\n", oerr)
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "audit verify",
+					OK:       false,
+					ExitCode: 1,
+					Errors:   []string{oerr.Error()},
+				})
+			}
 			return 1
 		}
 		defer func() { _ = f.Close() }()
@@ -1783,11 +2381,27 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 		dbPath, derr := resolveAuditDBPath(dbPathFlag, stateDirFlag, configPath)
 		if derr != nil {
 			fmt.Fprintf(stderr, "wardcage audit verify: %v\n", derr)
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "audit verify",
+					OK:       false,
+					ExitCode: 1,
+					Errors:   []string{derr.Error()},
+				})
+			}
 			return 1
 		}
 		st, oerr := store.OpenReadOnly(dbPath)
 		if oerr != nil {
 			fmt.Fprintf(stderr, "wardcage audit verify: %v\n", oerr)
+			if jsonFlag {
+				_ = writeAgentEnvelope(stdout, agentEnvelope{
+					Command:  "audit verify",
+					OK:       false,
+					ExitCode: 1,
+					Errors:   []string{oerr.Error()},
+				})
+			}
 			return 1
 		}
 		defer func() { _ = st.Close() }()
@@ -1796,7 +2410,35 @@ func runAuditVerify(ctx context.Context, args []string, stdout, stderr io.Writer
 
 	if err != nil {
 		fmt.Fprintf(stderr, "wardcage audit verify: FAILED: %v\n", err)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "audit verify",
+				OK:       false,
+				ExitCode: 1,
+				Errors:   []string{err.Error()},
+			})
+		}
 		return 1
+	}
+
+	if jsonFlag {
+		env := agentEnvelope{
+			Command:  "audit verify",
+			OK:       true,
+			ExitCode: 0,
+			Data: map[string]any{
+				"status":    "ok",
+				"valid":     res.Valid,
+				"count":     res.Count,
+				"tail_seq":  res.TailSeq,
+				"tail_hash": res.TailHash,
+			},
+		}
+		if merr := writeAgentEnvelope(stdout, env); merr != nil {
+			fmt.Fprintf(stderr, "wardcage audit verify: marshal summary: %v\n", merr)
+			return 1
+		}
+		return 0
 	}
 
 	out, merr := json.Marshal(struct {

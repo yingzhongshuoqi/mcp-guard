@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
 	"github.com/yingzhongshuoqi/wardcage/internal/initgen"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/oobe"
@@ -242,6 +243,7 @@ func parseClientsFlagList(raw string) ([]string, error) {
 
 func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage setup [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	var (
 		clientFlag     string
@@ -253,12 +255,16 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 		stateDirFlag   string
 		homeDirFlag    string
 		binaryPathFlag string
+		langFlag       string
 		yesFlag        bool
 		nonInteractive bool
 		dryRun         bool
 		includeDiff    bool
 		skipDaemon     bool
 		skipProbe      bool
+		wrapRemote     bool
+		forceReset     bool
+		probeTimeout   time.Duration
 		jsonFlag       bool
 	)
 	fs.StringVar(&clientFlag, "client", "all", "Target client(s): claude, cursor, vscode, windsurf, codex, opencode, antigravity, hermes, or all")
@@ -270,12 +276,16 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&homeDirFlag, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&binaryPathFlag, "binary-path", "", "Override wardcage binary path written into configs")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
 	fs.BoolVar(&yesFlag, "yes", false, "Confirm configuration changes without interactive prompt")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview changes without modifying files on disk")
 	fs.BoolVar(&includeDiff, "include-diff", false, "Include unified diffs in output")
 	fs.BoolVar(&skipDaemon, "skip-daemon", false, "Skip auto-starting the background daemon")
 	fs.BoolVar(&skipProbe, "skip-probe", false, "Skip bounded live MCP handshake probes")
+	fs.BoolVar(&wrapRemote, "wrap-remote", false, "Rewrite remote streamable-http server URLs to route through WardCage proxy")
+	fs.BoolVar(&forceReset, "force-reset", false, "Overwrite existing managed.yaml from scratch instead of incremental merge")
+	fs.DurationVar(&probeTimeout, "probe-timeout", 0, "Override live MCP probe timeout (default: 15s for npx/uvx/bunx/pnpx, 5s otherwise)")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -293,6 +303,32 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		fmt.Fprintf(stderr, "wardcage setup: %s\n", msg)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "setup",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{msg},
+			})
+		}
+		return 2
+	}
+	lang, lerr := i18n.Resolve(langFlag)
+	if lerr != nil {
+		fmt.Fprintf(stderr, "wardcage setup: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "setup",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
+			})
+		}
+		return 2
+	}
+	if probeTimeout < 0 {
+		msg := fmt.Sprintf("invalid --probe-timeout %s (must be >= 0)", probeTimeout)
 		fmt.Fprintf(stderr, "wardcage setup: %s\n", msg)
 		if jsonFlag {
 			_ = writeAgentEnvelope(stdout, agentEnvelope{
@@ -360,7 +396,8 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 
 	_ = yesFlag
-	_ = nonInteractive
+	noColor := EffectiveNoColor(ctx) || nonInteractive
+	_ = noColor
 	_ = agentFlag
 
 	setupOpts := oobe.SetupOptions{
@@ -377,6 +414,9 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 		IncludeDiff:   includeDiff || dryRun,
 		SkipDaemon:    skipDaemon,
 		SkipProbe:     skipProbe,
+		WrapRemote:    wrapRemote,
+		ForceReset:    forceReset,
+		ProbeTimeout:  probeTimeout,
 		Confirm:       true,
 	}
 
@@ -415,6 +455,9 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 		"Run 'wardcage doctor --json' to verify runtime health",
 		"Run 'wardcage ui --open' if HITL approval is needed for high-risk tools",
 	}
+	if !wrapRemote && len(res.UnwrappedRemoteServers) > 0 {
+		nextSteps = append(nextSteps, "Run 'wardcage setup --wrap-remote' to proxy remote streamable-http servers")
+	}
 	if res.TxID != "" {
 		nextSteps = append(nextSteps, fmt.Sprintf("Use '%s' to undo all changes atomically", res.RollbackCommand))
 	}
@@ -434,11 +477,18 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 			RollbackCommand: res.RollbackCommand,
 			NextSteps:       nextSteps,
 			Data: map[string]any{
-				"managed_config_path": res.ManagedConfigPath,
-				"changed":             res.Changed,
-				"dry_run":             dryRun,
-				"mode":                normMode,
-				"probe_results":       res.ProbeResults,
+				"managed_config_path":      res.ManagedConfigPath,
+				"managed_yaml_changed":     res.ManagedYAMLChanged,
+				"managed_yaml_diff":        res.ManagedYAMLDiff,
+				"backup_snapshot_dir":      res.BackupSnapshotDir,
+				"backup_plan":              res.BackupPlan,
+				"unwrapped_remote_servers": res.UnwrappedRemoteServers,
+				"wrap_remote":              wrapRemote,
+				"force_reset":              forceReset,
+				"changed":                  res.Changed,
+				"dry_run":                  dryRun,
+				"mode":                     normMode,
+				"probe_results":            res.ProbeResults,
 			},
 		}
 		if err := writeAgentEnvelope(stdout, env); err != nil {
@@ -448,42 +498,68 @@ func runSetupCommand(ctx context.Context, args []string, stdout, stderr io.Write
 		return exitCode
 	}
 
-	prefix := ""
-	if dryRun {
-		prefix = "[DRY-RUN] "
-	}
-	fmt.Fprintf(stdout, "%sWardCage setup completed (profile=%s, mode=%s, changed=%v",
-		prefix, res.Profile, normMode, res.Changed)
-	if res.TxID != "" {
-		fmt.Fprintf(stdout, ", tx_id=%s", res.TxID)
-	}
-	fmt.Fprintln(stdout, ")")
-	fmt.Fprintf(stdout, "Managed policy: %s\n", res.ManagedConfigPath)
-	for _, ch := range res.Changes {
-		fmt.Fprintf(stdout, "  - [%s] %s (%s): status=%s wrapped=%v skipped=%v\n",
-			ch.Client, ch.FilePath, ch.Mode, ch.Status, ch.WrappedServers, ch.SkippedServers)
-		if ch.UnifiedDiff != "" && (includeDiff || dryRun) {
-			fmt.Fprint(stdout, ch.UnifiedDiff)
+	if !globalOpts.Quiet {
+		prefix := ""
+		if dryRun {
+			prefix = "[DRY-RUN] "
 		}
-	}
-	for _, pr := range res.ProbeResults {
-		if pr.OK {
-			fmt.Fprintf(stdout, "  [probe OK] %s (%s): tools=%d (%dms)\n", pr.ServerID, pr.Transport, pr.ToolsCount, pr.LatencyMs)
+		fmt.Fprintf(stdout, "%sWardCage setup completed (profile=%s, mode=%s, changed=%v",
+			prefix, res.Profile, normMode, res.Changed)
+		if res.TxID != "" {
+			fmt.Fprintf(stdout, ", tx_id=%s", res.TxID)
+		}
+		fmt.Fprintln(stdout, ")")
+		if forceReset {
+			fmt.Fprintf(stdout, "Managed policy (force-reset): %s\n", res.ManagedConfigPath)
 		} else {
-			fmt.Fprintf(stdout, "  [probe WARN] %s (%s): %s\n", pr.ServerID, pr.Transport, pr.Error)
+			fmt.Fprintf(stdout, "Managed policy (incremental merge preserves manual rules): %s\n", res.ManagedConfigPath)
 		}
-	}
-	for _, w := range res.Warnings {
-		fmt.Fprintf(stderr, "wardcage setup: WARNING [%s] %s\n", w.Code, w.Message)
-	}
-	if res.RollbackCommand != "" {
-		fmt.Fprintf(stdout, "Rollback: %s\n", res.RollbackCommand)
+		if res.ManagedYAMLChanged && (includeDiff || dryRun) && res.ManagedYAMLDiff != "" {
+			fmt.Fprint(stdout, res.ManagedYAMLDiff)
+		}
+		if len(res.BackupPlan) > 0 && (includeDiff || dryRun) {
+			fmt.Fprintf(stdout, "Backup plan: %d file(s) (snapshot_dir=%s)\n", len(res.BackupPlan), res.BackupSnapshotDir)
+		}
+		for _, ch := range res.Changes {
+			fmt.Fprintf(stdout, "  - [%s] %s (%s): status=%s wrapped=%v skipped=%v\n",
+				ch.Client, ch.FilePath, ch.Mode, ch.Status, ch.WrappedServers, ch.SkippedServers)
+			if ch.UnifiedDiff != "" && (includeDiff || dryRun) {
+				fmt.Fprint(stdout, ch.UnifiedDiff)
+			}
+		}
+		for _, pr := range res.ProbeResults {
+			if pr.OK {
+				fmt.Fprintf(stdout, "  [probe OK] %s (%s): tools=%d (%dms)\n", pr.ServerID, pr.Transport, pr.ToolsCount, pr.LatencyMs)
+			} else {
+				fmt.Fprintf(stdout, "  [probe WARN] %s (%s): %s\n", pr.ServerID, pr.Transport, pr.Error)
+			}
+		}
+		if !wrapRemote && len(res.UnwrappedRemoteServers) > 0 {
+			if lang == i18n.ZH {
+				fmt.Fprintf(stdout, "提示: 远程 HTTP Server %v 未被改写；如需代理请运行 `wardcage setup --wrap-remote`。\n", res.UnwrappedRemoteServers)
+			} else {
+				fmt.Fprintf(stdout, "Note: remote HTTP server(s) %v were left unchanged; run `wardcage setup --wrap-remote` to proxy them.\n", res.UnwrappedRemoteServers)
+			}
+		}
+		for _, w := range res.Warnings {
+			fmt.Fprintf(stderr, "wardcage setup: WARNING [%s] %s\n", w.Code, w.Message)
+		}
+		if res.RollbackCommand != "" {
+			fmt.Fprintf(stdout, "Rollback: %s\n", res.RollbackCommand)
+		}
+	} else {
+		for _, w := range res.Warnings {
+			if strings.EqualFold(w.Severity, scanner.SeverityCritical) || strings.EqualFold(w.Severity, scanner.SeverityHigh) {
+				fmt.Fprintf(stderr, "wardcage setup: WARNING [%s] %s\n", w.Code, w.Message)
+			}
+		}
 	}
 	return exitCode
 }
 
 func runRollbackCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage rollback [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
 	var (
 		txID           string
@@ -491,6 +567,7 @@ func runRollbackCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 		dryRun         bool
 		force          bool
 		stateDirFlag   string
+		langFlag       string
 		nonInteractive bool
 		jsonFlag       bool
 	)
@@ -499,7 +576,8 @@ func runRollbackCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview rollback actions without modifying disk")
 	fs.BoolVar(&force, "force", false, "Force rollback even if files were modified after the transaction")
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -524,6 +602,18 @@ func runRollbackCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 				OK:       false,
 				ExitCode: 2,
 				Errors:   []string{msg},
+			})
+		}
+		return 2
+	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage rollback: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "rollback",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
 			})
 		}
 		return 2
@@ -636,12 +726,14 @@ func runRollbackCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 
 func runDisableCommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usageHeader = "Usage: wardcage disable [flags]"
+	globalOpts := CLIGlobalOptsFromContext(ctx)
 	fs := flag.NewFlagSet("disable", flag.ContinueOnError)
 	var (
 		clientFlag     string
 		stateDirFlag   string
 		homeDirFlag    string
 		workspaceFlag  string
+		langFlag       string
 		dryRun         bool
 		includeDiff    bool
 		nonInteractive bool
@@ -651,9 +743,10 @@ func runDisableCommand(ctx context.Context, args []string, stdout, stderr io.Wri
 	fs.StringVar(&stateDirFlag, "state-dir", "", "Override runtime state directory")
 	fs.StringVar(&homeDirFlag, "home", "", "Override home directory used for client config discovery")
 	fs.StringVar(&workspaceFlag, "workspace", "", "Override workspace directory used for project-local configs")
+	fs.StringVar(&langFlag, "lang", globalOpts.Lang, "Output language: zh or en (defaults to WARDCAGE_LANG or OS locale)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview changes without modifying files on disk")
 	fs.BoolVar(&includeDiff, "include-diff", false, "Include unified diffs in output")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Disable TTY prompts and ANSI formatting")
+	fs.BoolVar(&nonInteractive, "non-interactive", globalOpts.NonInteractive, "Disable TTY prompts and ANSI formatting")
 	fs.BoolVar(&jsonFlag, "json", false, "Emit Agent Machine Contract JSON envelope on stdout")
 
 	wantJSON := argsWantJSON(args)
@@ -678,6 +771,18 @@ func runDisableCommand(ctx context.Context, args []string, stdout, stderr io.Wri
 				OK:       false,
 				ExitCode: 2,
 				Errors:   []string{msg},
+			})
+		}
+		return 2
+	}
+	if _, lerr := i18n.Resolve(langFlag); lerr != nil {
+		fmt.Fprintf(stderr, "wardcage disable: %v\n", lerr)
+		if jsonFlag {
+			_ = writeAgentEnvelope(stdout, agentEnvelope{
+				Command:  "disable",
+				OK:       false,
+				ExitCode: 2,
+				Errors:   []string{lerr.Error()},
 			})
 		}
 		return 2

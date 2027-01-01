@@ -617,3 +617,256 @@ func TestNoWindowCmdHelper(t *testing.T) {
 		}
 	}
 }
+
+func TestM3B_AuditQueryLogsAndExportVerifyJSON(t *testing.T) {
+	stateDir := t.TempDir()
+	dbPath := filepath.Join(stateDir, "ledger.db")
+
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	aw, err := store.NewAuditWriter(st, 5)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("NewAuditWriter: %v", err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	entries := []store.AuditEntry{
+		{
+			TimestampUTC: now.Add(-2 * time.Hour).Format(time.RFC3339Nano),
+			TraceID:      strings.Repeat("1", 32),
+			SpanID:       strings.Repeat("1", 16),
+			SessionID:    "sess_a",
+			ServerID:     "fs",
+			ToolName:     "read_file",
+			ArgsSHA256:   strings.Repeat("a", 64),
+			Decision:     store.DecisionAllow,
+			RiskLevel:    "low",
+			LatencyUs:    50,
+			ReasonCode:   "RULE_ALLOW",
+			Detail:       "allowed read",
+		},
+		{
+			TimestampUTC: now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
+			TraceID:      strings.Repeat("2", 32),
+			SpanID:       strings.Repeat("2", 16),
+			SessionID:    "sess_b",
+			ServerID:     "sh",
+			ToolName:     "exec_cmd",
+			ArgsSHA256:   strings.Repeat("b", 64),
+			Decision:     store.DecisionDeny,
+			ErrorCode:    protocol.ErrPolicyDenied,
+			RiskLevel:    "high",
+			LatencyUs:    120,
+			ReasonCode:   "RULE_TAINT_BLOCKED",
+			Detail:       "blocked shell due to untrusted taint",
+		},
+		{
+			TimestampUTC: now.Add(-2 * time.Minute).Format(time.RFC3339Nano),
+			TraceID:      strings.Repeat("3", 32),
+			SpanID:       strings.Repeat("3", 16),
+			SessionID:    "sess_b",
+			ServerID:     "sh",
+			ToolName:     "write_file",
+			ArgsSHA256:   strings.Repeat("c", 64),
+			Decision:     store.DecisionDeny,
+			ErrorCode:    protocol.ErrPathTraversalOrSymlink,
+			RiskLevel:    "critical",
+			LatencyUs:    90,
+			ReasonCode:   "RULE_PATH_BOUNDARY",
+			Detail:       "outside workspace root",
+		},
+	}
+	for _, e := range entries {
+		if _, rerr := aw.Record(ctx, e, true); rerr != nil {
+			_ = aw.Close(ctx)
+			_ = st.Close()
+			t.Fatalf("aw.Record: %v", rerr)
+		}
+	}
+	_ = aw.Close(ctx)
+	_ = st.Close()
+
+	// 1. 离线 SQLite 查询：wardcage audit query 与顶层别名 wardcage logs（含过滤、分页、--since 与 ReasonCode/Detail）。
+	var qOut, qErr bytes.Buffer
+	if code := run([]string{
+		"logs",
+		"--db", dbPath,
+		"--server-id", "sh",
+		"--decision", "DENY",
+		"--since", "30m",
+		"--limit", "1",
+		"--offset", "0",
+		"--json",
+	}, nil, &qOut, &qErr); code != 0 {
+		t.Fatalf("logs --json failed (%d): %s", code, qErr.String())
+	}
+	var env agentEnvelope
+	if err := json.Unmarshal(qOut.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal logs --json: %v\n%s", err, qOut.String())
+	}
+	if !env.OK || env.Command != "audit query" {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+	dataMap, _ := env.Data.(map[string]any)
+	if dataMap["source"] != "sqlite" || dataMap["has_more"] != true {
+		t.Fatalf("expected source=sqlite and has_more=true, got %+v", dataMap)
+	}
+	recsSlice, _ := dataMap["records"].([]any)
+	if len(recsSlice) != 1 {
+		t.Fatalf("expected 1 paged record, got %d", len(recsSlice))
+	}
+
+	// 人类可读输出包含 ReasonCode 与 Detail。
+	var hOut, hErr bytes.Buffer
+	if code := run([]string{"audit", "query", "--db", dbPath, "--risk-level", "high"}, nil, &hOut, &hErr); code != 0 {
+		t.Fatalf("audit query human failed (%d): %s", code, hErr.String())
+	}
+	if !strings.Contains(hOut.String(), "RULE_TAINT_BLOCKED") || !strings.Contains(hOut.String(), "blocked shell due to untrusted taint") {
+		t.Fatalf("expected ReasonCode and Detail in output:\n%s", hOut.String())
+	}
+
+	// 2. audit export --json 与 audit verify --json 输出 agentEnvelope（保留无 --json 向后兼容）。
+	exportPath := filepath.Join(t.TempDir(), "out.jsonl")
+	var expOut, expErr bytes.Buffer
+	if code := run([]string{"audit", "export", "--db", dbPath, "--jsonl", exportPath, "--json"}, nil, &expOut, &expErr); code != 0 {
+		t.Fatalf("audit export --json failed (%d): %s", code, expErr.String())
+	}
+	var expEnv agentEnvelope
+	if err := json.Unmarshal(expOut.Bytes(), &expEnv); err != nil || !expEnv.OK || expEnv.Command != "audit export" {
+		t.Fatalf("unexpected audit export --json envelope: %+v err=%v", expEnv, err)
+	}
+
+	var verOut, verErr bytes.Buffer
+	if code := run([]string{"audit", "verify", "--jsonl", exportPath, "--json"}, nil, &verOut, &verErr); code != 0 {
+		t.Fatalf("audit verify --json failed (%d): %s", code, verErr.String())
+	}
+	var verEnv agentEnvelope
+	if err := json.Unmarshal(verOut.Bytes(), &verEnv); err != nil || !verEnv.OK || verEnv.Command != "audit verify" {
+		t.Fatalf("unexpected audit verify --json envelope: %+v err=%v", verEnv, err)
+	}
+
+	// 3. 在线 Daemon IPC 查询与 logs -f (--follow) 实时跟踪。
+	liveStateDir := t.TempDir()
+	dCtx, dCancel := context.WithCancel(context.Background())
+	var dOut, dErr syncBuffer
+	dDone := make(chan int, 1)
+	go func() {
+		dDone <- runWithContext(dCtx, []string{"daemon", "--state-dir", liveStateDir, "--listen", "127.0.0.1:0"}, strings.NewReader(""), &dOut, &dErr)
+	}()
+
+	var ipcCli *ipc.Client
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		dialCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		c, derr := ipc.Dial(dialCtx, liveStateDir)
+		if derr == nil {
+			if _, perr := c.Ping(dialCtx); perr == nil {
+				cancel()
+				ipcCli = c
+				break
+			}
+			_ = c.Close()
+		}
+		cancel()
+		time.Sleep(25 * time.Millisecond)
+	}
+	if ipcCli == nil {
+		dCancel()
+		<-dDone
+		t.Fatalf("daemon not ready: %s", dErr.String())
+	}
+	defer func() {
+		_ = ipcCli.Close()
+		dCancel()
+		<-dDone
+	}()
+
+	if _, err := ipcCli.RecordAudit(ctx, ipc.AuditRecord{
+		TimestampUTC: time.Now().UTC().Format(time.RFC3339Nano),
+		TraceID:      strings.Repeat("a", 32),
+		SpanID:       strings.Repeat("a", 16),
+		SessionID:    "sess_live",
+		ServerID:     "srv_live",
+		ToolName:     "tool_one",
+		ArgsSHA256:   strings.Repeat("1", 64),
+		Decision:     store.DecisionAllow,
+		RiskLevel:    "low",
+		LatencyUs:    15,
+		ReasonCode:   "RULE_LIVE_OK",
+		Detail:       "first live entry",
+	}, true); err != nil {
+		t.Fatalf("RecordAudit 1: %v", err)
+	}
+
+	var liveOut, liveErr bytes.Buffer
+	if code := run([]string{"logs", "--state-dir", liveStateDir, "--json"}, nil, &liveOut, &liveErr); code != 0 {
+		t.Fatalf("live logs --json failed (%d): %s", code, liveErr.String())
+	}
+	var liveEnv agentEnvelope
+	if err := json.Unmarshal(liveOut.Bytes(), &liveEnv); err != nil || !liveEnv.OK {
+		t.Fatalf("unexpected live logs envelope: %+v err=%v", liveEnv, err)
+	}
+	liveData, _ := liveEnv.Data.(map[string]any)
+	if liveData["source"] != "ipc" {
+		t.Fatalf("expected live query source=ipc, got %v", liveData["source"])
+	}
+
+	// 启动 --follow (-f) 并在运行期间追加第二条审计记录。
+	fCtx, fCancel := context.WithCancel(context.Background())
+	var fOut, fErr syncBuffer
+	fDone := make(chan int, 1)
+	go func() {
+		fDone <- runWithContext(fCtx, []string{"logs", "-f", "--state-dir", liveStateDir, "--json"}, strings.NewReader(""), &fOut, &fErr)
+	}()
+
+	waitInitial := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitInitial) {
+		if strings.Contains(fOut.String(), "tool_one") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(fOut.String(), "tool_one") {
+		fCancel()
+		<-fDone
+		t.Fatalf("logs -f did not emit initial entry, out=%q err=%q", fOut.String(), fErr.String())
+	}
+
+	if _, err := ipcCli.RecordAudit(ctx, ipc.AuditRecord{
+		TimestampUTC: time.Now().UTC().Format(time.RFC3339Nano),
+		TraceID:      strings.Repeat("b", 32),
+		SpanID:       strings.Repeat("b", 16),
+		SessionID:    "sess_live",
+		ServerID:     "srv_live",
+		ToolName:     "tool_two",
+		ArgsSHA256:   strings.Repeat("2", 64),
+		Decision:     store.DecisionDeny,
+		ErrorCode:    protocol.ErrPolicyDenied,
+		RiskLevel:    "high",
+		LatencyUs:    33,
+		ReasonCode:   "RULE_FOLLOW_DENY",
+		Detail:       "tailed live deny",
+	}, true); err != nil {
+		fCancel()
+		<-fDone
+		t.Fatalf("RecordAudit 2: %v", err)
+	}
+
+	waitSecond := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitSecond) {
+		if strings.Contains(fOut.String(), "tool_two") && strings.Contains(fOut.String(), "RULE_FOLLOW_DENY") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	fCancel()
+	if code := <-fDone; code != 0 {
+		t.Fatalf("logs -f exited %d: %s", code, fErr.String())
+	}
+	if !strings.Contains(fOut.String(), "tool_two") || !strings.Contains(fOut.String(), "RULE_FOLLOW_DENY") {
+		t.Fatalf("logs -f missed second live entry: %q", fOut.String())
+	}
+}

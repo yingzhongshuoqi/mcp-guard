@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"github.com/yingzhongshuoqi/wardcage/internal/i18n"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
 )
 
@@ -621,5 +623,156 @@ func TestWave2TrustDiffPreviewAndForcePromotion(t *testing.T) {
 	_ = stAfter.Close()
 	if err != nil || len(pinsAfter) != 1 || pinsAfter[0].Status != store.PinStatusTrusted {
 		t.Fatalf("expected TRUSTED after --diff --force, got %+v err=%v", pinsAfter, err)
+	}
+}
+
+func TestM3A_GlobalContextWrapRemoteAndTrustJSON(t *testing.T) {
+	// 1. ExtractGlobalCLIFlags strips global flags regardless of position before `--` and leaves `--` passthrough untouched.
+	cleaned, gopts := ExtractGlobalCLIFlags([]string{
+		"--no-color",
+		"wrap",
+		"--server-id", "srv",
+		"--lang", "zh",
+		"-q",
+		"--non-interactive",
+		"--",
+		"node", "app.js", "-q", "--no-color", "--lang", "en",
+	})
+	if !gopts.NoColor || !gopts.Quiet || !gopts.NonInteractive || gopts.Lang != "zh" {
+		t.Fatalf("unexpected extracted global opts: %+v", gopts)
+	}
+	wantCleaned := []string{"wrap", "--server-id", "srv", "--", "node", "app.js", "-q", "--no-color", "--lang", "en"}
+	if strings.Join(cleaned, "|") != strings.Join(wantCleaned, "|") {
+		t.Fatalf("ExtractGlobalCLIFlags cleaned=%v want=%v", cleaned, wantCleaned)
+	}
+
+	// `--lang` after `--` must not be touched or parsed into global opts.
+	cleanedPass, goptsPass := ExtractGlobalCLIFlags([]string{"wrap", "--", "/bin/echo", "--lang", "en", "--non-interactive"})
+	if goptsPass.Lang != "" || goptsPass.NonInteractive {
+		t.Fatalf("flags after `--` must not be extracted into global opts: %+v", goptsPass)
+	}
+	wantPass := []string{"wrap", "--", "/bin/echo", "--lang", "en", "--non-interactive"}
+	if strings.Join(cleanedPass, "|") != strings.Join(wantPass, "|") {
+		t.Fatalf("ExtractGlobalCLIFlags passthrough mutated: got=%v want=%v", cleanedPass, wantPass)
+	}
+
+	ctx := WithCLIGlobalOpts(context.Background(), CLIGlobalOpts{NoColor: true, Quiet: true, Lang: "zh"})
+	if !EffectiveNoColor(ctx) {
+		t.Fatal("expected EffectiveNoColor=true when NoColor=true")
+	}
+	t.Setenv("NO_COLOR", "1")
+	if !EffectiveNoColor(context.Background()) {
+		t.Fatal("expected EffectiveNoColor=true when NO_COLOR env is set")
+	}
+	t.Setenv("NO_COLOR", "")
+
+	// 2. wrap-config / unwrap with --wrap-remote and --state-dir
+	homeDir := t.TempDir()
+	wsDir := t.TempDir()
+	stateDir := filepath.Join(homeDir, ".wardcage-m3a")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("APPDATA", filepath.Join(homeDir, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(homeDir, "AppData", "Local"))
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+	t.Setenv("WARDCAGE_CONFIG", "")
+
+	mcpPath := filepath.Join(wsDir, ".mcp.json")
+	origRemote := `{
+  "mcpServers": {
+    "github_remote": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer placeholder"
+      }
+    }
+  }
+}
+`
+	if err := os.WriteFile(mcpPath, []byte(origRemote), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without --wrap-remote: skips remote server and emits hint.
+	var skipOut, skipErr bytes.Buffer
+	if c := runWrapConfigCommandWithContext(context.Background(), []string{
+		"--path", mcpPath,
+		"--state-dir", stateDir,
+	}, &skipOut, &skipErr); c != 0 {
+		t.Fatalf("wrap-config without --wrap-remote failed (%d): %s", c, skipErr.String())
+	}
+	if !strings.Contains(skipOut.String(), "--wrap-remote") {
+		t.Fatalf("expected --wrap-remote hint in wrap-config output:\n%s", skipOut.String())
+	}
+	afterSkip, _ := os.ReadFile(mcpPath)
+	if !strings.Contains(string(afterSkip), "https://api.githubcopilot.com/mcp/") {
+		t.Fatalf("wrap-config without --wrap-remote should not modify remote URL")
+	}
+
+	// With --wrap-remote --port 9090: rewrites URL while keeping headers, persists remote_upstreams.json.
+	var wrapOut, wrapErr bytes.Buffer
+	if c := runWrapConfigCommandWithContext(context.Background(), []string{
+		"--path", mcpPath,
+		"--state-dir", stateDir,
+		"--wrap-remote",
+		"--port", "9090",
+		"--json",
+	}, &wrapOut, &wrapErr); c != 0 {
+		t.Fatalf("wrap-config --wrap-remote failed (%d): out=%s err=%s", c, wrapOut.String(), wrapErr.String())
+	}
+	afterWrap, _ := os.ReadFile(mcpPath)
+	if !strings.Contains(string(afterWrap), "http://127.0.0.1:9090/mcp/github_remote") || !strings.Contains(string(afterWrap), `"Authorization"`) {
+		t.Fatalf("wrap-config --wrap-remote unexpected result:\n%s", string(afterWrap))
+	}
+
+	// Unwrap restores original remote URL deterministically from stateDir.
+	var unwrapOut, unwrapErr bytes.Buffer
+	if c := runUnwrapCommandWithContext(context.Background(), []string{
+		"--path", mcpPath,
+		"--state-dir", stateDir,
+		"--wrap-remote",
+		"--json",
+	}, &unwrapOut, &unwrapErr); c != 0 {
+		t.Fatalf("unwrap --wrap-remote failed (%d): out=%s err=%s", c, unwrapOut.String(), unwrapErr.String())
+	}
+	afterUnwrap, _ := os.ReadFile(mcpPath)
+	if !strings.Contains(string(afterUnwrap), "https://api.githubcopilot.com/mcp/") {
+		t.Fatalf("unwrap did not restore original remote URL:\n%s", string(afterUnwrap))
+	}
+
+	// 3. scan --card respects EffectiveNoColor(ctx) (no ANSI escape sequences).
+	var cardOut, cardErr bytes.Buffer
+	if c := runScanCommandWithContext(ctx, []string{"--card", "--home", homeDir, "--workspace", wsDir}, "", &cardOut, &cardErr); c != 0 {
+		t.Fatalf("scan --card failed (%d): %s", c, cardErr.String())
+	}
+	if strings.Contains(cardOut.String(), "\x1b[") {
+		t.Fatalf("expected no ANSI codes when EffectiveNoColor(ctx) is true, got:\n%s", cardOut.String())
+	}
+
+	// 4. RunTrustDiffCommandWithJSON emits agentEnvelope with --json and preserves legacy output without --json.
+	dbPath := filepath.Join(stateDir, "ledger.db")
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.VerifyBatch(context.Background(), "json_srv", true, []store.PinVerifyInput{
+		{ToolName: "ping", PinHash: "h1", SchemaSnapshot: `{"name":"ping"}`},
+	}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	cfg := config.DefaultConfig()
+	var tOut, tErr bytes.Buffer
+	if c := RunTrustDiffCommandWithJSON(context.Background(), cfg, stateDir, "json_srv", "ping", false, true, i18n.EN, &tOut, &tErr); c != 0 {
+		t.Fatalf("RunTrustDiffCommandWithJSON failed (%d): %s", c, tErr.String())
+	}
+	var trustEnv agentEnvelope
+	if err := json.Unmarshal(tOut.Bytes(), &trustEnv); err != nil {
+		t.Fatalf("unmarshal trust --json: %v\n%s", err, tOut.String())
+	}
+	if trustEnv.SchemaVersion != "1" || trustEnv.Command != "trust" || !trustEnv.OK {
+		t.Fatalf("unexpected trust envelope: %+v", trustEnv)
 	}
 }
