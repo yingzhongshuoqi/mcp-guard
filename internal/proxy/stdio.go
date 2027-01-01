@@ -28,6 +28,8 @@ import (
 const (
 	reservedRevalIDPrefix = "__wardcage_reval_"
 	defaultChildExitGrace = 2 * time.Second
+	childForceKillGrace   = 500 * time.Millisecond
+	idPeekMaxBytes        = 4096
 )
 
 // StdioOptions configures RunStdio for the MCP STDIO zero-trust wrapper.
@@ -64,12 +66,34 @@ type StdioOptions struct {
 }
 
 type inflightEntry struct {
-	meta        outboundCallMeta
-	epoch       uint64
-	resEpoch    uint64
-	promptEpoch uint64
-	batch       *batchTracker
-	slotIdx     int
+	meta               outboundCallMeta
+	epoch              uint64
+	resEpoch           uint64
+	promptEpoch        uint64
+	toolsListHasCursor bool
+	batch              *batchTracker
+	slotIdx            int
+}
+
+type stdioRuntimeState struct {
+	cfg            *config.Config
+	srv            config.ServerConfig
+	policyEngine   *policy.Engine
+	classifierHook policy.ClassifierHook
+	redactor       *policy.Redactor
+	maxFrameBytes  int
+	maxJSONDepth   int
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }
 
 type batchTracker struct {
@@ -128,6 +152,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	stderr := opts.Stderr
 	if stderr == nil {
 		stderr = os.Stderr
+	}
+	var safeStderr io.Writer = stderr
+	if _, isFile := stderr.(*os.File); !isFile {
+		safeStderr = &syncWriter{w: stderr}
 	}
 
 	sessionKey := opts.SessionKey
@@ -269,13 +297,27 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	}
 	redactor := policy.NewRedactor(secretValues, opts.OnSecretLeak)
 
+	var runtimePtr atomic.Pointer[stdioRuntimeState]
+	runtimePtr.Store(&stdioRuntimeState{
+		cfg:            cfg,
+		srv:            srv,
+		policyEngine:   policyEngine,
+		classifierHook: classifierHook,
+		redactor:       redactor,
+		maxFrameBytes:  maxFrameBytes,
+		maxJSONDepth:   maxJSONDepth,
+	})
+	getRT := func() *stdioRuntimeState {
+		return runtimePtr.Load()
+	}
+
 	// Spawn child MCP server in Layer 2 OS lightweight isolation with stripped env.
-	layer2Cfg := buildLayer2Config(cfg, srv, stateDir)
+	layer2Cfg := buildLayer2ConfigForServer(cfg, srv, stateDir, opts.ServerID)
 	procHandle, err := sandbox.StartProcess(ctx, sandbox.ProcessOptions{
 		Command: opts.Command,
 		Args:    opts.Args,
 		Env:     childEnv,
-		Stderr:  stderr,
+		Stderr:  safeStderr,
 		Layer2:  layer2Cfg,
 	})
 	if err != nil {
@@ -442,10 +484,100 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	internalInflight := make(map[string]chan *protocol.JSONRPCEnvelope)
 
 	var reverseMu sync.Mutex
-	pendingReverseReqs := make(map[string]struct{})
+	pendingReverseReqs := make(map[string]string)
 	var reverseWg sync.WaitGroup
 	revRootCtx, revRootCancel := context.WithCancel(ctx)
 	defer revRootCancel()
+
+	var recheckMu sync.Mutex
+	recheckStdioPins := func(rctx context.Context) error {
+		recheckMu.Lock()
+		defer recheckMu.Unlock()
+		pinsCopy := catalogState.ToolPinsCopy()
+		if len(pinsCopy) == 0 {
+			return nil
+		}
+		curRT := getRT()
+		updatedStatuses, rerr := recheckCachedPinsWithMode(rctx, pinServerID, curRT.cfg, curRT.srv, pinStore, sm, pinsCopy)
+		if rerr != nil {
+			return rerr
+		}
+		if updatedStatuses != nil {
+			catalogState.SetToolStatuses(updatedStatuses)
+		}
+		return nil
+	}
+
+	reloadStdioConfig := func() {
+		if strings.TrimSpace(opts.ConfigPath) == "" {
+			return
+		}
+		newCfg, lerr := config.Load(opts.ConfigPath)
+		if lerr != nil {
+			_, _ = fmt.Fprintf(safeStderr, "wardcage wrap: config reload failed (%s): %v\n", opts.ConfigPath, lerr)
+			return
+		}
+		newSrv := newCfg.Servers[opts.ServerID]
+		newEngine, eerr := policy.NewEngineForServer(newCfg, opts.ServerID)
+		if eerr != nil {
+			_, _ = fmt.Fprintf(safeStderr, "wardcage wrap: compile policy engine on reload failed: %v\n", eerr)
+			return
+		}
+		var newHook policy.ClassifierHook
+		if newCfg.Security.ClassifierHook.Enabled {
+			var herr error
+			newHook, herr = policy.NewClassifierHook(newCfg.Security.ClassifierHook)
+			if herr != nil {
+				_, _ = fmt.Fprintf(safeStderr, "wardcage wrap: init classifier hook on reload failed: %v\n", herr)
+				return
+			}
+		}
+		_, newSecrets, serr := policy.BuildChildEnv(policy.EnvOptions{
+			ServerID:             opts.ServerID,
+			Config:               newCfg,
+			StateDir:             stateDir,
+			ExplicitEnv:          opts.Env,
+			PassthroughAllowlist: opts.PassthroughEnvAllowlist,
+			IsolateAppData:       opts.IsolateAppData,
+		})
+		if serr != nil {
+			_, _ = fmt.Fprintf(safeStderr, "wardcage wrap: rebuild secret redactor on reload failed: %v\n", serr)
+			return
+		}
+		schemas, anns := catalogState.SnapshotSchemasAndAnnotations()
+		for toolName, schemaRaw := range schemas {
+			_ = newEngine.RegisterToolSchema(opts.ServerID, toolName, schemaRaw)
+		}
+		for toolName, annRaw := range anns {
+			_ = newEngine.RegisterToolAnnotations(opts.ServerID, toolName, json.RawMessage(annRaw))
+		}
+		newMaxFrame := newCfg.Security.MaxFrameBytes
+		if newMaxFrame <= 0 {
+			newMaxFrame = config.DefaultMaxFrameBytes
+		}
+		newMaxDepth := newCfg.Security.MaxJSONDepth
+		if newMaxDepth <= 0 {
+			newMaxDepth = config.DefaultMaxJSONDepth
+		}
+		runtimePtr.Store(&stdioRuntimeState{
+			cfg:            newCfg,
+			srv:            newSrv,
+			policyEngine:   newEngine,
+			classifierHook: newHook,
+			redactor:       policy.NewRedactor(newSecrets, opts.OnSecretLeak),
+			maxFrameBytes:  newMaxFrame,
+			maxJSONDepth:   newMaxDepth,
+		})
+		if newCfg.Security.TaintPolicy.TTLSec > 0 {
+			taintTTL := time.Duration(newCfg.Security.TaintPolicy.TTLSec) * time.Second
+			if localTaintCache != nil {
+				localTaintCache.SetTTL(taintTTL)
+			}
+			if mt, ok := clients.taint.(*memoryTaintClient); ok {
+				mt.SetTTL(taintTTL)
+			}
+		}
+	}
 
 	wakeInternalInflight := func() {
 		internalMu.Lock()
@@ -494,9 +626,57 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	}
 
 	// Monitor daemon events, unexpected control-plane disconnects, and context cancellation.
+	var cfgReloadCh chan struct{}
+	var pinRecheckCh chan struct{}
+	bgWorkerDone := make(chan struct{})
+	if eventsCh != nil {
+		if strings.TrimSpace(opts.ConfigPath) != "" {
+			cfgReloadCh = make(chan struct{}, 1)
+		}
+		pinRecheckCh = make(chan struct{}, 1)
+		go func() {
+			defer close(bgWorkerDone)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case _, ok := <-cfgReloadCh:
+					if !ok {
+						return
+					}
+					if shuttingDown.Load() {
+						return
+					}
+					reloadStdioConfig()
+				case _, ok := <-pinRecheckCh:
+					if !ok {
+						return
+					}
+					if shuttingDown.Load() {
+						return
+					}
+					catalogState.DriftGate().Reset()
+					rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+					_ = recheckStdioPins(rctx)
+					rcancel()
+				}
+			}
+		}()
+	} else {
+		close(bgWorkerDone)
+	}
+
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
+		defer func() {
+			if cfgReloadCh != nil {
+				close(cfgReloadCh)
+			}
+			if pinRecheckCh != nil {
+				close(pinRecheckCh)
+			}
+		}()
 		for eventsCh != nil || subErrCh != nil {
 			select {
 			case ev, ok := <-eventsCh:
@@ -525,6 +705,23 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							ExpiresAtMs:  ev.TaintState.ExpiresAtMs,
 						})
 					}
+				case ipc.EventConfigReloaded:
+					if cfgReloadCh != nil && !shuttingDown.Load() {
+						select {
+						case cfgReloadCh <- struct{}{}:
+						default:
+						}
+					}
+				case ipc.EventPinTrusted:
+					if pinRecheckCh != nil && !shuttingDown.Load() {
+						if ev.ServerID == "" || ev.ServerID == opts.ServerID || ev.ServerID == pinServerID {
+							catalogState.DriftGate().Reset()
+							select {
+							case pinRecheckCh <- struct{}{}:
+							default:
+							}
+						}
+					}
 				}
 			case serr, ok := <-subErrCh:
 				if !ok {
@@ -548,6 +745,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 	// Handle a single decoded response/notification/reverse-request object from child stdout.
 	handleChildResponse := func(env *protocol.JSONRPCEnvelope) ([]byte, bool) {
+		curRT := getRT()
 		// Strict frame direction separation (PROTO-03):
 		// Frames with Method != "" are ALWAYS server->client requests or notifications and
 		// MUST NEVER touch internalInflight or inflight.
@@ -561,7 +759,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				case "notifications/prompts/list_changed":
 					catalogState.OnPromptsListChanged()
 				}
-				if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
+				if _, rerr := curRT.redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
 					return nil, false
 				}
 				raw, merr := env.MarshalJSON()
@@ -574,24 +772,57 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			// Handle governed child -> client reverse requests asynchronously so childOutDone never blocks on HITL.
 			if policy.IsGovernedReverseMethod(env.Method) {
 				reqCopy := cloneEnvelope(env)
+				rtSnap := curRT
 				reverseWg.Add(1)
 				go func() {
 					defer reverseWg.Done()
-					hitlSec := cfg.Daemon.HitlTimeoutSec
+					revStart := time.Now()
+					hitlSec := rtSnap.cfg.Daemon.HitlTimeoutSec
 					if hitlSec <= 0 {
 						hitlSec = config.DefaultHitlTimeoutSec
 					}
 					revCtx, revCancel := context.WithTimeout(revRootCtx, time.Duration(hitlSec)*time.Second)
 					defer revCancel()
 
-					revErr := policy.EvaluateReverseRequest(revCtx, srv, opts.ServerID, sessionID, reqCopy.Method, reqCopy.Params, effectiveApprover)
+					revErr := policy.EvaluateReverseRequest(revCtx, rtSnap.srv, opts.ServerID, sessionID, reqCopy.Method, reqCopy.Params, effectiveApprover)
 					if revErr != nil {
 						code, msg := extractProtoErr(revErr, protocol.ErrPolicyDenied)
-						if errResp, merr := protocol.MarshalErrorResponse(reqCopy.ID, code, msg); merr == nil {
+						rc := "RULE_REVERSE_DENIED"
+						if code == protocol.ErrHITLTimeoutOrRejected {
+							rc = "RULE_HITL_REJECTED"
+						}
+						recordInboundDenialAuditWithDetail(
+							revRootCtx, clients.audit, opts.Standalone, sessionID, opts.ServerID,
+							reqCopy.Method, reqCopy.Method, reqCopy.Params, "high", 0, false,
+							reqCopy.ID, code, rc, sanitizeAuditDetail(msg, 512), revStart,
+						)
+						perr := &protocol.ProtocolError{
+							Code:    code,
+							Message: msg,
+							Data: &protocol.ProtocolErrorData{
+								RuleID:      rc,
+								ServerID:    opts.ServerID,
+								ToolName:    reqCopy.Method,
+								Remediation: fmt.Sprintf("Configure servers.%s.reverse_requests or approve via HITL", opts.ServerID),
+							},
+						}
+						if errResp, merr := marshalProtoErrorResponse(reqCopy.ID, perr, code); merr == nil {
 							_ = writeChild(errResp)
 						}
 						return
 					}
+					_ = emitAuditRecord(revRootCtx, clients.audit, opts.Standalone, ipc.AuditRecord{
+						SessionID:     sessionID,
+						ServerID:      opts.ServerID,
+						ToolName:      reqCopy.Method,
+						ArgsSHA256:    sha256Hex(reqCopy.Params),
+						Decision:      "HITL_APPROVE",
+						RiskLevel:     "high",
+						LatencyUs:     time.Since(revStart).Microseconds(),
+						OperationName: reqCopy.Method,
+						ToolCallID:    canonicalIDKey(reqCopy.ID),
+						ReasonCode:    "RULE_REVERSE_HITL_APPROVED",
+					}, false)
 
 					idKey := canonicalIDKey(reqCopy.ID)
 					if idKey == "" {
@@ -601,10 +832,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 						return
 					}
 					reverseMu.Lock()
-					pendingReverseReqs[idKey] = struct{}{}
+					pendingReverseReqs[idKey] = reqCopy.Method
 					reverseMu.Unlock()
 
-					if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, reqCopy.Method, reqCopy); rerr != nil {
+					if _, rerr := rtSnap.redactor.RedactEnvelope(opts.ServerID, sessionID, reqCopy.Method, reqCopy); rerr != nil {
 						reverseMu.Lock()
 						delete(pendingReverseReqs, idKey)
 						reverseMu.Unlock()
@@ -643,10 +874,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				return nil, false
 			}
 			reverseMu.Lock()
-			pendingReverseReqs[idKey] = struct{}{}
+			pendingReverseReqs[idKey] = env.Method
 			reverseMu.Unlock()
 
-			if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
+			if _, rerr := curRT.redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
 				reverseMu.Lock()
 				delete(pendingReverseReqs, idKey)
 				reverseMu.Unlock()
@@ -695,13 +926,17 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 					case "tools/list":
 						vres, verr := validateAndProcessToolsListFull(
 							ctx, opts.ServerID, pinServerID, env.Result,
-							cfg, srv, pinStore, policyEngine, nsMapper, sm, validator,
-							false, true, entry.epoch, true,
+							curRT.cfg, curRT.srv, pinStore, curRT.policyEngine, nsMapper, sm, validator,
+							false, true, entry.epoch, true, entry.toolsListHasCursor,
 						)
 						if verr != nil {
-							code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-							recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, entry.meta.startTime)
-							errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
+							if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected && len(vres.pins) > 0 {
+								catalogState.SetToolsWithSchemas(vres.pins, vres.pinStatuses, vres.toolAnnotations, vres.toolSchemas, entry.toolsListHasCursor)
+							}
+							code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+							rc, detail := extractReasonCodeAndDetail(verr, code)
+							recordInboundDenialAuditWithDetail(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, rc, detail, entry.meta.startTime)
+							errResp, merr := marshalProtoErrorResponse(env.ID, verr, code)
 							if merr == nil {
 								if entry.batch != nil {
 									if out, ready := completeBatchSlot(entry.batch, entry.slotIdx, errResp); ready {
@@ -712,7 +947,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 								return errResp, true
 							}
 						} else {
-							catalogState.SetTools(vres.pins, vres.pinStatuses, vres.toolAnnotations)
+							catalogState.SetToolsWithSchemas(vres.pins, vres.pinStatuses, vres.toolAnnotations, vres.toolSchemas, entry.toolsListHasCursor)
 							env.Result = vres.rewritten
 							if postCatalogFreed.CompareAndSwap(false, true) {
 								runtime.GC()
@@ -720,14 +955,15 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							}
 						}
 					case "resources/list", "resources/templates/list":
-						pins, statuses, verr := validateAndProcessResourceCatalog(ctx, opts.ServerID, pinServerID, env.Result, cfg, srv, pinStore)
+						pins, statuses, verr := validateAndProcessResourceCatalog(ctx, opts.ServerID, pinServerID, env.Result, curRT.cfg, curRT.srv, pinStore)
 						if verr != nil {
 							if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
 								catalogState.ApplyResourcesCatalog(entry.meta.method, pins, statuses, true, true, entry.resEpoch, true)
 							}
-							code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-							recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, entry.meta.startTime)
-							errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
+							code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+							rc, detail := extractReasonCodeAndDetail(verr, code)
+							recordInboundDenialAuditWithDetail(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, rc, detail, entry.meta.startTime)
+							errResp, merr := marshalProtoErrorResponse(env.ID, verr, code)
 							if merr == nil {
 								if entry.batch != nil {
 									if out, ready := completeBatchSlot(entry.batch, entry.slotIdx, errResp); ready {
@@ -741,14 +977,15 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							catalogState.ApplyResourcesCatalog(entry.meta.method, pins, statuses, false, true, entry.resEpoch, true)
 						}
 					case "prompts/list":
-						pins, statuses, verr := validateAndProcessPromptCatalog(ctx, opts.ServerID, pinServerID, env.Result, cfg, srv, pinStore)
+						pins, statuses, verr := validateAndProcessPromptCatalog(ctx, opts.ServerID, pinServerID, env.Result, curRT.cfg, curRT.srv, pinStore)
 						if verr != nil {
 							if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
 								catalogState.ApplyPromptsList(pins, statuses, true, true, entry.promptEpoch, true)
 							}
-							code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-							recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, entry.meta.startTime)
-							errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
+							code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+							rc, detail := extractReasonCodeAndDetail(verr, code)
+							recordInboundDenialAuditWithDetail(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, entry.meta.method, entry.meta.method, nil, "low", 0, false, env.ID, code, rc, detail, entry.meta.startTime)
+							errResp, merr := marshalProtoErrorResponse(env.ID, verr, code)
 							if merr == nil {
 								if entry.batch != nil {
 									if out, ready := completeBatchSlot(entry.batch, entry.slotIdx, errResp); ready {
@@ -767,9 +1004,9 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				if oerr := processOutboundEnvelope(ctx, outboundPipelineInput{
 					ServerID:        opts.ServerID,
 					SessionID:       sessionID,
-					Config:          cfg,
-					Server:          srv,
-					Redactor:        redactor,
+					Config:          curRT.cfg,
+					Server:          curRT.srv,
+					Redactor:        curRT.redactor,
 					TaintClient:     clients.taint,
 					LocalTaintCache: localTaintCache,
 					AuditClient:     clients.audit,
@@ -779,8 +1016,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 					Envelope:        env,
 					Meta:            entry.meta,
 				}); oerr != nil {
-					code, msg := extractProtoErr(oerr, protocol.ErrControlPlaneUnavailable)
-					errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg)
+					errResp, merr := marshalProtoErrorResponse(env.ID, oerr, protocol.ErrControlPlaneUnavailable)
 					if merr == nil {
 						if entry.batch != nil {
 							if out, ready := completeBatchSlot(entry.batch, entry.slotIdx, errResp); ready {
@@ -821,7 +1057,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			}
 		}
 
-		if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
+		if _, rerr := curRT.redactor.RedactEnvelope(opts.ServerID, sessionID, env.Method, env); rerr != nil {
 			return nil, false
 		}
 		raw, merr := env.MarshalJSON()
@@ -838,10 +1074,42 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		defer wakeInternalInflight()
 		br := bufio.NewReaderSize(childStdout, 16*1024)
 		for {
-			line, rerr := readBoundedLine(br, maxFrameBytes)
+			curRT := getRT()
+			line, peekID, rerr := readBoundedLineWithIDPeek(br, curRT.maxFrameBytes)
 			if rerr != nil {
 				if pe, ok := protocol.AsProtocolError(rerr); ok {
-					if resp, merr := protocol.MarshalErrorResponse(nil, pe.Code, pe.Message); merr == nil {
+					idKey := canonicalIDKey(peekID)
+					if idKey != "" {
+						internalMu.Lock()
+						ch, isInternal := internalInflight[idKey]
+						if isInternal {
+							delete(internalInflight, idKey)
+						}
+						internalMu.Unlock()
+						if isInternal {
+							close(ch)
+							continue
+						}
+						inflightMu.Lock()
+						entry, found := inflight[idKey]
+						if found {
+							delete(inflight, idKey)
+						}
+						inflightMu.Unlock()
+						if found {
+							if resp, merr := marshalProtoErrorResponse(peekID, pe, pe.Code); merr == nil {
+								if entry.batch != nil {
+									if out, ready := completeBatchSlot(entry.batch, entry.slotIdx, resp); ready {
+										_ = writeOut(out)
+									}
+									continue
+								}
+								_ = writeOut(resp)
+							}
+							continue
+						}
+					}
+					if resp, merr := marshalProtoErrorResponse(peekID, pe, pe.Code); merr == nil {
 						_ = writeOut(resp)
 					}
 					continue
@@ -853,7 +1121,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				continue
 			}
 
-			if err := protocol.ValidateJSON(trimmed, maxJSONDepth); err != nil {
+			if err := protocol.ValidateJSON(trimmed, curRT.maxJSONDepth); err != nil {
 				code := protocol.ErrInvalidRequest
 				if pe, ok := protocol.AsProtocolError(err); ok {
 					code = pe.Code
@@ -906,86 +1174,120 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		defer revalMu.Unlock()
 
 		const maxRevalAttempts = 5
+		const maxCatalogPages = 64
 		for attempt := 0; attempt < maxRevalAttempts; attempt++ {
 			if sm.ToolCatalogState() != protocol.ToolCatalogStaleRevalidating {
 				return nil
 			}
 
+			curRT := getRT()
 			expectedEpoch := sm.CatalogEpoch()
-			revalIDStr := fmt.Sprintf("%s%d", reservedRevalIDPrefix, revalSeq.Add(1))
-			revalIDRaw, _ := json.Marshal(revalIDStr)
-			idKey := canonicalIDKey(revalIDRaw)
+			var pages []json.RawMessage
+			seenCursors := make(map[string]struct{})
+			cursor := ""
 
-			respCh := make(chan *protocol.JSONRPCEnvelope, 1)
-			internalMu.Lock()
-			internalInflight[idKey] = respCh
-			internalMu.Unlock()
+			for page := 0; page < maxCatalogPages; page++ {
+				revalIDStr := fmt.Sprintf("%s%d", reservedRevalIDPrefix, revalSeq.Add(1))
+				revalIDRaw, _ := json.Marshal(revalIDStr)
+				idKey := canonicalIDKey(revalIDRaw)
 
-			cleanupInternal := func() {
+				respCh := make(chan *protocol.JSONRPCEnvelope, 1)
 				internalMu.Lock()
-				delete(internalInflight, idKey)
+				internalInflight[idKey] = respCh
 				internalMu.Unlock()
-			}
 
-			reqBytes, err := json.Marshal(struct {
-				JSONRPC string `json:"jsonrpc"`
-				ID      string `json:"id"`
-				Method  string `json:"method"`
-			}{
-				JSONRPC: "2.0",
-				ID:      revalIDStr,
-				Method:  "tools/list",
-			})
-			if err != nil {
-				cleanupInternal()
-				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "failed to construct revalidation request"}
-			}
-
-			if werr := writeChild(reqBytes); werr != nil {
-				cleanupInternal()
-				return &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: "failed to send tools/list revalidation"}
-			}
-
-			timeoutMs := srv.TimeoutMs
-			if timeoutMs <= 0 {
-				timeoutMs = config.DefaultServerTimeoutMs
-			}
-			timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
-
-			var respEnv *protocol.JSONRPCEnvelope
-			select {
-			case env, ok := <-respCh:
-				timer.Stop()
-				if !ok || env == nil {
-					return &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: "tools/list revalidation aborted"}
+				cleanupInternal := func() {
+					internalMu.Lock()
+					delete(internalInflight, idKey)
+					internalMu.Unlock()
 				}
-				respEnv = env
-			case <-childOutDone:
-				timer.Stop()
-				cleanupInternal()
-				return &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: "child exited during tools/list revalidation"}
-			case <-timer.C:
-				cleanupInternal()
-				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "tools/list revalidation timed out"}
-			case <-callCtx.Done():
-				timer.Stop()
-				cleanupInternal()
-				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "tools/list revalidation canceled"}
+
+				var reqPayload struct {
+					JSONRPC string         `json:"jsonrpc"`
+					ID      string         `json:"id"`
+					Method  string         `json:"method"`
+					Params  map[string]any `json:"params,omitempty"`
+				}
+				reqPayload.JSONRPC = "2.0"
+				reqPayload.ID = revalIDStr
+				reqPayload.Method = "tools/list"
+				if cursor != "" {
+					reqPayload.Params = map[string]any{"cursor": cursor}
+				}
+				reqBytes, err := json.Marshal(reqPayload)
+				if err != nil {
+					cleanupInternal()
+					return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "failed to construct revalidation request"}
+				}
+
+				if werr := writeChild(reqBytes); werr != nil {
+					cleanupInternal()
+					return &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: "failed to send tools/list revalidation"}
+				}
+
+				timeoutMs := curRT.srv.TimeoutMs
+				if timeoutMs <= 0 {
+					timeoutMs = config.DefaultServerTimeoutMs
+				}
+				timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
+
+				var respEnv *protocol.JSONRPCEnvelope
+				select {
+				case env, ok := <-respCh:
+					timer.Stop()
+					if !ok || env == nil {
+						return &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: "tools/list revalidation aborted"}
+					}
+					respEnv = env
+				case <-childOutDone:
+					timer.Stop()
+					cleanupInternal()
+					return &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: "child exited during tools/list revalidation"}
+				case <-timer.C:
+					cleanupInternal()
+					return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "tools/list revalidation timed out"}
+				case <-callCtx.Done():
+					timer.Stop()
+					cleanupInternal()
+					return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "tools/list revalidation canceled"}
+				}
+
+				if len(bytes.TrimSpace(respEnv.Error)) > 0 || len(bytes.TrimSpace(respEnv.Result)) == 0 {
+					return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "upstream returned error during tools/list revalidation"}
+				}
+
+				pages = append(pages, respEnv.Result)
+				nextCursor := extractNextCursor(respEnv.Result)
+				if nextCursor == "" {
+					break
+				}
+				if _, dup := seenCursors[nextCursor]; dup {
+					return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "tools/list revalidation pagination cursor loop detected"}
+				}
+				seenCursors[nextCursor] = struct{}{}
+				if page == maxCatalogPages-1 {
+					return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "tools/list revalidation pagination exceeded max pages (64)"}
+				}
+				cursor = nextCursor
 			}
 
-			if len(bytes.TrimSpace(respEnv.Error)) > 0 || len(bytes.TrimSpace(respEnv.Result)) == 0 {
-				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "upstream returned error during tools/list revalidation"}
+			mergedResult, merr := mergePaginatedToolsResults(pages)
+			if merr != nil {
+				return merr
 			}
 
 			vres, verr := validateAndProcessToolsListFull(
-				callCtx, opts.ServerID, pinServerID, respEnv.Result,
-				cfg, srv, pinStore, policyEngine, nsMapper, sm, validator,
-				false, true, expectedEpoch, false,
+				callCtx, opts.ServerID, pinServerID, mergedResult,
+				curRT.cfg, curRT.srv, pinStore, curRT.policyEngine, nsMapper, sm, validator,
+				false, true, expectedEpoch, false, false,
 			)
 			if verr != nil {
+				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected && len(vres.pins) > 0 {
+					catalogState.SetToolsWithSchemas(vres.pins, vres.pinStatuses, vres.toolAnnotations, vres.toolSchemas, false)
+				}
 				return verr
 			}
-			catalogState.SetTools(vres.pins, vres.pinStatuses, vres.toolAnnotations)
+			catalogState.SetToolsWithSchemas(vres.pins, vres.pinStatuses, vres.toolAnnotations, vres.toolSchemas, false)
 			if postCatalogFreed.CompareAndSwap(false, true) {
 				runtime.GC()
 				debug.FreeOSMemory()
@@ -1006,6 +1308,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	}
 
 	sendInternalListRequest := func(callCtx context.Context, method string) (*protocol.JSONRPCEnvelope, error) {
+		curRT := getRT()
 		revalIDStr := fmt.Sprintf("%s%d", reservedRevalIDPrefix, revalSeq.Add(1))
 		revalIDRaw, _ := json.Marshal(revalIDStr)
 		idKey := canonicalIDKey(revalIDRaw)
@@ -1040,7 +1343,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			return nil, &protocol.ProtocolError{Code: protocol.ErrControlPlaneUnavailable, Message: fmt.Sprintf("failed to send %s revalidation", method)}
 		}
 
-		timeoutMs := srv.TimeoutMs
+		timeoutMs := curRT.srv.TimeoutMs
 		if timeoutMs <= 0 {
 			timeoutMs = config.DefaultServerTimeoutMs
 		}
@@ -1085,6 +1388,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			if !catalogState.IsResourceStale() {
 				return nil
 			}
+			curRT := getRT()
 			expectedEpoch := catalogState.ResourceEpoch()
 			for _, method := range catalogState.ResourceCatalogMethods() {
 				if !catalogState.IsResourceMethodStale(method) {
@@ -1094,7 +1398,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				if rerr != nil {
 					return rerr
 				}
-				pins, statuses, verr := validateAndProcessResourceCatalog(callCtx, opts.ServerID, pinServerID, respEnv.Result, cfg, srv, pinStore)
+				pins, statuses, verr := validateAndProcessResourceCatalog(callCtx, opts.ServerID, pinServerID, respEnv.Result, curRT.cfg, curRT.srv, pinStore)
 				if verr != nil {
 					if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
 						catalogState.ApplyResourcesCatalog(method, pins, statuses, true, true, expectedEpoch, false)
@@ -1128,12 +1432,13 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			if !catalogState.IsPromptStale() {
 				return nil
 			}
+			curRT := getRT()
 			expectedEpoch := catalogState.PromptEpoch()
 			respEnv, rerr := sendInternalListRequest(callCtx, "prompts/list")
 			if rerr != nil {
 				return rerr
 			}
-			pins, statuses, verr := validateAndProcessPromptCatalog(callCtx, opts.ServerID, pinServerID, respEnv.Result, cfg, srv, pinStore)
+			pins, statuses, verr := validateAndProcessPromptCatalog(callCtx, opts.ServerID, pinServerID, respEnv.Result, curRT.cfg, curRT.srv, pinStore)
 			if verr != nil {
 				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
 					catalogState.ApplyPromptsList(pins, statuses, true, true, expectedEpoch, false)
@@ -1198,18 +1503,20 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 
 	// Process a single inbound JSON-RPC item (for both single frames and batch array items).
 	prepareInboundItem := func(rawItem json.RawMessage) (env protocol.JSONRPCEnvelope, canon []byte, meta outboundCallMeta, trackInflight bool, immediateResp json.RawMessage) {
+		curRT := getRT()
 		startTime := time.Now()
 		if uerr := json.Unmarshal(rawItem, &env); uerr != nil || !env.HasValidVersion() {
 			resp, _ := protocol.MarshalErrorResponse(extractTopLevelID(rawItem), protocol.ErrInvalidRequest, "invalid json-rpc 2.0 request")
 			return env, nil, meta, false, resp
 		}
 		meta = outboundCallMeta{
-			method:     env.Method,
-			toolName:   env.Method,
-			riskLevel:  "low",
-			argsSHA256: sha256Hex(env.Params),
-			rawID:      append(json.RawMessage(nil), env.ID...),
-			startTime:  startTime,
+			method:             env.Method,
+			toolName:           env.Method,
+			riskLevel:          "low",
+			argsSHA256:         sha256Hex(env.Params),
+			rawID:              append(json.RawMessage(nil), env.ID...),
+			startTime:          startTime,
+			toolsListHasCursor: env.Method == "tools/list" && extractParamsCursor(env.Params) != "",
 		}
 
 		if sm.SessionState() == protocol.SessionStateKilled {
@@ -1234,20 +1541,23 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			idKey := canonicalIDKey(env.ID)
 			if idKey != "" {
 				reverseMu.Lock()
-				_, matched := pendingReverseReqs[idKey]
+				revMethod, matched := pendingReverseReqs[idKey]
 				if matched {
 					delete(pendingReverseReqs, idKey)
 				}
 				reverseMu.Unlock()
 				if matched {
-					if _, rerr := redactor.RedactEnvelope(opts.ServerID, sessionID, "", &env); rerr != nil {
+					if revMethod == "roots/list" && len(bytes.TrimSpace(env.Result)) > 0 && curRT.cfg != nil && len(curRT.cfg.Security.AllowedWorkspaceRoots) > 0 {
+						env.Result = filterRootsListResult(env.Result, curRT.cfg.Security.AllowedWorkspaceRoots)
+					}
+					if _, rerr := curRT.redactor.RedactEnvelope(opts.ServerID, sessionID, "", &env); rerr != nil {
 						return env, nil, meta, false, nil
 					}
 					marshaled, merr := env.MarshalJSON()
 					if merr != nil {
 						return env, nil, meta, false, nil
 					}
-					c, cerr := protocol.CanonicalizeJSON(marshaled, maxJSONDepth)
+					c, cerr := protocol.CanonicalizeJSON(marshaled, curRT.maxJSONDepth)
 					if cerr != nil {
 						return env, nil, meta, false, nil
 					}
@@ -1271,25 +1581,11 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		forwardRaw := rawItem
 		switch env.Method {
 		case "tools/call":
-			recheckFn := func(cctx context.Context) error {
-				pinsCopy := catalogState.ToolPinsCopy()
-				if len(pinsCopy) == 0 {
-					return nil
-				}
-				updatedStatuses, rerr := recheckCachedPinsWithMode(cctx, pinServerID, cfg, srv, pinStore, sm, pinsCopy)
-				if rerr != nil {
-					return rerr
-				}
-				if updatedStatuses != nil {
-					catalogState.SetToolStatuses(updatedStatuses)
-				}
-				return nil
-			}
 			res, perr := executeToolsCallPipeline(ctx, toolsCallPipelineInput{
 				ServerID:          opts.ServerID,
 				SessionID:         sessionID,
-				Config:            cfg,
-				Server:            srv,
+				Config:            curRT.cfg,
+				Server:            curRT.srv,
 				IsMultiServer:     false,
 				WorkspaceRoot:     opts.WorkspaceRoot,
 				ServerArgs:        opts.Args,
@@ -1297,12 +1593,12 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				ToolAnnotationsFn: catalogState.ToolAnnotation,
 				SM:                sm,
 				NSMapper:          nsMapper,
-				PolicyEngine:      policyEngine,
-				Redactor:          redactor,
+				PolicyEngine:      curRT.policyEngine,
+				Redactor:          curRT.redactor,
 				Clients:           clients,
 				HITLApprover:      opts.HITLApprover,
 				HITLRegistry:      hitlReg,
-				ClassifierHook:    classifierHook,
+				ClassifierHook:    curRT.classifierHook,
 				LocalTaintCache:   localTaintCache,
 				StrictDaemon:      strictDaemon,
 				Standalone:        opts.Standalone,
@@ -1311,12 +1607,12 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				RawItem:           rawItem,
 				RawParams:         env.Params,
 				RevalidateFn:      revalidateCatalogStdio,
-				RecheckPinsFn:     recheckFn,
+				RecheckPinsFn:     recheckStdioPins,
+				DriftGate:         catalogState.DriftGate(),
 			})
 			if perr != nil {
 				if !env.IsNotification() {
-					code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
-					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					resp, _ := marshalProtoErrorResponse(env.ID, perr, protocol.ErrPolicyDenied)
 					return env, nil, meta, false, resp
 				}
 				return env, nil, meta, false, nil
@@ -1325,9 +1621,12 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			meta.tags = res.Tags
 			meta.riskLevel = res.RiskLevel
 			meta.decision = res.Decision
+			meta.reasonCode = res.ReasonCode
+			meta.detail = res.Detail
 			meta.argsSHA256 = res.ArgsSHA256
 			meta.taintFlags = res.TaintFlags
 			meta.sensitiveRead = res.SensitiveRead
+			meta.openWorld = res.OpenWorld
 			meta.classifierTimedOut = res.ClassifierTimedOut
 			meta.preAudited = res.PreAudited
 
@@ -1349,6 +1648,8 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 							LatencyUs:         time.Since(startTime).Microseconds(),
 							ClassifierTimeout: res.ClassifierTimedOut,
 							OperationName:     "execute_tool",
+							ReasonCode:        res.ReasonCode,
+							Detail:            res.Detail,
 						}, false)
 					}
 					return env, nil, meta, false, nil
@@ -1361,9 +1662,9 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				if oerr := processOutboundEnvelope(ctx, outboundPipelineInput{
 					ServerID:        opts.ServerID,
 					SessionID:       sessionID,
-					Config:          cfg,
-					Server:          srv,
-					Redactor:        redactor,
+					Config:          curRT.cfg,
+					Server:          curRT.srv,
+					Redactor:        curRT.redactor,
 					TaintClient:     clients.taint,
 					LocalTaintCache: localTaintCache,
 					AuditClient:     clients.audit,
@@ -1373,8 +1674,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 					Envelope:        &synthEnv,
 					Meta:            meta,
 				}); oerr != nil {
-					code, msg := extractProtoErr(oerr, protocol.ErrControlPlaneUnavailable)
-					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					resp, _ := marshalProtoErrorResponse(env.ID, oerr, protocol.ErrControlPlaneUnavailable)
 					return env, nil, meta, false, resp
 				}
 				marshaled, merr := synthEnv.MarshalJSON()
@@ -1400,6 +1700,8 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 					LatencyUs:         time.Since(startTime).Microseconds(),
 					ClassifierTimeout: res.ClassifierTimedOut,
 					OperationName:     "execute_tool",
+					ReasonCode:        res.ReasonCode,
+					Detail:            res.Detail,
 				}, false)
 			}
 			forwardRaw = res.ForwardRaw
@@ -1408,8 +1710,8 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			rres, rerr := evaluateResourcesReadPipeline(ctx, resourcesReadPipelineInput{
 				ServerID:             opts.ServerID,
 				SessionID:            sessionID,
-				Config:               cfg,
-				Server:               srv,
+				Config:               curRT.cfg,
+				Server:               curRT.srv,
 				SM:                   sm,
 				Clients:              clients,
 				HITLApprover:         opts.HITLApprover,
@@ -1423,13 +1725,12 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				ResourcePinStatusFn:  catalogState.ResourceStatus,
 				RevalidateResourceFn: revalidateResourcesStdio,
 				RecheckResourcePinsFn: func(cctx context.Context) error {
-					return catalogState.RecheckResourcePins(cctx, pinServerID, cfg, srv, pinStore)
+					return catalogState.RecheckResourcePins(cctx, pinServerID, curRT.cfg, curRT.srv, pinStore)
 				},
 			})
 			if rerr != nil {
 				if !env.IsNotification() {
-					code, msg := extractProtoErr(rerr, protocol.ErrPolicyDenied)
-					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					resp, _ := marshalProtoErrorResponse(env.ID, rerr, protocol.ErrPolicyDenied)
 					return env, nil, meta, false, resp
 				}
 				return env, nil, meta, false, nil
@@ -1437,6 +1738,8 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			meta.resourceURI = rres.URI
 			meta.riskLevel = rres.RiskLevel
 			meta.decision = rres.Decision
+			meta.reasonCode = rres.ReasonCode
+			meta.detail = rres.Detail
 			meta.taintFlags = rres.TaintFlags
 			meta.argsSHA256 = rres.ArgsSHA256
 			meta.preAudited = rres.PreAudited
@@ -1445,8 +1748,8 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			pres, perr := evaluatePromptsGetPipeline(ctx, promptsGetPipelineInput{
 				ServerID:           opts.ServerID,
 				SessionID:          sessionID,
-				Config:             cfg,
-				Server:             srv,
+				Config:             curRT.cfg,
+				Server:             curRT.srv,
 				SM:                 sm,
 				Clients:            clients,
 				HITLApprover:       opts.HITLApprover,
@@ -1460,13 +1763,12 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				PromptPinStatusFn:  catalogState.PromptStatus,
 				RevalidatePromptFn: revalidatePromptsStdio,
 				RecheckPromptPinsFn: func(cctx context.Context) error {
-					return catalogState.RecheckPromptPins(cctx, pinServerID, cfg, srv, pinStore)
+					return catalogState.RecheckPromptPins(cctx, pinServerID, curRT.cfg, curRT.srv, pinStore)
 				},
 			})
 			if perr != nil {
 				if !env.IsNotification() {
-					code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
-					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					resp, _ := marshalProtoErrorResponse(env.ID, perr, protocol.ErrPolicyDenied)
 					return env, nil, meta, false, resp
 				}
 				return env, nil, meta, false, nil
@@ -1474,16 +1776,61 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			meta.promptTaints = pres.PromptTaints
 			meta.riskLevel = pres.RiskLevel
 			meta.decision = pres.Decision
+			meta.reasonCode = pres.ReasonCode
+			meta.detail = pres.Detail
 			meta.taintFlags = pres.TaintFlags
 			meta.argsSHA256 = pres.ArgsSHA256
 			meta.preAudited = pres.PreAudited
 
+		case "resources/subscribe", "resources/unsubscribe":
+			if rerr := evaluateResourceSubscriptionPipeline(ctx, resourceCheckPipelineInput{
+				ServerID:   opts.ServerID,
+				SessionID:  sessionID,
+				Method:     env.Method,
+				Config:     curRT.cfg,
+				Server:     curRT.srv,
+				SM:         sm,
+				Clients:    clients,
+				Standalone: opts.Standalone,
+				RequestID:  env.ID,
+				StartTime:  startTime,
+				RawParams:  env.Params,
+			}); rerr != nil {
+				if !env.IsNotification() {
+					resp, _ := marshalProtoErrorResponse(env.ID, rerr, protocol.ErrPolicyDenied)
+					return env, nil, meta, false, resp
+				}
+				return env, nil, meta, false, nil
+			}
+
+		case "completion/complete":
+			if cerr := evaluateCompletionCompletePipeline(ctx, resourceCheckPipelineInput{
+				ServerID:   opts.ServerID,
+				SessionID:  sessionID,
+				Method:     env.Method,
+				Config:     curRT.cfg,
+				Server:     curRT.srv,
+				SM:         sm,
+				Clients:    clients,
+				Standalone: opts.Standalone,
+				RequestID:  env.ID,
+				StartTime:  startTime,
+				RawParams:  env.Params,
+			}); cerr != nil {
+				if !env.IsNotification() {
+					resp, _ := marshalProtoErrorResponse(env.ID, cerr, protocol.ErrPolicyDenied)
+					return env, nil, meta, false, resp
+				}
+				return env, nil, meta, false, nil
+			}
+
 		case "notifications/cancelled":
 			if err := checkAndTransitionInbound(sm, &env); err != nil {
 				if !env.IsNotification() {
-					code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
-					recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
-					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+					rc, detail := extractReasonCodeAndDetail(err, code)
+					recordInboundDenialAuditWithDetail(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, rc, detail, startTime)
+					resp, _ := marshalProtoErrorResponse(env.ID, err, code)
 					return env, nil, meta, false, resp
 				}
 				return env, nil, meta, false, nil
@@ -1500,9 +1847,10 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		case "tasks/get", "tasks/result":
 			if err := checkAndTransitionInbound(sm, &env); err != nil {
 				if !env.IsNotification() {
-					code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
-					recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
-					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+					rc, detail := extractReasonCodeAndDetail(err, code)
+					recordInboundDenialAuditWithDetail(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, rc, detail, startTime)
+					resp, _ := marshalProtoErrorResponse(env.ID, err, code)
 					return env, nil, meta, false, resp
 				}
 				return env, nil, meta, false, nil
@@ -1512,20 +1860,21 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		default:
 			if err := checkAndTransitionInbound(sm, &env); err != nil {
 				if !env.IsNotification() {
-					code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
-					recordInboundDenialAudit(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
-					resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+					code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+					rc, detail := extractReasonCodeAndDetail(err, code)
+					recordInboundDenialAuditWithDetail(ctx, clients.audit, opts.Standalone, sessionID, opts.ServerID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, rc, detail, startTime)
+					resp, _ := marshalProtoErrorResponse(env.ID, err, code)
 					return env, nil, meta, false, resp
 				}
 				return env, nil, meta, false, nil
 			}
 		}
 
-		c, cerr := protocol.CanonicalizeJSON(forwardRaw, maxJSONDepth)
+		c, cerr := protocol.CanonicalizeJSON(forwardRaw, curRT.maxJSONDepth)
 		if cerr != nil {
 			if !env.IsNotification() {
-				code, msg := extractProtoErr(cerr, protocol.ErrInvalidRequest)
-				resp, _ := protocol.MarshalErrorResponse(env.ID, code, msg)
+				code, _ := extractProtoErr(cerr, protocol.ErrInvalidRequest)
+				resp, _ := marshalProtoErrorResponse(env.ID, cerr, code)
 				return env, nil, meta, false, resp
 			}
 			return env, nil, meta, false, nil
@@ -1548,10 +1897,11 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 			if idKey != "" {
 				inflightMu.Lock()
 				inflight[idKey] = inflightEntry{
-					meta:        meta,
-					epoch:       sm.CatalogEpoch(),
-					resEpoch:    catalogState.ResourceEpoch(),
-					promptEpoch: catalogState.PromptEpoch(),
+					meta:               meta,
+					epoch:              sm.CatalogEpoch(),
+					resEpoch:           catalogState.ResourceEpoch(),
+					promptEpoch:        catalogState.PromptEpoch(),
+					toolsListHasCursor: meta.toolsListHasCursor,
 				}
 				inflightMu.Unlock()
 			}
@@ -1632,12 +1982,13 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 				if idKey != "" {
 					inflightMu.Lock()
 					inflight[idKey] = inflightEntry{
-						meta:        fw.meta,
-						epoch:       sm.CatalogEpoch(),
-						resEpoch:    catalogState.ResourceEpoch(),
-						promptEpoch: catalogState.PromptEpoch(),
-						batch:       tracker,
-						slotIdx:     fw.slotIdx,
+						meta:               fw.meta,
+						epoch:              sm.CatalogEpoch(),
+						resEpoch:           catalogState.ResourceEpoch(),
+						promptEpoch:        catalogState.PromptEpoch(),
+						toolsListHasCursor: fw.meta.toolsListHasCursor,
+						batch:              tracker,
+						slotIdx:            fw.slotIdx,
 					}
 					inflightMu.Unlock()
 				}
@@ -1676,10 +2027,11 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		if ctx.Err() != nil {
 			break
 		}
-		line, rerr := readBoundedLine(stdinReader, maxFrameBytes)
+		curRT := getRT()
+		line, peekID, rerr := readBoundedLineWithIDPeek(stdinReader, curRT.maxFrameBytes)
 		if rerr != nil {
 			if pe, ok := protocol.AsProtocolError(rerr); ok {
-				if resp, merr := protocol.MarshalErrorResponse(nil, pe.Code, pe.Message); merr == nil {
+				if resp, merr := marshalProtoErrorResponse(peekID, pe, pe.Code); merr == nil {
 					_ = writeOut(resp)
 				}
 				continue
@@ -1698,7 +2050,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		cancelIdleTrim()
 
 		// Parse frame (duplicate keys, depth, batch version matrix).
-		items, isBatch, perr := protocol.ParseFrame(trimmed, sm.NegotiatedVersion(), maxJSONDepth)
+		items, isBatch, perr := protocol.ParseFrame(trimmed, sm.NegotiatedVersion(), curRT.maxJSONDepth)
 		if perr != nil {
 			id := extractTopLevelID(trimmed)
 			code := protocol.ErrInvalidRequest
@@ -1814,7 +2166,25 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		_ = procHandle.Kill()
 	}
 
-	<-childOutDone
+	// DP-04: 关闭 childStdin 后立即启动 graceTimer，防止忽略 stdin EOF 的子进程僵尸挂死。
+	forcedShutdown := false
+	graceTimer := time.NewTimer(defaultChildExitGrace)
+	select {
+	case <-childOutDone:
+		graceTimer.Stop()
+	case <-graceTimer.C:
+		forcedShutdown = true
+		_ = procHandle.Terminate()
+		killTimer := time.NewTimer(childForceKillGrace)
+		select {
+		case <-childOutDone:
+			killTimer.Stop()
+		case <-killTimer.C:
+			_ = procHandle.Kill()
+			<-childOutDone
+		}
+	}
+
 	reverseWg.Wait()
 	if sm.SessionState() == protocol.SessionStateKilled {
 		failAllPending(protocol.ErrKillSwitchActive, "kill switch active")
@@ -1826,6 +2196,7 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 		subCancel()
 	}
 	<-monitorDone
+	<-bgWorkerDone
 
 	waitDone := make(chan error, 1)
 	go func() {
@@ -1833,19 +2204,27 @@ func RunStdio(ctx context.Context, opts StdioOptions) error {
 	}()
 
 	var waitErr error
-	graceTimer := time.NewTimer(defaultChildExitGrace)
+	reapTimer := time.NewTimer(defaultChildExitGrace)
 	select {
 	case waitErr = <-waitDone:
-		graceTimer.Stop()
-	case <-graceTimer.C:
-		_ = procHandle.Kill()
-		waitErr = <-waitDone
+		reapTimer.Stop()
+	case <-reapTimer.C:
+		forcedShutdown = true
+		_ = procHandle.Terminate()
+		forceTimer := time.NewTimer(childForceKillGrace)
+		select {
+		case waitErr = <-waitDone:
+			forceTimer.Stop()
+		case <-forceTimer.C:
+			_ = procHandle.Kill()
+			waitErr = <-waitDone
+		}
 	}
 
 	if sm.SessionState() == protocol.SessionStateKilled || controlPlaneLost.Load() || ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if waitErr != nil {
+	if waitErr != nil && !forcedShutdown {
 		return waitErr
 	}
 	sm.Close()
@@ -1935,11 +2314,11 @@ func runFailClosedLoop(ctx context.Context, stdin io.Reader, stdout io.Writer, s
 		if ctx.Err() != nil {
 			return handled, ctx.Err()
 		}
-		line, rerr := readBoundedLine(br, maxFrameBytes)
+		line, peekID, rerr := readBoundedLineWithIDPeek(br, maxFrameBytes)
 		if rerr != nil {
 			if pe, ok := protocol.AsProtocolError(rerr); ok {
 				handled++
-				if resp, merr := protocol.MarshalErrorResponse(nil, pe.Code, pe.Message); merr == nil {
+				if resp, merr := marshalProtoErrorResponse(peekID, pe, pe.Code); merr == nil {
 					_ = writeJSONLine(stdoutMu, stdout, resp)
 				}
 				continue
@@ -2008,13 +2387,31 @@ var readLineScratchPool = sync.Pool{
 // If a line exceeds maxBytes, it drains until '\n' or EOF and returns -32002 (ErrFrameLimitExceeded).
 // The returned slice is always independently owned by the caller.
 func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	line, _, err := readBoundedLineWithIDPeek(r, maxBytes)
+	return line, err
+}
+
+// readBoundedLineWithIDPeek 读取单行帧并限制内存上限；当超出 maxBytes 丢弃排空前，
+// 从前 4 KiB 缓冲中提取顶层 "id" JSON 标量（数字/字符串），以便 -32002 错误携带原 id 并清理 inflight。
+func readBoundedLineWithIDPeek(r *bufio.Reader, maxBytes int) ([]byte, json.RawMessage, error) {
 	if maxBytes <= 0 {
 		maxBytes = config.DefaultMaxFrameBytes
 	}
+	var peekBuf [idPeekMaxBytes]byte
+	peekLen := 0
+	appendPeek := func(data []byte) {
+		if peekLen >= idPeekMaxBytes || len(data) == 0 {
+			return
+		}
+		n := copy(peekBuf[peekLen:], data)
+		peekLen += n
+	}
+
 	frag, err := r.ReadSlice('\n')
+	appendPeek(frag)
 	if err == nil {
 		if len(frag) > maxBytes {
-			return nil, &protocol.ProtocolError{
+			return nil, extractTopLevelIDFromPrefix(peekBuf[:peekLen]), &protocol.ProtocolError{
 				Code:    protocol.ErrFrameLimitExceeded,
 				Message: fmt.Sprintf("frame exceeds max_frame_bytes (%d)", maxBytes),
 			}
@@ -2022,14 +2419,14 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 		trimmed := bytes.TrimRight(frag, "\r\n")
 		out := make([]byte, len(trimmed))
 		copy(out, trimmed)
-		return out, nil
+		return out, nil, nil
 	}
 	if errors.Is(err, io.EOF) {
 		if len(frag) == 0 {
-			return nil, io.EOF
+			return nil, nil, io.EOF
 		}
 		if len(frag) > maxBytes {
-			return nil, &protocol.ProtocolError{
+			return nil, extractTopLevelIDFromPrefix(peekBuf[:peekLen]), &protocol.ProtocolError{
 				Code:    protocol.ErrFrameLimitExceeded,
 				Message: fmt.Sprintf("frame exceeds max_frame_bytes (%d)", maxBytes),
 			}
@@ -2037,10 +2434,10 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 		trimmed := bytes.TrimRight(frag, "\r\n")
 		out := make([]byte, len(trimmed))
 		copy(out, trimmed)
-		return out, nil
+		return out, nil, nil
 	}
 	if !errors.Is(err, bufio.ErrBufferFull) {
-		return nil, err
+		return nil, nil, err
 	}
 
 	exceeded := len(frag) > maxBytes
@@ -2062,6 +2459,7 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 
 	for {
 		frag, err = r.ReadSlice('\n')
+		appendPeek(frag)
 		if !exceeded {
 			if len(buf)+len(frag) > maxBytes {
 				exceeded = true
@@ -2072,7 +2470,7 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 		}
 		if err == nil {
 			if exceeded {
-				return nil, &protocol.ProtocolError{
+				return nil, extractTopLevelIDFromPrefix(peekBuf[:peekLen]), &protocol.ProtocolError{
 					Code:    protocol.ErrFrameLimitExceeded,
 					Message: fmt.Sprintf("frame exceeds max_frame_bytes (%d)", maxBytes),
 				}
@@ -2080,31 +2478,168 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 			trimmed := bytes.TrimRight(buf, "\r\n")
 			out := make([]byte, len(trimmed))
 			copy(out, trimmed)
-			return out, nil
+			return out, nil, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if exceeded {
 			if errors.Is(err, io.EOF) {
-				return nil, &protocol.ProtocolError{
+				return nil, extractTopLevelIDFromPrefix(peekBuf[:peekLen]), &protocol.ProtocolError{
 					Code:    protocol.ErrFrameLimitExceeded,
 					Message: fmt.Sprintf("frame exceeds max_frame_bytes (%d)", maxBytes),
 				}
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		if errors.Is(err, io.EOF) {
 			if len(buf) == 0 {
-				return nil, io.EOF
+				return nil, nil, io.EOF
 			}
 			trimmed := bytes.TrimRight(buf, "\r\n")
 			out := make([]byte, len(trimmed))
 			copy(out, trimmed)
-			return out, nil
+			return out, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
+}
+
+// extractTopLevelIDFromPrefix 从可能被截断的 JSON 前缀缓冲中用轻量状态机提取顶层 "id" 标量（数字或字符串）。
+func extractTopLevelIDFromPrefix(prefix []byte) json.RawMessage {
+	n := len(prefix)
+	i := 0
+	skipWS := func() {
+		for i < n && (prefix[i] == ' ' || prefix[i] == '\t' || prefix[i] == '\r' || prefix[i] == '\n') {
+			i++
+		}
+	}
+	scanStringRaw := func() (raw []byte, decoded string, ok bool) {
+		if i >= n || prefix[i] != '"' {
+			return nil, "", false
+		}
+		start := i
+		i++
+		escaped := false
+		for i < n {
+			c := prefix[i]
+			i++
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				rawSlice := prefix[start:i]
+				var s string
+				if err := json.Unmarshal(rawSlice, &s); err != nil {
+					return nil, "", false
+				}
+				return append([]byte(nil), rawSlice...), s, true
+			}
+			if c < 0x20 {
+				return nil, "", false
+			}
+		}
+		return nil, "", false
+	}
+
+	skipWS()
+	if i >= n || prefix[i] != '{' {
+		return nil
+	}
+	i++
+
+	depth := 1
+	expectKey := true
+	for i < n && depth >= 1 {
+		skipWS()
+		if i >= n {
+			return nil
+		}
+		c := prefix[i]
+		if depth == 1 && expectKey {
+			if c == '}' {
+				return nil
+			}
+			if c == ',' {
+				i++
+				continue
+			}
+			if c != '"' {
+				return nil
+			}
+			_, key, ok := scanStringRaw()
+			if !ok {
+				return nil
+			}
+			skipWS()
+			if i >= n || prefix[i] != ':' {
+				return nil
+			}
+			i++
+			skipWS()
+			if i >= n {
+				return nil
+			}
+			if key == "id" {
+				vc := prefix[i]
+				if vc == '"' {
+					valRaw, _, ok := scanStringRaw()
+					if ok {
+						return valRaw
+					}
+					return nil
+				}
+				if vc == '-' || (vc >= '0' && vc <= '9') {
+					start := i
+					for i < n {
+						nc := prefix[i]
+						if nc == ',' || nc == '}' || nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n' {
+							valRaw := prefix[start:i]
+							if json.Valid(valRaw) {
+								return append([]byte(nil), valRaw...)
+							}
+							return nil
+						}
+						i++
+					}
+					// 若前缀恰好在数字末尾截断则视为不完整，避免提取半截数字。
+					return nil
+				}
+				// 非标量（null/bool/array/object）忽略并继续跳过值。
+			}
+			expectKey = false
+			continue
+		}
+
+		switch c {
+		case '"':
+			if _, _, ok := scanStringRaw(); !ok {
+				return nil
+			}
+		case '{', '[':
+			depth++
+			i++
+		case '}', ']':
+			depth--
+			i++
+			if depth == 1 {
+				expectKey = true
+			}
+		case ',':
+			i++
+			if depth == 1 {
+				expectKey = true
+			}
+		default:
+			i++
+		}
+	}
+	return nil
 }
 
 func writeJSONLine(mu *sync.Mutex, w io.Writer, frame []byte) error {
@@ -2184,6 +2719,7 @@ type toolsListValidationResult struct {
 	pins            []scanner.PinVerifyInput
 	pinStatuses     map[string]string
 	toolAnnotations map[string]string
+	toolSchemas     map[string]json.RawMessage
 }
 
 func validateAndProcessToolsListWithEpoch(
@@ -2205,7 +2741,7 @@ func validateAndProcessToolsListWithEpoch(
 	vres, err := validateAndProcessToolsListFull(
 		ctx, serverID, pinServerID, rawResult,
 		cfg, srv, pinStore, policyEngine, nsMapper, sm, customValidator,
-		false, checkEpoch, expectedEpoch, allowClearDrift,
+		false, checkEpoch, expectedEpoch, allowClearDrift, false,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -2229,6 +2765,7 @@ func validateAndProcessToolsListFull(
 	checkEpoch bool,
 	expectedEpoch uint64,
 	allowClearDrift bool,
+	mergeWithExisting bool,
 ) (toolsListValidationResult, error) {
 	setCatalogState := func(next protocol.ToolCatalogState) {
 		if !checkEpoch {
@@ -2258,6 +2795,12 @@ func validateAndProcessToolsListFull(
 		return toolsListValidationResult{}, &protocol.ProtocolError{
 			Code:    code,
 			Message: fmt.Sprintf("%s: %s (at %s)", findings[0].RuleID, findings[0].Description, findings[0].JSONPath),
+			Data: &protocol.ProtocolErrorData{
+				RuleID:      findings[0].RuleID,
+				ServerID:    serverID,
+				Field:       findings[0].JSONPath,
+				Remediation: "Remove poisoning instructions or cross-server shadowing patterns from tools/list",
+			},
 		}
 	}
 
@@ -2266,7 +2809,7 @@ func validateAndProcessToolsListFull(
 	if nsMapper == nil {
 		nsMapper = scanner.NewNamespaceMapper()
 	}
-	rewritten, err := nsMapper.RewriteToolsList(serverID, rawResult, prefixEnabled)
+	rewritten, err := nsMapper.RewriteToolsListPage(serverID, rawResult, prefixEnabled, mergeWithExisting)
 	if err != nil {
 		return toolsListValidationResult{}, err
 	}
@@ -2282,10 +2825,14 @@ func validateAndProcessToolsListFull(
 
 	pinInputs := make([]scanner.PinVerifyInput, len(extracted))
 	toolAnnotations := make(map[string]string, len(extracted))
+	toolSchemas := make(map[string]json.RawMessage, len(extracted))
 	for i, ex := range extracted {
 		pinInputs[i] = ex.PinInput
 		if trimmedAnn := strings.TrimSpace(string(ex.Annotations)); trimmedAnn != "" && trimmedAnn != "null" {
 			toolAnnotations[ex.RawName] = trimmedAnn
+		}
+		if len(bytes.TrimSpace(ex.InputSchema)) > 0 {
+			toolSchemas[ex.RawName] = append(json.RawMessage(nil), ex.InputSchema...)
 		}
 	}
 
@@ -2328,10 +2875,21 @@ func validateAndProcessToolsListFull(
 		}
 		if anyDrifted {
 			sm.SetToolCatalogState(protocol.ToolCatalogDriftBlocked)
-			return toolsListValidationResult{}, &protocol.ProtocolError{
-				Code:    protocol.ErrRugPullDetected,
-				Message: fmt.Sprintf("tool catalog drift detected (DRIFT_BLOCKED): %s", strings.Join(driftedNames, ", ")),
-			}
+			return toolsListValidationResult{
+					rewritten:       rewritten,
+					pins:            pinInputs,
+					pinStatuses:     pinStatuses,
+					toolAnnotations: toolAnnotations,
+					toolSchemas:     toolSchemas,
+				}, &protocol.ProtocolError{
+					Code:    protocol.ErrRugPullDetected,
+					Message: fmt.Sprintf("tool catalog drift detected (DRIFT_BLOCKED): %s", strings.Join(driftedNames, ", ")),
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_DRIFT_BLOCKED",
+						ServerID:    serverID,
+						Remediation: fmt.Sprintf("Inspect schema diff and run `wardcage trust --server-id %s --force` to approve", serverID),
+					},
+				}
 		}
 
 		if policyEngine != nil {
@@ -2361,6 +2919,7 @@ func validateAndProcessToolsListFull(
 			pins:            pinInputs,
 			pinStatuses:     pinStatuses,
 			toolAnnotations: toolAnnotations,
+			toolSchemas:     toolSchemas,
 		}, nil
 	}
 
@@ -2386,6 +2945,7 @@ func validateAndProcessToolsListFull(
 		pins:            pinInputs,
 		pinStatuses:     pinStatuses,
 		toolAnnotations: toolAnnotations,
+		toolSchemas:     toolSchemas,
 	}, nil
 }
 
@@ -2564,6 +3124,10 @@ func isSingleConnPipe(c *ipc.Client) bool {
 }
 
 func buildLayer2Config(cfg *config.Config, srv config.ServerConfig, stateDir string) sandbox.Layer2Config {
+	return buildLayer2ConfigForServer(cfg, srv, stateDir, "")
+}
+
+func buildLayer2ConfigForServer(cfg *config.Config, srv config.ServerConfig, stateDir, serverID string) sandbox.Layer2Config {
 	var writeToken bool
 	var allowedRoots []string
 	if cfg != nil {
@@ -2579,12 +3143,21 @@ func buildLayer2Config(cfg *config.Config, srv config.ServerConfig, stateDir str
 		restrictNetwork = *srv.Sandbox.RestrictNetwork
 	}
 	requireNetIsolation := srv.Sandbox.RequireDirIsolation && restrictNetwork
+	lowIntegrity := srv.Sandbox.LowIntegrity != nil && *srv.Sandbox.LowIntegrity
+	isolatedHome := policy.ResolveIsolatedHome(policy.EnvOptions{
+		ServerID: serverID,
+		Config:   cfg,
+		StateDir: stateDir,
+	})
 	return sandbox.Layer2Config{
 		Mode:                srv.Sandbox.Mode,
 		WriteTokenFile:      writeToken,
 		RequireDirIsolation: srv.Sandbox.RequireDirIsolation,
 		AllowedRoots:        allowedRoots,
 		StateDir:            stateDir,
+		IsolatedHome:        isolatedHome,
+		LowIntegrity:        lowIntegrity,
+		MemoryLimitMB:       srv.Sandbox.MemoryLimitMB,
 		EnableSeatbelt:      enableSeatbelt,
 		RestrictNetwork:     restrictNetwork,
 		RequireNetIsolation: requireNetIsolation,

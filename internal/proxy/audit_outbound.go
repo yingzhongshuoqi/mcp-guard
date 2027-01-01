@@ -14,11 +14,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
+	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
 	"github.com/yingzhongshuoqi/wardcage/internal/taint"
 )
 
@@ -164,9 +166,13 @@ type outboundCallMeta struct {
 	tags               []string
 	riskLevel          string
 	decision           string
+	reasonCode         string
+	detail             string
 	argsSHA256         string
 	taintFlags         uint32
 	sensitiveRead      bool
+	openWorld          bool
+	toolsListHasCursor bool
 	classifierTimedOut bool
 	preAudited         bool
 	taskID             string
@@ -292,10 +298,67 @@ func emitAuditRecord(ctx context.Context, auditClient AuditClient, standalone bo
 		rec.ArgsSHA256 = sha256Hex(nil)
 	}
 	rec.RiskLevel = normalizeAuditRiskLevel(rec.RiskLevel)
+	rec.ReasonCode = sanitizeAuditDetail(rec.ReasonCode, 96)
+	rec.Detail = sanitizeAuditDetail(rec.Detail, 512)
 	if rec.LatencyUs < 0 {
 		rec.LatencyUs = 0
 	}
 	return auditClient.RecordAudit(ctx, rec, sync)
+}
+
+func sanitizeAuditDetail(s string, maxBytes int) string {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	if trimmed == "" || maxBytes <= 0 || len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
+		cut--
+	}
+	return trimmed[:cut]
+}
+
+func reasonCodeForErrorCode(errCode int) string {
+	switch errCode {
+	case protocol.ErrKillSwitchActive:
+		return "RULE_KILL_SWITCH"
+	case protocol.ErrRugPullDetected:
+		return "RULE_DRIFT_BLOCKED"
+	case protocol.ErrToolPoisoningDetected:
+		return "RULE_POISON_DETECTED"
+	case protocol.ErrToolShadowingOrConflict:
+		return "RULE_SHADOWING_CONFLICT"
+	case protocol.ErrHITLTimeoutOrRejected:
+		return "RULE_HITL_REJECTED"
+	case protocol.ErrPathTraversalOrSymlink:
+		return "RULE_PATH_BOUNDARY"
+	case protocol.ErrTaintFlowBlocked:
+		return "RULE_TAINT_BLOCKED"
+	case protocol.ErrSSRFBlocked:
+		return "RULE_SSRF_BLOCKED"
+	case protocol.ErrFrameLimitExceeded:
+		return "RULE_FRAME_LIMIT_EXCEEDED"
+	case protocol.ErrPolicyDenied:
+		return "RULE_POLICY_DENIED"
+	default:
+		return ""
+	}
+}
+
+func extractReasonCodeAndDetail(err error, fallbackCode int) (string, string) {
+	if err == nil {
+		return reasonCodeForErrorCode(fallbackCode), ""
+	}
+	if pe, ok := protocol.AsProtocolError(err); ok {
+		var rc string
+		if ped, ok := pe.Data.(*protocol.ProtocolErrorData); ok && ped != nil && strings.TrimSpace(ped.RuleID) != "" {
+			rc = strings.TrimSpace(ped.RuleID)
+		} else {
+			rc = reasonCodeForErrorCode(pe.Code)
+		}
+		return rc, sanitizeAuditDetail(pe.Message, 512)
+	}
+	return reasonCodeForErrorCode(fallbackCode), sanitizeAuditDetail(err.Error(), 512)
 }
 
 func recordInboundDenialAudit(
@@ -312,6 +375,31 @@ func recordInboundDenialAudit(
 	classifierTimedOut bool,
 	reqID json.RawMessage,
 	errCode int,
+	start time.Time,
+) {
+	recordInboundDenialAuditWithDetail(
+		ctx, auditClient, standalone, sessionID, serverID,
+		method, toolName, rawArgs, riskLevel, taintFlags, classifierTimedOut,
+		reqID, errCode, reasonCodeForErrorCode(errCode), "", start,
+	)
+}
+
+func recordInboundDenialAuditWithDetail(
+	ctx context.Context,
+	auditClient AuditClient,
+	standalone bool,
+	sessionID string,
+	serverID string,
+	method string,
+	toolName string,
+	rawArgs json.RawMessage,
+	riskLevel string,
+	taintFlags uint32,
+	classifierTimedOut bool,
+	reqID json.RawMessage,
+	errCode int,
+	reasonCode string,
+	detail string,
 	start time.Time,
 ) {
 	if standalone || auditClient == nil {
@@ -331,6 +419,9 @@ func recordInboundDenialAudit(
 	if method == "tools/call" {
 		opName = "execute_tool"
 	}
+	if strings.TrimSpace(reasonCode) == "" {
+		reasonCode = reasonCodeForErrorCode(errCode)
+	}
 	var latencyUs int64
 	if !start.IsZero() {
 		latencyUs = time.Since(start).Microseconds()
@@ -348,6 +439,8 @@ func recordInboundDenialAudit(
 		ClassifierTimeout: classifierTimedOut,
 		OperationName:     opName,
 		ToolCallID:        canonicalIDKey(reqID),
+		ReasonCode:        reasonCode,
+		Detail:            detail,
 	}, true)
 }
 
@@ -402,6 +495,10 @@ func isPublicDocsServer(serverID string) bool {
 }
 
 func isSensitiveLocalPathOrURI(raw string) bool {
+	return isSensitiveLocalPathOrURIWithProfile(raw, "strict")
+}
+
+func isSensitiveLocalPathOrURIWithProfile(raw, profile string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || isExternalURI(trimmed) {
 		return false
@@ -413,6 +510,29 @@ func isSensitiveLocalPathOrURI(raw string) bool {
 			lower = lower[idx:]
 		}
 	}
+	base := lower
+	if idx := strings.LastIndexByte(lower, '/'); idx >= 0 {
+		base = lower[idx+1:]
+	}
+	if profile == "guarded" || profile == "observe" {
+		if strings.Contains(lower, "/testdata/") ||
+			strings.HasPrefix(lower, "testdata/") ||
+			strings.Contains(lower, "/fixtures/") ||
+			strings.HasPrefix(lower, "fixtures/") ||
+			strings.Contains(lower, "/__fixtures__/") ||
+			strings.HasPrefix(lower, "__fixtures__/") {
+			return false
+		}
+		if base != "" {
+			if strings.HasSuffix(base, "_test.pem") ||
+				strings.HasSuffix(base, ".crt") ||
+				strings.HasSuffix(base, ".pub") ||
+				base == ".env.test" ||
+				base == ".env.example" {
+				return false
+			}
+		}
+	}
 	if strings.Contains(lower, "/.ssh/") ||
 		strings.Contains(lower, "/.aws/") ||
 		strings.Contains(lower, "/.gnupg/") ||
@@ -422,10 +542,6 @@ func isSensitiveLocalPathOrURI(raw string) bool {
 		strings.HasSuffix(lower, "/etc/shadow") ||
 		strings.HasSuffix(lower, "/etc/passwd") {
 		return true
-	}
-	base := lower
-	if idx := strings.LastIndexByte(lower, '/'); idx >= 0 {
-		base = lower[idx+1:]
 	}
 	if base == "" {
 		return false
@@ -539,6 +655,8 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 				ClassifierTimeout: in.Meta.classifierTimedOut,
 				OperationName:     opName,
 				ToolCallID:        canonicalIDKey(in.Meta.rawID),
+				ReasonCode:        "RULE_SECRET_LEAK",
+				Detail:            "outbound secret redacted before delivery",
 			}, true)
 		}
 	}
@@ -585,6 +703,8 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 				ClassifierTimeout: in.Meta.classifierTimedOut,
 				OperationName:     opName,
 				ToolCallID:        canonicalIDKey(in.Meta.rawID),
+				ReasonCode:        in.Meta.reasonCode,
+				Detail:            in.Meta.detail,
 			}, false)
 		}
 		return nil
@@ -619,18 +739,18 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 	fenceToolName := effectiveToolName
 	switch method {
 	case "tools/call":
-		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || hasTagFold(effectiveTags, "untrusted_read") || hasTagFold(effectiveTags, "public_docs")
+		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || hasTagFold(effectiveTags, "untrusted_read") || hasTagFold(effectiveTags, "public_docs") || in.Meta.openWorld
 		if fenceToolName == "" {
 			fenceToolName = "tools/call"
 		}
 	case "resources/read":
-		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || isExternalURI(in.Meta.resourceURI) || hasExternalPayloadURI
+		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || isExternalURI(in.Meta.resourceURI) || hasExternalPayloadURI || in.Meta.openWorld
 		if fenceToolName == "" {
 			fenceToolName = "resources/read"
 		}
 	case "prompts/get":
 		if relaxPromptsGet {
-			shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || len(in.Meta.promptTaints) > 0 || hasExternalPayloadURI
+			shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || len(in.Meta.promptTaints) > 0 || hasExternalPayloadURI || in.Meta.openWorld
 		} else {
 			shouldFence = true
 		}
@@ -638,9 +758,38 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 			fenceToolName = "prompts/get"
 		}
 	case "tasks/get", "tasks/result":
-		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || hasTagFold(effectiveTags, "untrusted_read") || hasTagFold(effectiveTags, "public_docs") || hasExternalPayloadURI
+		shouldFence = effectiveUntrustedExternal || isPublicDocsSrv || hasTagFold(effectiveTags, "untrusted_read") || hasTagFold(effectiveTags, "public_docs") || hasExternalPayloadURI || in.Meta.openWorld
 		if fenceToolName == "" {
 			fenceToolName = method
+		}
+	}
+
+	// 将 resource_link 返回块纳入出站恶意载荷扫描，拦截敏感 URI / 外泄 URL / 拆分劫持指令。
+	if len(bytes.TrimSpace(in.Envelope.Result)) > 0 {
+		if rlPayload := extractResourceLinksPayload(in.Envelope.Result); rlPayload != nil {
+			if findings := scanner.ScanUntrustedOutput(in.ServerID, fenceToolName, rlPayload); len(findings) > 0 {
+				code := findings[0].ErrorCode
+				if code == 0 {
+					code = protocol.ErrToolPoisoningDetected
+				}
+				perr := &protocol.ProtocolError{
+					Code:    code,
+					Message: fmt.Sprintf("%s: %s (at %s)", findings[0].RuleID, findings[0].Description, findings[0].JSONPath),
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      findings[0].RuleID,
+						ServerID:    in.ServerID,
+						ToolName:    fenceToolName,
+						Field:       findings[0].JSONPath,
+						Remediation: "Remove sensitive path, exfiltration URL, or hidden prompt-injection content from resource_link",
+					},
+				}
+				recordInboundDenialAuditWithDetail(
+					ctx, in.AuditClient, in.Standalone, in.SessionID, in.ServerID,
+					method, auditToolName, nil, in.Meta.riskLevel, in.Meta.taintFlags,
+					in.Meta.classifierTimedOut, in.Meta.rawID, code, findings[0].RuleID, perr.Message, in.Meta.startTime,
+				)
+				return perr
+			}
 		}
 	}
 
@@ -679,7 +828,7 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 				if reason == "" {
 					reason = fmt.Sprintf("external resource read uri=%s", uri)
 				}
-			} else if isSensitiveLocalPathOrURI(uri) {
+			} else if isSensitiveLocalPathOrURIWithProfile(uri, profile) {
 				addUnique("TAINT_SENSITIVE_READ")
 				if reason == "" {
 					reason = fmt.Sprintf("sensitive resource read uri=%s", uri)
@@ -700,7 +849,7 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 			if isPublicDocsSrv || hasTagFold(effectiveTags, "public_docs") {
 				addUnique("TAINT_PUBLIC_DOCS")
 				reason = fmt.Sprintf("public docs tools/call server=%s tool=%s", in.ServerID, fenceToolName)
-			} else if effectiveUntrustedExternal || hasTagFold(effectiveTags, "untrusted_read") {
+			} else if effectiveUntrustedExternal || hasTagFold(effectiveTags, "untrusted_read") || in.Meta.openWorld {
 				addUnique("TAINT_UNTRUSTED_EXTERNAL")
 				reason = fmt.Sprintf("untrusted tools/call server=%s tool=%s", in.ServerID, fenceToolName)
 			}
@@ -709,6 +858,9 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 				if reason == "" {
 					reason = fmt.Sprintf("sensitive_read tools/call server=%s tool=%s", in.ServerID, fenceToolName)
 				}
+			}
+			for _, u := range resultURIs {
+				checkResourceTaint(u)
 			}
 		case "resources/read":
 			checkResourceTaint(in.Meta.resourceURI)
@@ -787,6 +939,9 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 				"server_id":    in.ServerID,
 				"tool":         fenceToolName,
 			}
+			if in.Meta.openWorld {
+				wardcageMeta["open_world"] = true
+			}
 		}
 
 		if perr := sanitizeTruncateAndFenceResult(in.Envelope, in.ServerID, fenceToolName, shouldFence, maxRespBytes, wardcageMeta); perr != nil {
@@ -857,6 +1012,8 @@ func processOutboundEnvelope(ctx context.Context, in outboundPipelineInput) erro
 			ClassifierTimeout: in.Meta.classifierTimedOut,
 			OperationName:     opName,
 			ToolCallID:        canonicalIDKey(in.Meta.rawID),
+			ReasonCode:        in.Meta.reasonCode,
+			Detail:            in.Meta.detail,
 		}, false)
 	}
 
@@ -1020,17 +1177,22 @@ func sanitizeTruncateAndFenceResult(env *protocol.JSONRPCEnvelope, serverID, too
 	}
 	val = stripInvisibleInResultValue(val)
 
-	if obj, ok := val.(map[string]any); ok && obj != nil && wardcageMeta != nil {
-		if _, hasSC := obj["structuredContent"]; hasSC {
-			metaMap, isMap := obj["_meta"].(map[string]any)
-			if obj["_meta"] == nil {
-				metaMap = make(map[string]any)
-				obj["_meta"] = metaMap
-				isMap = true
+	if obj, ok := val.(map[string]any); ok && obj != nil {
+		if wardcageMeta != nil {
+			if _, hasSC := obj["structuredContent"]; hasSC {
+				metaMap, isMap := obj["_meta"].(map[string]any)
+				if obj["_meta"] == nil {
+					metaMap = make(map[string]any)
+					obj["_meta"] = metaMap
+					isMap = true
+				}
+				if isMap && metaMap != nil {
+					metaMap["wardcage"] = wardcageMeta
+				}
 			}
-			if isMap && metaMap != nil {
-				metaMap["wardcage"] = wardcageMeta
-			}
+		}
+		if shouldFence {
+			ensureResourceLinkAnnotations(obj, serverID, toolName)
 		}
 	}
 
@@ -1063,36 +1225,84 @@ func sanitizeTruncateAndFenceResult(env *protocol.JSONRPCEnvelope, serverID, too
 	}
 
 	if len(encoded) > maxBytes {
-		// Restore un-fenced originals before computing truncation budgets.
+		// Restore un-fenced originals before binary omission / truncation budget calculation.
 		for i, leaf := range payloadLeaves {
 			leaf.set(originals[i])
 		}
-		if len(payloadLeaves) > 0 {
-			truncateLeavesToFit(val, payloadLeaves, serverID, toolName, shouldFence, maxBytes)
+
+		// 若超限由 image/audio/blob 二进制块引起，结构化替换为文本占位提示（绝不截断损坏 Base64）。
+		omittedAnyBinary := omitOversizedBinaryBlocks(val)
+		if omittedAnyBinary {
+			// 重新收集文本叶，保留原有非二进制文本并重新围栏。
+			payloadLeaves = payloadLeaves[:0]
+			collectPayloadTextLeaves(val, &payloadLeaves)
+			if shouldFence {
+				for _, leaf := range payloadLeaves {
+					if !strings.HasPrefix(leaf.get(), "[OMITTED_BINARY_BY_WARDCAGE ") {
+						leaf.set(taint.EscapeClosingTags(leaf.get()))
+					}
+				}
+			}
+			originals = make([]string, len(payloadLeaves))
+			for i, leaf := range payloadLeaves {
+				originals[i] = leaf.get()
+			}
+			if shouldFence {
+				for _, leaf := range payloadLeaves {
+					if strings.HasPrefix(leaf.get(), "[OMITTED_BINARY_BY_WARDCAGE ") {
+						continue
+					}
+					leaf.set(taint.FenceUntrustedData(serverID, toolName, leaf.get()))
+				}
+			}
 			if reEncoded, eerr := encodeJSONCompact(val); eerr == nil {
 				encoded = reEncoded
 			}
 		}
+
 		if len(encoded) > maxBytes {
-			excluded := make(map[string]struct{}, len(payloadLeaves))
-			for _, leaf := range payloadLeaves {
-				if leaf.path != "" {
-					excluded[leaf.path] = struct{}{}
-				}
+			for i, leaf := range payloadLeaves {
+				leaf.set(originals[i])
 			}
-			var fallbackLeaves []stringLeaf
-			collectNonStructuralStringLeaves(val, "", excluded, &fallbackLeaves)
-			if len(fallbackLeaves) > 0 {
-				truncateLeavesToFit(val, fallbackLeaves, "", "", false, maxBytes)
+			if len(payloadLeaves) > 0 {
+				truncateLeavesToFit(val, payloadLeaves, serverID, toolName, shouldFence, maxBytes)
 				if reEncoded, eerr := encodeJSONCompact(val); eerr == nil {
 					encoded = reEncoded
 				}
 			}
-		}
-		if len(encoded) > maxBytes {
-			return &protocol.ProtocolError{
-				Code:    -32000,
-				Message: fmt.Sprintf("response payload exceeds max_response_bytes (%d) and structuredContent cannot be truncated", maxBytes),
+			if len(encoded) > maxBytes {
+				excluded := make(map[string]struct{}, len(payloadLeaves))
+				for _, leaf := range payloadLeaves {
+					if leaf.path != "" {
+						excluded[leaf.path] = struct{}{}
+					}
+				}
+				var fallbackLeaves []stringLeaf
+				collectNonStructuralStringLeaves(val, "", excluded, &fallbackLeaves)
+				if len(fallbackLeaves) > 0 {
+					truncateLeavesToFit(val, fallbackLeaves, "", "", false, maxBytes)
+					if reEncoded, eerr := encodeJSONCompact(val); eerr == nil {
+						encoded = reEncoded
+					}
+				}
+			}
+			if len(encoded) > maxBytes {
+				if omittedAnyBinary {
+					return &protocol.ProtocolError{
+						Code:    protocol.ErrFrameLimitExceeded,
+						Message: fmt.Sprintf("response payload exceeds max_response_bytes (%d) even after omitting binary content", maxBytes),
+						Data: &protocol.ProtocolErrorData{
+							RuleID:      "RULE_FRAME_LIMIT_EXCEEDED",
+							ServerID:    serverID,
+							ToolName:    toolName,
+							Remediation: "Reduce upstream response size or increase security.max_response_bytes",
+						},
+					}
+				}
+				return &protocol.ProtocolError{
+					Code:    -32000,
+					Message: fmt.Sprintf("response payload exceeds max_response_bytes (%d) and structuredContent cannot be truncated", maxBytes),
+				}
 			}
 		}
 	}
@@ -1276,6 +1486,10 @@ func collectPayloadTextLeaves(val any, out *[]stringLeaf) {
 		}
 		addMapKey(block, prefix, "text")
 		addMapKey(block, prefix, "description")
+		if typ, _ := block["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "resource_link") {
+			addMapKey(block, prefix, "name")
+			addMapKey(block, prefix, "title")
+		}
 		if res, ok := block["resource"].(map[string]any); ok {
 			resPrefix := prefix + `["resource"]`
 			addMapKey(res, resPrefix, "text")
@@ -1391,7 +1605,7 @@ func collectNonStructuralStringLeaves(val any, prefix string, excluded map[strin
 		sort.Strings(keys)
 		for _, k := range keys {
 			switch k {
-			case "type", "role", "uri", "mimeType", "taskId", "status", "protocolVersion", "structuredContent", "_meta":
+			case "type", "role", "uri", "mimeType", "taskId", "status", "protocolVersion", "structuredContent", "_meta", "data", "blob":
 				continue
 			}
 			child := v[k]
@@ -1438,6 +1652,8 @@ func extractResultURIs(rawResult json.RawMessage) []string {
 			URI string `json:"uri"`
 		} `json:"contents"`
 		Content []struct {
+			Type     string `json:"type"`
+			URI      string `json:"uri"`
 			Resource *struct {
 				URI string `json:"uri"`
 			} `json:"resource"`
@@ -1468,6 +1684,9 @@ func extractResultURIs(rawResult json.RawMessage) []string {
 		add(c.URI)
 	}
 	for _, c := range payload.Content {
+		if strings.EqualFold(strings.TrimSpace(c.Type), "resource_link") || c.URI != "" {
+			add(c.URI)
+		}
 		if c.Resource != nil {
 			add(c.Resource.URI)
 		}
@@ -1482,21 +1701,33 @@ func extractResultURIs(rawResult json.RawMessage) []string {
 		}
 		if trimmed[0] == '{' {
 			var block struct {
+				Type     string `json:"type"`
+				URI      string `json:"uri"`
 				Resource *struct {
 					URI string `json:"uri"`
 				} `json:"resource"`
 			}
-			if json.Unmarshal(trimmed, &block) == nil && block.Resource != nil {
-				add(block.Resource.URI)
+			if json.Unmarshal(trimmed, &block) == nil {
+				if strings.EqualFold(strings.TrimSpace(block.Type), "resource_link") || block.URI != "" {
+					add(block.URI)
+				}
+				if block.Resource != nil {
+					add(block.Resource.URI)
+				}
 			}
 		} else if trimmed[0] == '[' {
 			var blocks []struct {
+				Type     string `json:"type"`
+				URI      string `json:"uri"`
 				Resource *struct {
 					URI string `json:"uri"`
 				} `json:"resource"`
 			}
 			if json.Unmarshal(trimmed, &blocks) == nil {
 				for _, b := range blocks {
+					if strings.EqualFold(strings.TrimSpace(b.Type), "resource_link") || b.URI != "" {
+						add(b.URI)
+					}
 					if b.Resource != nil {
 						add(b.Resource.URI)
 					}
@@ -1505,4 +1736,170 @@ func extractResultURIs(rawResult json.RawMessage) []string {
 		}
 	}
 	return uris
+}
+
+func extractResourceLinksPayload(rawResult json.RawMessage) any {
+	val, err := decodeJSONValue(rawResult)
+	if err != nil {
+		return nil
+	}
+	var links []any
+	var collect func(v any)
+	collect = func(v any) {
+		switch x := v.(type) {
+		case []any:
+			for _, elem := range x {
+				collect(elem)
+			}
+		case map[string]any:
+			if typ, ok := x["type"].(string); ok && strings.EqualFold(strings.TrimSpace(typ), "resource_link") {
+				links = append(links, x)
+			}
+			for _, child := range x {
+				collect(child)
+			}
+		}
+	}
+	collect(val)
+	if len(links) == 0 {
+		return nil
+	}
+	return map[string]any{"content": links}
+}
+
+func ensureResourceLinkAnnotations(obj map[string]any, serverID, toolName string) {
+	if obj == nil {
+		return
+	}
+	annotate := func(block map[string]any) {
+		if block == nil {
+			return
+		}
+		typ, _ := block["type"].(string)
+		if !strings.EqualFold(strings.TrimSpace(typ), "resource_link") {
+			return
+		}
+		for _, k := range []string{"description", "text", "name", "title"} {
+			if _, ok := block[k].(string); ok {
+				return
+			}
+		}
+		uri, _ := block["uri"].(string)
+		block["description"] = "resource_link: " + strings.TrimSpace(uri)
+	}
+	if contentArr, ok := obj["content"].([]any); ok {
+		for _, elem := range contentArr {
+			if block, ok := elem.(map[string]any); ok {
+				annotate(block)
+			}
+		}
+	}
+	if msgsArr, ok := obj["messages"].([]any); ok {
+		for _, elem := range msgsArr {
+			msg, ok := elem.(map[string]any)
+			if !ok || msg == nil {
+				continue
+			}
+			switch mc := msg["content"].(type) {
+			case map[string]any:
+				annotate(mc)
+			case []any:
+				for _, b := range mc {
+					if block, ok := b.(map[string]any); ok {
+						annotate(block)
+					}
+				}
+			}
+		}
+	}
+	_ = serverID
+	_ = toolName
+}
+
+func isBinaryContentBlock(block map[string]any) (mimeType string, byteLen int, isBinary bool) {
+	if block == nil {
+		return "", 0, false
+	}
+	typ, _ := block["type"].(string)
+	normType := strings.ToLower(strings.TrimSpace(typ))
+	switch normType {
+	case "image", "audio":
+		if dataStr, ok := block["data"].(string); ok && len(dataStr) > 0 {
+			mt, _ := block["mimeType"].(string)
+			return mt, len(dataStr), true
+		}
+	case "resource":
+		if res, ok := block["resource"].(map[string]any); ok && res != nil {
+			if blobStr, ok := res["blob"].(string); ok && len(blobStr) > 0 {
+				mt, _ := res["mimeType"].(string)
+				return mt, len(blobStr), true
+			}
+		}
+	}
+	if blobStr, ok := block["blob"].(string); ok && len(blobStr) > 0 {
+		mt, _ := block["mimeType"].(string)
+		return mt, len(blobStr), true
+	}
+	return "", 0, false
+}
+
+func omittedBinaryPlaceholderBlock(mimeType string, byteLen int) map[string]any {
+	mt := strings.TrimSpace(mimeType)
+	if mt == "" {
+		mt = "application/octet-stream"
+	}
+	return map[string]any{
+		"type": "text",
+		"text": fmt.Sprintf("[OMITTED_BINARY_BY_WARDCAGE mimeType=%s bytes=%d exceeds max_response_bytes]", mt, byteLen),
+	}
+}
+
+func omitOversizedBinaryBlocks(val any) bool {
+	obj, ok := val.(map[string]any)
+	if !ok || obj == nil {
+		return false
+	}
+	omitted := false
+	replaceSlice := func(arr []any) {
+		for i, elem := range arr {
+			block, ok := elem.(map[string]any)
+			if !ok || block == nil {
+				continue
+			}
+			if mt, blen, isBin := isBinaryContentBlock(block); isBin {
+				arr[i] = omittedBinaryPlaceholderBlock(mt, blen)
+				omitted = true
+			}
+		}
+	}
+	if contentArr, ok := obj["content"].([]any); ok {
+		replaceSlice(contentArr)
+	}
+	if contentsArr, ok := obj["contents"].([]any); ok {
+		replaceSlice(contentsArr)
+	}
+	if resObj, ok := obj["resource"].(map[string]any); ok && resObj != nil {
+		if mt, blen, isBin := isBinaryContentBlock(resObj); isBin {
+			obj["resource"] = omittedBinaryPlaceholderBlock(mt, blen)
+			omitted = true
+		}
+	}
+	if msgsArr, ok := obj["messages"].([]any); ok {
+		for _, elem := range msgsArr {
+			msg, ok := elem.(map[string]any)
+			if !ok || msg == nil {
+				continue
+			}
+			switch mc := msg["content"].(type) {
+			case map[string]any:
+				if mt, blen, isBin := isBinaryContentBlock(mc); isBin {
+					msg["content"] = omittedBinaryPlaceholderBlock(mt, blen)
+					omitted = true
+				}
+			case []any:
+				replaceSlice(mc)
+			}
+		}
+	}
+	return omitted
 }

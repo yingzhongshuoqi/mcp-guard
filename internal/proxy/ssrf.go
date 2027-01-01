@@ -98,7 +98,16 @@ func IsBlockedNetIP(ip net.IP) bool {
 // blocks localhost, literal IPv4/IPv6, reserved CIDRs (CGNAT/NAT64/Benchmarking),
 // and inet_aton-style non-canonical IPv4 literals before dialing when allowPrivate is false.
 func ValidateUpstreamURL(rawURL string, allowPrivate bool) (*url.URL, error) {
-	u, err := protocol.ValidateSSRFURLStatic(rawURL, allowPrivate)
+	return ValidateUpstreamURLWithOptions(rawURL, protocol.SSRFOptions{AllowPrivate: allowPrivate})
+}
+
+// ValidateUpstreamURLWithOptions validates upstream URL under fine-grained SSRFOptions
+// (AllowPrivate, AllowedCIDRs, AllowedHosts) while protecting cloud metadata endpoints.
+func ValidateUpstreamURLWithOptions(rawURL string, opts protocol.SSRFOptions) (*url.URL, error) {
+	if err := protocol.ValidateSSRFURLStaticWithOptions(rawURL, opts); err != nil {
+		return nil, wrapProtocolSSRFError(rawURL, err)
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, wrapProtocolSSRFError(rawURL, err)
 	}
@@ -108,11 +117,51 @@ func ValidateUpstreamURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 // ValidateToolArgURL validates a tool argument URL against SSRF rules including
 // reserved CIDRs and DNS resolution when allowPrivate is false.
 func ValidateToolArgURL(ctx context.Context, rawURL string, allowPrivate bool) error {
-	_, err := protocol.ValidateSSRFURL(ctx, rawURL, allowPrivate)
+	return ValidateToolArgURLWithOptions(ctx, rawURL, protocol.SSRFOptions{AllowPrivate: allowPrivate})
+}
+
+// ValidateToolArgURLWithOptions validates a tool argument URL against fine-grained SSRFOptions.
+func ValidateToolArgURLWithOptions(ctx context.Context, rawURL string, opts protocol.SSRFOptions) error {
+	_, err := protocol.ValidateSSRFURLWithOptions(ctx, rawURL, opts)
 	if err != nil {
 		return wrapProtocolSSRFError(rawURL, err)
 	}
 	return nil
+}
+
+// SSRFOptionsFromServer converts ServerConfig upstream SSRF settings into protocol.SSRFOptions.
+func SSRFOptionsFromServer(allowPrivate bool, rawCIDRs, rawHosts []string) (protocol.SSRFOptions, error) {
+	opts := protocol.SSRFOptions{
+		AllowPrivate: allowPrivate,
+	}
+	if len(rawCIDRs) > 0 {
+		prefixes := make([]netip.Prefix, 0, len(rawCIDRs))
+		for _, raw := range rawCIDRs {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			p, err := netip.ParsePrefix(trimmed)
+			if err != nil {
+				return protocol.SSRFOptions{}, &SSRFBlockedError{
+					Target: trimmed,
+					Reason: fmt.Sprintf("invalid allowed_upstream_cidrs prefix %q: %v", trimmed, err),
+				}
+			}
+			prefixes = append(prefixes, p)
+		}
+		opts.AllowedCIDRs = prefixes
+	}
+	if len(rawHosts) > 0 {
+		hosts := make([]string, 0, len(rawHosts))
+		for _, raw := range rawHosts {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				hosts = append(hosts, trimmed)
+			}
+		}
+		opts.AllowedHosts = hosts
+	}
+	return opts, nil
 }
 
 const (
@@ -123,9 +172,15 @@ const (
 // SSRFClientOptions configures anti-SSRF HTTP client construction.
 type SSRFClientOptions struct {
 	AllowPrivate                    bool
+	AllowedCIDRs                    []netip.Prefix
+	AllowedHosts                    []string
 	AllowRedirects                  bool
 	MaxRedirects                    int
 	Timeout                         time.Duration
+	DialTimeout                     time.Duration
+	TLSHandshakeTimeout             time.Duration
+	ResponseHeaderTimeout           time.Duration
+	DisableClientTimeout            bool
 	Resolver                        protocol.HostResolver
 	StripHeadersOnCrossHostRedirect []string
 }
@@ -147,43 +202,153 @@ func NewSSRFHTTPClientWithOptions(opts SSRFClientOptions) *http.Client {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-
-	dialer := &net.Dialer{
-		Timeout:   timeout,
-		KeepAlive: 30 * time.Second,
+	dialTimeout := opts.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = timeout
 	}
-	if !opts.AllowPrivate {
-		dialer.Control = func(network, address string, c syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				host = address
+	tlsTimeout := opts.TLSHandshakeTimeout
+	if tlsTimeout <= 0 {
+		tlsTimeout = timeout
+	}
+	respHeaderTimeout := opts.ResponseHeaderTimeout
+	if respHeaderTimeout <= 0 {
+		respHeaderTimeout = timeout
+	}
+	clientTimeout := timeout
+	if opts.DisableClientTimeout {
+		clientTimeout = 0
+	}
+
+	ssrfOpts := protocol.SSRFOptions{
+		AllowPrivate: opts.AllowPrivate,
+		AllowedCIDRs: append([]netip.Prefix(nil), opts.AllowedCIDRs...),
+		AllowedHosts: append([]string(nil), opts.AllowedHosts...),
+	}
+
+	isAllowedHostName := func(host string) bool {
+		norm := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+		if norm == "" || len(ssrfOpts.AllowedHosts) == 0 {
+			return false
+		}
+		for _, h := range ssrfOpts.AllowedHosts {
+			allowed := strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
+			if allowed != "" && !strings.Contains(allowed, "*") && allowed == norm {
+				return true
 			}
-			ip, err := netip.ParseAddr(host)
-			if err != nil {
-				return &SSRFBlockedError{
-					Target: address,
-					Reason: "invalid resolved target IP",
+		}
+		return false
+	}
+
+	newDialer := func(effectiveOpts protocol.SSRFOptions) *net.Dialer {
+		return &net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: 30 * time.Second,
+			Control: func(network, address string, c syscall.RawConn) error {
+				host, _, err := net.SplitHostPort(address)
+				if err != nil {
+					host = address
 				}
-			}
-			if IsBlockedAddr(ip) {
-				return &SSRFBlockedError{
-					Target: address,
-					Reason: fmt.Sprintf("resolved ip %s is in a blocked range", ip.Unmap()),
+				ip, err := netip.ParseAddr(host)
+				if err != nil {
+					return &SSRFBlockedError{
+						Target: address,
+						Reason: "invalid resolved target IP",
+					}
 				}
-			}
-			return nil
+				if protocol.IsBlockedSSRFIPWithOptions(ip, effectiveOpts) {
+					return &SSRFBlockedError{
+						Target: address,
+						Reason: fmt.Sprintf("resolved ip %s is in a blocked range", ip.Unmap()),
+					}
+				}
+				return nil
+			},
 		}
 	}
 
+	baseDialer := newDialer(ssrfOpts)
+	dialContextFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return baseDialer.DialContext(ctx, network, addr)
+		}
+		cleanHost := strings.TrimRight(strings.TrimSpace(host), ".")
+		effectiveOpts := ssrfOpts
+		if isAllowedHostName(cleanHost) {
+			effectiveOpts.AllowPrivate = true
+		}
+		dialer := baseDialer
+		if effectiveOpts.AllowPrivate != ssrfOpts.AllowPrivate {
+			dialer = newDialer(effectiveOpts)
+		}
+
+		// 若配置了自定义 Resolver 或命中了 AllowedHosts，先完成解析与 SSRF 校验并直连已验证 IP（防 DNS 重绑定与元数据绕过）。
+		ipHost := cleanHost
+		if pct := strings.IndexByte(ipHost, '%'); pct >= 0 {
+			ipHost = ipHost[:pct]
+		}
+		if ip, parseErr := netip.ParseAddr(ipHost); parseErr == nil {
+			if protocol.IsBlockedSSRFIPWithOptions(ip, effectiveOpts) {
+				return nil, &SSRFBlockedError{
+					Target: addr,
+					Reason: fmt.Sprintf("resolved ip %s is in a blocked range", ip.Unmap()),
+				}
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+
+		if opts.Resolver != nil || isAllowedHostName(cleanHost) {
+			res := opts.Resolver
+			if res == nil {
+				res = net.DefaultResolver
+			}
+			addrs, lerr := res.LookupNetIP(ctx, "ip", cleanHost)
+			if lerr != nil {
+				return nil, &SSRFBlockedError{
+					Target: addr,
+					Reason: fmt.Sprintf("dns lookup failed for %q: %v", cleanHost, lerr),
+				}
+			}
+			if len(addrs) == 0 {
+				return nil, &SSRFBlockedError{
+					Target: addr,
+					Reason: fmt.Sprintf("dns lookup returned no addresses for %q", cleanHost),
+				}
+			}
+			var lastErr error
+			for _, a := range addrs {
+				if protocol.IsBlockedSSRFIPWithOptions(a, effectiveOpts) {
+					return nil, &SSRFBlockedError{
+						Target: addr,
+						Reason: fmt.Sprintf("host %q resolved to blocked ip %s", cleanHost, a.Unmap()),
+					}
+				}
+			}
+			for _, a := range addrs {
+				target := net.JoinHostPort(a.Unmap().String(), port)
+				conn, derr := dialer.DialContext(ctx, network, target)
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+		}
+
+		return dialer.DialContext(ctx, network, addr)
+	}
+
 	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
+		DialContext:           dialContextFn,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   128,
 		MaxConnsPerHost:       0,
 		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   timeout,
-		ResponseHeaderTimeout: timeout,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ResponseHeaderTimeout: respHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
@@ -212,13 +377,13 @@ func NewSSRFHTTPClientWithOptions(opts SSRFClientOptions) *http.Client {
 
 	return &http.Client{
 		Transport: transport,
-		Timeout:   timeout,
+		Timeout:   clientTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if opts.AllowPrivate {
 				if len(via) >= 10 {
 					return errors.New("stopped after 10 redirects")
 				}
-				if _, err := ValidateUpstreamURL(req.URL.String(), true); err != nil {
+				if _, err := ValidateUpstreamURLWithOptions(req.URL.String(), ssrfOpts); err != nil {
 					return err
 				}
 				stripCrossHostHeaders(req, via)
@@ -253,7 +418,7 @@ func NewSSRFHTTPClientWithOptions(opts SSRFClientOptions) *http.Client {
 				}
 			}
 
-			if _, err := protocol.ValidateSSRFURL(req.Context(), req.URL.String(), false, opts.Resolver); err != nil {
+			if _, err := protocol.ValidateSSRFURLWithOptions(req.Context(), req.URL.String(), ssrfOpts, opts.Resolver); err != nil {
 				return wrapProtocolSSRFError(req.URL.String(), err)
 			}
 			stripCrossHostHeaders(req, via)

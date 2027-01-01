@@ -1389,7 +1389,11 @@ func (f *fakeIPCServer) waitSubscribed(t *testing.T, timeout time.Duration) {
 }
 
 func (f *fakeIPCServer) sendKill(reason string) {
-	ev, _ := json.Marshal(ipc.Event{Type: ipc.EventTypeEvent, Event: ipc.EventKill, Reason: reason})
+	f.sendEvent(ipc.Event{Type: ipc.EventTypeEvent, Event: ipc.EventKill, Reason: reason})
+}
+
+func (f *fakeIPCServer) sendEvent(event ipc.Event) {
+	ev, _ := json.Marshal(event)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.closed {
@@ -3158,8 +3162,24 @@ func TestSSRF_NewReservedCIDRsAndValidateToolArgURL(t *testing.T) {
 	if err := ValidateToolArgURL(context.Background(), "https://93.184.216.34/docs", false); err != nil {
 		t.Fatalf("expected public IP URL allowed by ValidateToolArgURL, got %v", err)
 	}
-	if err := ValidateToolArgURL(context.Background(), "http://100.100.100.200/latest/meta-data/", true); err != nil {
-		t.Fatalf("expected allowPrivate=true to permit private/CGNAT URL, got %v", err)
+	if err := ValidateToolArgURL(context.Background(), "http://100.64.1.2/internal", true); err != nil {
+		t.Fatalf("expected allowPrivate=true to permit non-metadata private/CGNAT URL, got %v", err)
+	}
+	// 即使 allowPrivate=true，云元数据地址默认仍需拦截，仅在显式允许对应 CIDR 时放行。
+	for _, metaURL := range []string{
+		"http://100.100.100.200/latest/meta-data/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+	} {
+		if err := ValidateToolArgURL(context.Background(), metaURL, true); !IsSSRFError(err) {
+			t.Fatalf("expected cloud metadata URL %q blocked even with allowPrivate=true, got %v", metaURL, err)
+		}
+	}
+	if err := ValidateToolArgURLWithOptions(context.Background(), "http://100.100.100.200/latest/meta-data/", protocol.SSRFOptions{
+		AllowPrivate: true,
+		AllowedCIDRs: []netip.Prefix{netip.MustParsePrefix("100.100.100.200/32")},
+	}); err != nil {
+		t.Fatalf("expected explicit AllowedCIDRs to permit exact metadata prefix, got %v", err)
 	}
 }
 

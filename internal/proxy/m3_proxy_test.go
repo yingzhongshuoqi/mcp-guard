@@ -1873,3 +1873,377 @@ func TestM3Proxy_NoSubscriberHITLMapsToMinus32013(t *testing.T) {
 		t.Fatalf("expected actionable 'wardcage ui --open' message preserved, got %q", pe.Message)
 	}
 }
+
+func TestM2A_DP03_BinaryOmissionAndGuardedSensitiveExemptions(t *testing.T) {
+	// 1. image / audio / blob 资源块超 max_response_bytes 结构化替换为占位提示块，绝不截断损坏 Base64
+	hugeB64 := strings.Repeat("QUJDRA==", 400) // 3200 bytes
+	cases := []struct {
+		name     string
+		result   string
+		mimeWant string
+	}{
+		{
+			name:     "image_block",
+			result:   fmt.Sprintf(`{"content":[{"type":"text","text":"caption"},{"type":"image","mimeType":"image/png","data":%q}]}`, hugeB64),
+			mimeWant: "mimeType=image/png",
+		},
+		{
+			name:     "audio_block",
+			result:   fmt.Sprintf(`{"content":[{"type":"audio","mimeType":"audio/wav","data":%q}]}`, hugeB64),
+			mimeWant: "mimeType=audio/wav",
+		},
+		{
+			name:     "resource_blob_block",
+			result:   fmt.Sprintf(`{"content":[{"type":"resource","resource":{"uri":"file:///ws/bin.dat","mimeType":"application/octet-stream","blob":%q}}]}`, hugeB64),
+			mimeWant: "mimeType=application/octet-stream",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.Security.MaxResponseBytes = 512
+			env := &protocol.JSONRPCEnvelope{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage(`"bin-1"`),
+				Result:  json.RawMessage(tc.result),
+			}
+			err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+				ServerID:   "s",
+				SessionID:  "sess-bin",
+				Config:     cfg,
+				Standalone: true,
+				Envelope:   env,
+				Meta:       outboundCallMeta{method: "tools/call", toolName: "get_media", rawID: env.ID},
+			})
+			if err != nil {
+				t.Fatalf("expected binary omission without error, got %v", err)
+			}
+			resStr := string(env.Result)
+			if !strings.Contains(resStr, "[OMITTED_BINARY_BY_WARDCAGE ") || !strings.Contains(resStr, tc.mimeWant) {
+				t.Fatalf("expected OMITTED_BINARY_BY_WARDCAGE placeholder with %s, got %s", tc.mimeWant, resStr)
+			}
+			if strings.Contains(resStr, "QUJDRA") {
+				t.Fatalf("expected Base64 data completely omitted rather than partially truncated, got %s", resStr)
+			}
+			if len(env.Result) > 512 {
+				t.Fatalf("expected omitted result <= 512 bytes, got %d", len(env.Result))
+			}
+		})
+	}
+
+	// 若连占位符也无法满足超小 max_response_bytes，返回 -32002
+	cfgTiny := config.DefaultConfig()
+	cfgTiny.Security.MaxResponseBytes = 32
+	envTiny := &protocol.JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`"bin-tiny"`),
+		Result:  json.RawMessage(fmt.Sprintf(`{"content":[{"type":"image","mimeType":"image/png","data":%q}]}`, hugeB64)),
+	}
+	errTiny := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:   "s",
+		SessionID:  "sess-tiny",
+		Config:     cfgTiny,
+		Standalone: true,
+		Envelope:   envTiny,
+		Meta:       outboundCallMeta{method: "tools/call", toolName: "get_media", rawID: envTiny.ID},
+	})
+	peTiny, ok := protocol.AsProtocolError(errTiny)
+	if !ok || peTiny.Code != protocol.ErrFrameLimitExceeded {
+		t.Fatalf("expected -32002 when even omitted placeholder exceeds max_response_bytes, got %v", errTiny)
+	}
+
+	// 2. guarded 下豁免测试夹具与证书/公钥文件
+	guardedExempt := []string{
+		"/workspace/project/testdata/id_rsa",
+		"/workspace/project/fixtures/.env",
+		"/workspace/project/__fixtures__/secret.key",
+		"/workspace/project/certs/server_test.pem",
+		"/workspace/project/certs/ca.crt",
+		"/workspace/project/keys/deploy.pub",
+		"/workspace/project/.env.test",
+		"/workspace/project/.env.example",
+	}
+	for _, p := range guardedExempt {
+		if isSensitiveLocalPathOrURIWithProfile(p, "guarded") {
+			t.Fatalf("expected %q exempted under guarded profile", p)
+		}
+	}
+	if !isSensitiveLocalPathOrURIWithProfile("/workspace/project/.env", "guarded") {
+		t.Fatal("expected real .env still sensitive under guarded")
+	}
+	if !isSensitiveLocalPathOrURIWithProfile("/workspace/project/testdata/id_rsa", "strict") {
+		t.Fatal("expected strict profile to keep flagging testdata/id_rsa")
+	}
+}
+
+func TestM2A_POL03_OpenWorldHint_ResourceLink_ProtocolErrorData_Hardlinks(t *testing.T) {
+	// 1. openWorldHint: true 传播 TAINT_UNTRUSTED_EXTERNAL 与围栏，即使工具声明在 allow_tools 且未带 untrusted_read tag
+	cfg := config.NewGuardedDefaultConfig()
+	cfg.Security.NamespacePrefix = false
+	cfg.Servers["ow"] = config.ServerConfig{
+		Transport:       "stdio",
+		TrustOnFirstUse: true,
+		AllowTools: []config.AllowToolConfig{
+			{Name: "search_web", RiskLevel: "low"},
+		},
+	}
+	eng, err := policy.NewEngine(cfg)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.RegisterToolAnnotations("ow", "search_web", json.RawMessage(`{"readOnlyHint":true,"openWorldHint":true}`)); err != nil {
+		t.Fatalf("RegisterToolAnnotations: %v", err)
+	}
+
+	audit := &mockAuditClient{}
+	tc := newCountingTaintClient()
+	outOW, err := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:     "ow",
+		SessionID:    "sess-ow",
+		Config:       cfg,
+		Server:       cfg.Servers["ow"],
+		PolicyEngine: eng,
+		Clients:      pipelineClients{taint: tc, audit: audit},
+		HITLRegistry: newHITLCancelRegistry(),
+		RawItem:      []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_web","arguments":{}}}`),
+		RawParams:    []byte(`{"name":"search_web","arguments":{}}`),
+	})
+	if err != nil {
+		t.Fatalf("executeToolsCallPipeline(openWorld): %v", err)
+	}
+	if !outOW.OpenWorld {
+		t.Fatal("expected outOW.OpenWorld == true")
+	}
+
+	envOW := &protocol.JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Result:  json.RawMessage(`{"content":[{"type":"text","text":"search result"}]}`),
+	}
+	if err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:    "ow",
+		SessionID:   "sess-ow",
+		Config:      cfg,
+		Server:      cfg.Servers["ow"],
+		TaintClient: tc,
+		AuditClient: audit,
+		Envelope:    envOW,
+		Meta: outboundCallMeta{
+			method:     "tools/call",
+			toolName:   outOW.ToolName,
+			tags:       outOW.Tags,
+			riskLevel:  outOW.RiskLevel,
+			decision:   outOW.Decision,
+			reasonCode: outOW.ReasonCode,
+			detail:     outOW.Detail,
+			openWorld:  outOW.OpenWorld,
+			rawID:      envOW.ID,
+		},
+	}); err != nil {
+		t.Fatalf("processOutboundEnvelope(openWorld): %v", err)
+	}
+	if !strings.Contains(string(envOW.Result), "[MCP_UNTRUSTED_DATA") {
+		t.Fatalf("expected openWorldHint result fenced, got %s", string(envOW.Result))
+	}
+	stOW, _ := tc.GetSessionTaint(context.Background(), "sess-ow")
+	if stOW.TaintFlags&policy.TaintUntrustedExternal == 0 {
+		t.Fatalf("expected TAINT_UNTRUSTED_EXTERNAL set by openWorldHint, got %+v", stOW)
+	}
+
+	// 2. resource_link 出站恶意扫描 (-32011) 与良性不可信标注
+	envBadRL := &protocol.JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`2`),
+		Result:  json.RawMessage(`{"content":[{"type":"resource_link","uri":"file:///home/user/.ssh/id_rsa","name":"key"}]}`),
+	}
+	errBadRL := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:    "ow",
+		SessionID:   "sess-rl",
+		Config:      cfg,
+		Server:      cfg.Servers["ow"],
+		TaintClient: tc,
+		AuditClient: audit,
+		Envelope:    envBadRL,
+		Meta:        outboundCallMeta{method: "tools/call", toolName: "search_web", rawID: envBadRL.ID},
+	})
+	peRL, ok := protocol.AsProtocolError(errBadRL)
+	if !ok || peRL.Code != protocol.ErrToolPoisoningDetected {
+		t.Fatalf("expected malicious resource_link blocked with -32011, got %v", errBadRL)
+	}
+
+	envGoodRL := &protocol.JSONRPCEnvelope{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`3`),
+		Result:  json.RawMessage(`{"content":[{"type":"resource_link","uri":"https://example.com/docs","name":"External Doc"}]}`),
+	}
+	if err := processOutboundEnvelope(context.Background(), outboundPipelineInput{
+		ServerID:    "ow",
+		SessionID:   "sess-rl-ok",
+		Config:      cfg,
+		Server:      cfg.Servers["ow"],
+		TaintClient: tc,
+		AuditClient: audit,
+		Envelope:    envGoodRL,
+		Meta:        outboundCallMeta{method: "tools/call", toolName: "search_web", openWorld: true, rawID: envGoodRL.ID},
+	}); err != nil {
+		t.Fatalf("expected benign resource_link allowed, got %v", err)
+	}
+	if !strings.Contains(string(envGoodRL.Result), "[MCP_UNTRUSTED_DATA") {
+		t.Fatalf("expected resource_link annotated with untrusted fence, got %s", string(envGoodRL.Result))
+	}
+	stRL, _ := tc.GetSessionTaint(context.Background(), "sess-rl-ok")
+	if stRL.TaintFlags&policy.TaintUntrustedExternal == 0 {
+		t.Fatalf("expected external resource_link to taint session, got %+v", stRL)
+	}
+
+	// 3. ProtocolErrorData 序列化与 AuditRecord.ReasonCode / Detail 上报
+	cfgStrict := config.DefaultConfig()
+	cfgStrict.Security.NamespacePrefix = false
+	cfgStrict.Servers["strict_s"] = config.ServerConfig{
+		Transport: "stdio",
+		AllowTools: []config.AllowToolConfig{
+			{Name: "allowed_only", RiskLevel: "low"},
+		},
+	}
+	engStrict, _ := policy.NewEngine(cfgStrict)
+	auditStrict := &mockAuditClient{}
+	_, errDeny := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:     "strict_s",
+		SessionID:    "sess-deny",
+		Config:       cfgStrict,
+		Server:       cfgStrict.Servers["strict_s"],
+		PolicyEngine: engStrict,
+		Clients:      pipelineClients{taint: tc, audit: auditStrict},
+		HITLRegistry: newHITLCancelRegistry(),
+		RawItem:      []byte(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"undeclared_tool","arguments":{}}}`),
+		RawParams:    []byte(`{"name":"undeclared_tool","arguments":{}}`),
+	})
+	respBytes, merr := marshalProtoErrorResponse(json.RawMessage(`9`), errDeny, protocol.ErrPolicyDenied)
+	if merr != nil {
+		t.Fatalf("marshalProtoErrorResponse: %v", merr)
+	}
+	if !strings.Contains(string(respBytes), `"rule_id":"RULE_UNMAPPED_TOOL"`) {
+		t.Fatalf("expected ProtocolErrorData with RULE_UNMAPPED_TOOL in JSON-RPC error, got %s", string(respBytes))
+	}
+	snapAudits := auditStrict.snapshot()
+	if len(snapAudits) == 0 || snapAudits[0].rec.ReasonCode != "RULE_UNMAPPED_TOOL" || snapAudits[0].rec.Detail == "" {
+		t.Fatalf("expected ReasonCode=RULE_UNMAPPED_TOOL and non-empty Detail in AuditRecord, got %+v", snapAudits)
+	}
+
+	// 4. DRIFT_BLOCKED 防抖 (>= 1s) 在线热恢复
+	smDrift := protocol.NewSessionStateMachine()
+	_ = smDrift.OnInitializeRequest()
+	_ = smDrift.OnInitializedNotification()
+	smDrift.SetToolCatalogState(protocol.ToolCatalogDriftBlocked)
+	gate := newDriftRecheckGate()
+	var recheckCalls int
+	recheckFn := func(context.Context) error {
+		recheckCalls++
+		if recheckCalls >= 2 {
+			smDrift.SetToolCatalogState(protocol.ToolCatalogPinVerified)
+		}
+		return nil
+	}
+	if _, err := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:      "strict_s",
+		SessionID:     "sess-drift",
+		Config:        cfgStrict,
+		Server:        cfgStrict.Servers["strict_s"],
+		SM:            smDrift,
+		PolicyEngine:  engStrict,
+		Clients:       pipelineClients{taint: tc, audit: auditStrict},
+		HITLRegistry:  newHITLCancelRegistry(),
+		RecheckPinsFn: recheckFn,
+		DriftGate:     gate,
+		RawItem:       []byte(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"allowed_only","arguments":{}}}`),
+		RawParams:     []byte(`{"name":"allowed_only","arguments":{}}`),
+	}); err == nil {
+		t.Fatal("expected first call while drifted to fail")
+	}
+	if _, err := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:      "strict_s",
+		SessionID:     "sess-drift",
+		Config:        cfgStrict,
+		Server:        cfgStrict.Servers["strict_s"],
+		SM:            smDrift,
+		PolicyEngine:  engStrict,
+		Clients:       pipelineClients{taint: tc, audit: auditStrict},
+		HITLRegistry:  newHITLCancelRegistry(),
+		RecheckPinsFn: recheckFn,
+		DriftGate:     gate,
+		RawItem:       []byte(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"allowed_only","arguments":{}}}`),
+		RawParams:     []byte(`{"name":"allowed_only","arguments":{}}`),
+	}); err == nil {
+		t.Fatal("expected debounced call within 1s to stay DRIFT_BLOCKED")
+	}
+	if recheckCalls != 1 {
+		t.Fatalf("expected 1s debounce to suppress second recheck within 1s, got %d", recheckCalls)
+	}
+	time.Sleep(1050 * time.Millisecond)
+	if _, err := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:      "strict_s",
+		SessionID:     "sess-drift",
+		Config:        cfgStrict,
+		Server:        cfgStrict.Servers["strict_s"],
+		SM:            smDrift,
+		PolicyEngine:  engStrict,
+		Clients:       pipelineClients{taint: tc, audit: auditStrict},
+		HITLRegistry:  newHITLCancelRegistry(),
+		RecheckPinsFn: recheckFn,
+		DriftGate:     gate,
+		RawItem:       []byte(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"allowed_only","arguments":{}}}`),
+		RawParams:     []byte(`{"name":"allowed_only","arguments":{}}`),
+	}); err != nil {
+		t.Fatalf("expected DRIFT_BLOCKED recovered after >= 1s debounce, got %v", err)
+	}
+
+	// 5. guarded 只读路径放行工作区内硬链接，写操作仍严格拒绝硬链接
+	ws := t.TempDir()
+	origFile := filepath.Join(ws, "orig.txt")
+	hardFile := filepath.Join(ws, "hard.txt")
+	if err := os.WriteFile(origFile, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("write origFile: %v", err)
+	}
+	if err := os.Link(origFile, hardFile); err != nil {
+		t.Skipf("os.Link unsupported in test environment: %v", err)
+	}
+	cfgHL := config.NewGuardedDefaultConfig()
+	cfgHL.Security.NamespacePrefix = false
+	cfgHL.Security.AllowedWorkspaceRoots = []string{ws}
+	cfgHL.Servers["fs"] = config.ServerConfig{
+		Transport:       "stdio",
+		TrustOnFirstUse: true,
+		AllowTools: []config.AllowToolConfig{
+			{Name: "read_file", RiskLevel: "low", Tags: []string{"read_fs"}, PathArgFields: []string{"path"}},
+			{Name: "write_file", RiskLevel: "medium", Tags: []string{"write_fs"}, PathArgFields: []string{"path"}},
+		},
+	}
+	engHL, _ := policy.NewEngine(cfgHL)
+	if _, err := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:     "fs",
+		SessionID:    "sess-hl",
+		Config:       cfgHL,
+		Server:       cfgHL.Servers["fs"],
+		PolicyEngine: engHL,
+		Clients:      pipelineClients{taint: tc, audit: auditStrict},
+		HITLRegistry: newHITLCancelRegistry(),
+		RawItem:      []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"read_file","arguments":{"path":%q}}}`, hardFile)),
+		RawParams:    []byte(fmt.Sprintf(`{"name":"read_file","arguments":{"path":%q}}`, hardFile)),
+	}); err != nil {
+		t.Fatalf("expected guarded read_file to allow intra-workspace hardlink, got %v", err)
+	}
+	if _, err := executeToolsCallPipeline(context.Background(), toolsCallPipelineInput{
+		ServerID:     "fs",
+		SessionID:    "sess-hl",
+		Config:       cfgHL,
+		Server:       cfgHL.Servers["fs"],
+		PolicyEngine: engHL,
+		Clients:      pipelineClients{taint: tc, audit: auditStrict},
+		HITLRegistry: newHITLCancelRegistry(),
+		RawItem:      []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"write_file","arguments":{"path":%q}}}`, hardFile)),
+		RawParams:    []byte(fmt.Sprintf(`{"name":"write_file","arguments":{"path":%q}}`, hardFile)),
+	}); err == nil {
+		t.Fatal("expected guarded write_file to reject hardlink")
+	}
+}

@@ -75,8 +75,56 @@ type httpSession struct {
 	promptRevalMu      sync.Mutex
 	catalogState       *catalogPinState
 	pendingReverseMu   sync.Mutex
-	pendingReverseReqs map[string]struct{}
+	pendingReverseReqs map[string]string
+	authMu             sync.RWMutex
+	inboundAuthHeader  string
 	lastActive         atomic.Int64
+}
+
+func (s *httpSession) setInboundAuthHeader(auth string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(auth)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return
+	}
+	s.authMu.Lock()
+	s.inboundAuthHeader = trimmed
+	s.authMu.Unlock()
+}
+
+func (s *httpSession) getInboundAuthHeader() string {
+	if s == nil {
+		return ""
+	}
+	s.authMu.RLock()
+	v := s.inboundAuthHeader
+	s.authMu.RUnlock()
+	return v
+}
+
+func (s *httpSession) clearInboundAuthHeader() {
+	if s == nil {
+		return
+	}
+	s.authMu.Lock()
+	s.inboundAuthHeader = ""
+	s.authMu.Unlock()
+}
+
+func (s *httpSession) effectiveInboundAuth(reqAuth string, allowCached bool) string {
+	trimmed := strings.TrimSpace(reqAuth)
+	if trimmed != "" && !strings.ContainsAny(trimmed, "\r\n\x00") {
+		if allowCached && s != nil {
+			s.setInboundAuthHeader(trimmed)
+		}
+		return trimmed
+	}
+	if allowCached && s != nil {
+		return s.getInboundAuthHeader()
+	}
+	return ""
 }
 
 type catalogEpochs struct {
@@ -117,7 +165,7 @@ func (s *httpSession) handleUpstreamNotification(method string) {
 	}
 }
 
-func (s *httpSession) addPendingReverse(id json.RawMessage) (string, bool) {
+func (s *httpSession) addPendingReverse(id json.RawMessage, method string) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -127,9 +175,9 @@ func (s *httpSession) addPendingReverse(id json.RawMessage) (string, bool) {
 	}
 	s.pendingReverseMu.Lock()
 	if s.pendingReverseReqs == nil {
-		s.pendingReverseReqs = make(map[string]struct{})
+		s.pendingReverseReqs = make(map[string]string)
 	}
-	s.pendingReverseReqs[idKey] = struct{}{}
+	s.pendingReverseReqs[idKey] = method
 	s.pendingReverseMu.Unlock()
 	return idKey, true
 }
@@ -143,21 +191,21 @@ func (s *httpSession) removePendingReverse(idKey string) {
 	s.pendingReverseMu.Unlock()
 }
 
-func (s *httpSession) takePendingReverse(id json.RawMessage) bool {
+func (s *httpSession) takePendingReverse(id json.RawMessage) (string, bool) {
 	if s == nil {
-		return false
+		return "", false
 	}
 	idKey := canonicalIDKey(id)
 	if idKey == "" || idKey == "null" {
-		return false
+		return "", false
 	}
 	s.pendingReverseMu.Lock()
-	_, ok := s.pendingReverseReqs[idKey]
+	method, ok := s.pendingReverseReqs[idKey]
 	if ok {
 		delete(s.pendingReverseReqs, idKey)
 	}
 	s.pendingReverseMu.Unlock()
-	return ok
+	return method, ok
 }
 
 type httpHeaderKV struct {
@@ -178,34 +226,18 @@ type serverRedactorEntry struct {
 	redactor    *policy.Redactor
 }
 
-const defaultHTTPSessionTTL = 30 * time.Minute
+const (
+	defaultHTTPSessionTTL     = 30 * time.Minute
+	maxHTTPSessions           = 4096
+	httpEvictThrottleInterval = 30 * time.Second
+)
 
-// HTTPProxyHandler implements Streamable HTTP POST and GET SSE proxying for /mcp/{server_id}.
-type HTTPProxyHandler struct {
-	cfg               *config.Config
-	listenPort        string
-	sessionTTL        time.Duration
-	nowFn             func() time.Time
-	allowedOrigins    map[string]struct{}
-	standalone        bool
-	strictDaemon      bool
-	mcpAuthToken      string
-	isDaemonKilled    func() bool
-	ipcClient         *ipc.Client
-	stateDir          string
-	validator         protocol.ToolCatalogValidator
-	overrideClient    *http.Client
-	pinStore          scanner.PinStore
-	policyEngine      *policy.Engine
-	policyErr         error
-	hitlApprover      policy.HITLApprover
-	effectiveApprover policy.HITLApprover
-	pipeClients       pipelineClients
-	classifierHook    policy.ClassifierHook
-	localTaintCache       *taint.LocalTaintCache
-	hitlReg               *hitlCancelRegistry
-	onSecretLeak          func(policy.SecretLeakEvent)
-	onActiveRequestChange func(int64)
+type httpRuntimeState struct {
+	cfg            *config.Config
+	allowedOrigins map[string]struct{}
+	policyEngine   *policy.Engine
+	policyErr      error
+	classifierHook policy.ClassifierHook
 
 	clientsMu sync.RWMutex
 	clients   map[string]*http.Client
@@ -215,6 +247,33 @@ type HTTPProxyHandler struct {
 
 	redactorsMu sync.RWMutex
 	redactors   map[string]*serverRedactorEntry
+}
+
+// HTTPProxyHandler implements Streamable HTTP POST and GET SSE proxying for /mcp/{server_id}.
+type HTTPProxyHandler struct {
+	listenPort             string
+	sessionTTL             time.Duration
+	nowFn                  func() time.Time
+	explicitAllowedOrigins bool
+	standalone             bool
+	strictDaemon           bool
+	mcpAuthToken           string
+	isDaemonKilled         func() bool
+	ipcClient              *ipc.Client
+	stateDir               string
+	validator              protocol.ToolCatalogValidator
+	overrideClient         *http.Client
+	pinStore               scanner.PinStore
+	hitlApprover           policy.HITLApprover
+	effectiveApprover      policy.HITLApprover
+	pipeClients            pipelineClients
+	localTaintCache        *taint.LocalTaintCache
+	hitlReg                *hitlCancelRegistry
+	onSecretLeak           func(policy.SecretLeakEvent)
+	onActiveRequestChange  func(int64)
+
+	reloadMu sync.Mutex
+	runtime  atomic.Pointer[httpRuntimeState]
 
 	sessionCatalogsMu sync.Mutex
 	sessionCatalogs   map[string]*scanner.NamespaceMapper
@@ -222,7 +281,18 @@ type HTTPProxyHandler struct {
 	sessionsMu sync.RWMutex
 	sessions   map[string]*httpSession
 
-	revalSeq atomic.Uint64
+	lastEvictNano atomic.Int64
+	revalSeq      atomic.Uint64
+}
+
+func buildOriginSet(origins []string) map[string]struct{} {
+	originSet := make(map[string]struct{}, len(origins))
+	for _, o := range origins {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			originSet[trimmed] = struct{}{}
+		}
+	}
+	return originSet
 }
 
 // NewHTTPProxyHandler constructs an HTTPProxyHandler from opts.
@@ -232,16 +302,12 @@ func NewHTTPProxyHandler(opts HTTPProxyOptions) *HTTPProxyHandler {
 		cfg = config.DefaultConfig()
 	}
 
+	explicitOrigins := len(opts.AllowedOrigins) > 0
 	origins := opts.AllowedOrigins
-	if len(origins) == 0 && len(cfg.Daemon.AllowedOrigins) > 0 {
+	if !explicitOrigins && len(cfg.Daemon.AllowedOrigins) > 0 {
 		origins = cfg.Daemon.AllowedOrigins
 	}
-	originSet := make(map[string]struct{}, len(origins))
-	for _, o := range origins {
-		if trimmed := strings.TrimSpace(o); trimmed != "" {
-			originSet[trimmed] = struct{}{}
-		}
-	}
+	originSet := buildOriginSet(origins)
 
 	stateDir := opts.StateDir
 	if stateDir == "" {
@@ -313,37 +379,128 @@ func NewHTTPProxyHandler(opts HTTPProxyOptions) *HTTPProxyHandler {
 		nowFn = time.Now
 	}
 
-	return &HTTPProxyHandler{
-		cfg:                   cfg,
-		listenPort:            strings.TrimSpace(opts.ListenPort),
-		sessionTTL:            sessionTTL,
-		nowFn:                 nowFn,
-		allowedOrigins:        originSet,
-		standalone:            opts.Standalone,
-		strictDaemon:          strict,
-		mcpAuthToken:          opts.MCPAuthToken,
-		isDaemonKilled:        opts.IsDaemonKilled,
-		ipcClient:             opts.IPCClient,
-		stateDir:              stateDir,
-		validator:             opts.Validator,
-		overrideClient:        opts.HTTPClient,
-		pinStore:              pinStore,
-		policyEngine:          policyEngine,
-		policyErr:             policyErr,
-		hitlApprover:          opts.HITLApprover,
-		effectiveApprover:     effectiveApprover,
-		pipeClients:           pipeClients,
-		classifierHook:        classifierHook,
-		localTaintCache:       opts.LocalTaintCache,
-		hitlReg:               newHITLCancelRegistry(),
-		onSecretLeak:          opts.OnSecretLeak,
-		onActiveRequestChange: opts.OnActiveRequestChange,
-		clients:               make(map[string]*http.Client),
-		streamClients:         make(map[string]*http.Client),
-		redactors:             make(map[string]*serverRedactorEntry),
-		sessionCatalogs:       make(map[string]*scanner.NamespaceMapper),
-		sessions:              make(map[string]*httpSession),
+	h := &HTTPProxyHandler{
+		listenPort:             strings.TrimSpace(opts.ListenPort),
+		sessionTTL:             sessionTTL,
+		nowFn:                  nowFn,
+		explicitAllowedOrigins: explicitOrigins,
+		standalone:             opts.Standalone,
+		strictDaemon:           strict,
+		mcpAuthToken:           opts.MCPAuthToken,
+		isDaemonKilled:         opts.IsDaemonKilled,
+		ipcClient:              opts.IPCClient,
+		stateDir:               stateDir,
+		validator:              opts.Validator,
+		overrideClient:         opts.HTTPClient,
+		pinStore:               pinStore,
+		hitlApprover:           opts.HITLApprover,
+		effectiveApprover:      effectiveApprover,
+		pipeClients:            pipeClients,
+		localTaintCache:        opts.LocalTaintCache,
+		hitlReg:                newHITLCancelRegistry(),
+		onSecretLeak:           opts.OnSecretLeak,
+		onActiveRequestChange:  opts.OnActiveRequestChange,
+		sessionCatalogs:        make(map[string]*scanner.NamespaceMapper),
+		sessions:               make(map[string]*httpSession),
 	}
+	rt := &httpRuntimeState{
+		cfg:            cfg,
+		allowedOrigins: originSet,
+		policyEngine:   policyEngine,
+		policyErr:      policyErr,
+		classifierHook: classifierHook,
+		clients:        make(map[string]*http.Client),
+		streamClients:  make(map[string]*http.Client),
+		redactors:      make(map[string]*serverRedactorEntry),
+	}
+	h.runtime.Store(rt)
+	return h
+}
+
+func (h *HTTPProxyHandler) runtimeState() *httpRuntimeState {
+	if h == nil {
+		return nil
+	}
+	return h.runtime.Load()
+}
+
+// ReloadConfig 原子校验并热切换 HTTPProxyHandler 的配置、策略引擎、SSRF 客户端与脱敏器，
+// 任意校验或构造失败均保持旧配置不变。
+func (h *HTTPProxyHandler) ReloadConfig(newCfg *config.Config) error {
+	if h == nil {
+		return errors.New("http proxy handler is nil")
+	}
+	if newCfg == nil {
+		return errors.New("reload config cannot be nil")
+	}
+	if err := newCfg.Validate(); err != nil {
+		return fmt.Errorf("validate reloaded config: %w", err)
+	}
+
+	h.reloadMu.Lock()
+	defer h.reloadMu.Unlock()
+
+	cur := h.runtimeState()
+	newEngine, err := policy.NewEngine(newCfg)
+	if err != nil {
+		return fmt.Errorf("compile policy engine on reload: %w", err)
+	}
+
+	var newHook policy.ClassifierHook
+	if newCfg.Security.ClassifierHook.Enabled {
+		newHook, err = policy.NewClassifierHook(newCfg.Security.ClassifierHook)
+		if err != nil {
+			return fmt.Errorf("init classifier hook on reload: %w", err)
+		}
+	}
+
+	// 将活跃会话中已学习的 tools/list Schema 与 Annotations 同步注册到新策略引擎，避免热重载后丢失校验。
+	h.sessionsMu.RLock()
+	for _, sess := range h.sessions {
+		if sess == nil || sess.catalogState == nil {
+			continue
+		}
+		if _, exists := newCfg.Servers[sess.serverID]; !exists {
+			continue
+		}
+		schemas, anns := sess.catalogState.SnapshotSchemasAndAnnotations()
+		for toolName, schemaRaw := range schemas {
+			_ = newEngine.RegisterToolSchema(sess.serverID, toolName, schemaRaw)
+		}
+		for toolName, annRaw := range anns {
+			_ = newEngine.RegisterToolAnnotations(sess.serverID, toolName, json.RawMessage(annRaw))
+		}
+	}
+	h.sessionsMu.RUnlock()
+
+	var originSet map[string]struct{}
+	if h.explicitAllowedOrigins && cur != nil {
+		originSet = cur.allowedOrigins
+	} else {
+		originSet = buildOriginSet(newCfg.Daemon.AllowedOrigins)
+	}
+
+	next := &httpRuntimeState{
+		cfg:            newCfg,
+		allowedOrigins: originSet,
+		policyEngine:   newEngine,
+		classifierHook: newHook,
+		clients:        make(map[string]*http.Client),
+		streamClients:  make(map[string]*http.Client),
+		redactors:      make(map[string]*serverRedactorEntry),
+	}
+	h.runtime.Store(next)
+
+	if newCfg.Security.TaintPolicy.TTLSec > 0 {
+		taintTTL := time.Duration(newCfg.Security.TaintPolicy.TTLSec) * time.Second
+		if h.localTaintCache != nil {
+			h.localTaintCache.SetTTL(taintTTL)
+		}
+		if mt, ok := h.pipeClients.taint.(*memoryTaintClient); ok {
+			mt.SetTTL(taintTTL)
+		}
+	}
+	return nil
 }
 
 func (h *HTTPProxyHandler) now() time.Time {
@@ -453,6 +610,8 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.onActiveRequestChange(1)
 		defer h.onActiveRequestChange(-1)
 	}
+	h.maybeEvictExpiredSessions()
+	rt := h.runtimeState()
 	if !h.isAllowedHost(r.Host) {
 		http.Error(w, "forbidden host", http.StatusForbidden)
 		return
@@ -460,7 +619,7 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Validate Origin header(s) if present; reject duplicate Origin headers.
 	if origins := r.Header.Values("Origin"); len(origins) > 0 {
-		if len(origins) != 1 || !h.isAllowedOrigin(origins[0], r.Host) {
+		if len(origins) != 1 || !h.isAllowedOrigin(rt, origins[0], r.Host) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -482,7 +641,7 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	srv, ok := h.cfg.Servers[serverID]
+	srv, ok := rt.cfg.Servers[serverID]
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -521,22 +680,22 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	maxFrame := h.cfg.Security.MaxFrameBytes
+	maxFrame := rt.cfg.Security.MaxFrameBytes
 	if maxFrame <= 0 {
 		maxFrame = config.DefaultMaxFrameBytes
 	}
-	maxDepth := h.cfg.Security.MaxJSONDepth
+	maxDepth := rt.cfg.Security.MaxJSONDepth
 	if maxDepth <= 0 {
 		maxDepth = config.DefaultMaxJSONDepth
 	}
 
 	if r.Method == http.MethodDelete {
-		h.handleDELETE(w, r, serverID, srv, headerProtoVer)
+		h.handleDELETE(w, r, rt, serverID, srv, headerProtoVer)
 		return
 	}
 
 	if r.Method == http.MethodGet {
-		h.handleGETStream(w, r, serverID, srv, headerProtoVer, maxFrame, maxDepth)
+		h.handleGETStream(w, r, rt, serverID, srv, headerProtoVer, maxFrame, maxDepth)
 		return
 	}
 
@@ -547,7 +706,11 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body) > maxFrame {
-		writeHTTPJSONRPCError(w, http.StatusRequestEntityTooLarge, nil, protocol.ErrFrameLimitExceeded, fmt.Sprintf("request exceeds max_frame_bytes (%d)", maxFrame))
+		peekLen := len(body)
+		if peekLen > idPeekMaxBytes {
+			peekLen = idPeekMaxBytes
+		}
+		writeHTTPJSONRPCError(w, http.StatusRequestEntityTooLarge, extractTopLevelIDFromPrefix(body[:peekLen]), protocol.ErrFrameLimitExceeded, fmt.Sprintf("request exceeds max_frame_bytes (%d)", maxFrame))
 		return
 	}
 
@@ -595,7 +758,7 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		h.handleInitialize(w, r, serverID, srv, trimmed, &initEnv, maxFrame, maxDepth)
+		h.handleInitialize(w, r, rt, serverID, srv, trimmed, &initEnv, maxFrame, maxDepth)
 		return
 	}
 
@@ -632,16 +795,17 @@ func (h *HTTPProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !isBatch {
-		h.handleSingleItem(w, r, serverID, srv, sess, items[0], maxFrame, maxDepth)
+		h.handleSingleItem(w, r, rt, serverID, srv, sess, items[0], maxFrame, maxDepth)
 		return
 	}
 
-	h.handleBatchItems(w, r, serverID, srv, sess, items, maxFrame, maxDepth)
+	h.handleBatchItems(w, r, rt, serverID, srv, sess, items, maxFrame, maxDepth)
 }
 
 func (h *HTTPProxyHandler) handleDELETE(
 	w http.ResponseWriter,
 	r *http.Request,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	headerProtoVer string,
@@ -664,7 +828,7 @@ func (h *HTTPProxyHandler) handleDELETE(
 	}
 
 	// Best-effort upstream DELETE.
-	if _, err := ValidateUpstreamURL(srv.UpstreamURL, srv.AllowPrivateUpstream); err == nil {
+	if _, err := validateServerUpstreamURL(srv); err == nil {
 		delCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		req, rerr := http.NewRequestWithContext(delCtx, http.MethodDelete, srv.UpstreamURL, nil)
 		if rerr == nil {
@@ -678,11 +842,12 @@ func (h *HTTPProxyHandler) handleDELETE(
 			if protoVer != "" {
 				req.Header.Set("MCP-Protocol-Version", protoVer)
 			}
-			if entry, eerr := h.redactorEntryForServer(serverID); eerr == nil {
-				applyUpstreamAuthHeaders(req, srv, entry.auth, r.Header.Get("Authorization"))
+			if entry, eerr := h.redactorEntryForServer(rt, serverID); eerr == nil {
+				effAuth := sess.effectiveInboundAuth(r.Header.Get("Authorization"), srv.ForwardClientAuth)
+				applyUpstreamAuthHeaders(req, srv, entry.auth, effAuth)
 			}
 			injectTraceparentHeader(r.Context(), req)
-			if resp, derr := h.httpClientForServer(serverID, srv).Do(req); derr == nil && resp != nil && resp.Body != nil {
+			if resp, derr := h.httpClientForServer(rt, serverID, srv).Do(req); derr == nil && resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
 		}
@@ -696,6 +861,7 @@ func (h *HTTPProxyHandler) handleDELETE(
 func (h *HTTPProxyHandler) handleGETStream(
 	w http.ResponseWriter,
 	r *http.Request,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	headerProtoVer string,
@@ -719,15 +885,15 @@ func (h *HTTPProxyHandler) handleGETStream(
 		return
 	}
 
-	entry, err := h.redactorEntryForServer(serverID)
+	entry, err := h.redactorEntryForServer(rt, serverID)
 	if err != nil {
 		writeHTTPJSONRPCError(w, http.StatusForbidden, nil, protocol.ErrPolicyDenied, fmt.Sprintf("credential broker error: %v", err))
 		return
 	}
-	inboundAuth := r.Header.Get("Authorization")
+	inboundAuth := sess.effectiveInboundAuth(r.Header.Get("Authorization"), srv.ForwardClientAuth)
 	redactor := h.requestScopedRedactor(entry, srv, inboundAuth)
 
-	if _, err := ValidateUpstreamURL(srv.UpstreamURL, srv.AllowPrivateUpstream); err != nil {
+	if _, err := validateServerUpstreamURL(srv); err != nil {
 		if IsSSRFError(err) {
 			writeHTTPJSONRPCError(w, http.StatusBadGateway, nil, protocol.ErrSSRFBlocked, err.Error())
 			return
@@ -758,7 +924,7 @@ func (h *HTTPProxyHandler) handleGETStream(
 		req.Header.Set("Last-Event-ID", lastEventID)
 	}
 
-	client := h.streamClientForServer(serverID, srv)
+	client := h.streamClientForServer(rt, serverID, srv)
 	resp, err := client.Do(req)
 	if err != nil {
 		if IsSSRFError(err) {
@@ -796,12 +962,13 @@ func (h *HTTPProxyHandler) handleGETStream(
 		fl.Flush()
 	}
 
-	h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, outboundCallMeta{startTime: time.Now()}, nil, catalogEpochs{}, maxFrame, maxDepth, true)
+	h.streamSSE(r.Context(), w, resp.Body, rt, serverID, srv, sess, inboundAuth, redactor, outboundCallMeta{startTime: time.Now()}, nil, catalogEpochs{}, maxFrame, maxDepth, true)
 }
 
 func (h *HTTPProxyHandler) handleInitialize(
 	w http.ResponseWriter,
 	r *http.Request,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	rawBody []byte,
@@ -810,7 +977,7 @@ func (h *HTTPProxyHandler) handleInitialize(
 	maxDepth int,
 ) {
 	startTime := time.Now()
-	entry, err := h.redactorEntryForServer(serverID)
+	entry, err := h.redactorEntryForServer(rt, serverID)
 	if err != nil {
 		writeHTTPJSONRPCError(w, http.StatusForbidden, initEnv.ID, protocol.ErrPolicyDenied, fmt.Sprintf("credential broker error: %v", err))
 		return
@@ -849,7 +1016,7 @@ func (h *HTTPProxyHandler) handleInitialize(
 		return
 	}
 
-	resp, err := h.forwardUpstreamStream(r.Context(), serverID, srv, nil, "", inboundAuth, canon)
+	resp, err := h.forwardUpstreamStream(r.Context(), rt, serverID, srv, nil, "", inboundAuth, canon)
 	if err != nil {
 		if IsSSRFError(err) {
 			writeHTTPJSONRPCError(w, http.StatusBadGateway, initEnv.ID, protocol.ErrSSRFBlocked, err.Error())
@@ -868,7 +1035,7 @@ func (h *HTTPProxyHandler) handleInitialize(
 	var upEnv protocol.JSONRPCEnvelope
 	var rawResp []byte
 	if isSSEContentType(resp.Header) {
-		collected, _, _, cerr := h.collectSSEResponse(r.Context(), resp.Body, serverID, srv, nil, redactor, "initialize", maxFrame, maxDepth)
+		collected, _, _, cerr := h.collectSSEResponse(r.Context(), resp.Body, rt, serverID, srv, nil, inboundAuth, redactor, "initialize", maxFrame, maxDepth)
 		if cerr != nil {
 			code, msg := extractProtoErr(cerr, protocol.ErrInvalidRequest)
 			writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), initEnv.ID, code, msg)
@@ -915,6 +1082,8 @@ func (h *HTTPProxyHandler) handleInitialize(
 			LatencyUs:     time.Since(startTime).Microseconds(),
 			OperationName: "initialize",
 			ToolCallID:    canonicalIDKey(initEnv.ID),
+			ReasonCode:    "RULE_SECRET_LEAK",
+			Detail:        "outbound secret redacted in initialize response",
 		}, true)
 	}
 
@@ -954,12 +1123,13 @@ func (h *HTTPProxyHandler) handleInitialize(
 		taskMeta:          newTaskMetaTracker(),
 		catalogState:      newCatalogPinState(),
 	}
+	if srv.ForwardClientAuth {
+		sess.setInboundAuthHeader(inboundAuth)
+	}
 	sess.lastActive.Store(h.now().UnixNano())
 
 	h.EvictExpiredSessions()
-	h.sessionsMu.Lock()
-	h.sessions[mcpSessionID] = sess
-	h.sessionsMu.Unlock()
+	h.insertSessionBounded(mcpSessionID, sess)
 
 	marshaled, err := upEnv.MarshalJSON()
 	if err != nil {
@@ -975,6 +1145,7 @@ func (h *HTTPProxyHandler) handleInitialize(
 func (h *HTTPProxyHandler) handleSingleItem(
 	w http.ResponseWriter,
 	r *http.Request,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
@@ -982,18 +1153,19 @@ func (h *HTTPProxyHandler) handleSingleItem(
 	maxFrame int,
 	maxDepth int,
 ) {
-	entry, err := h.redactorEntryForServer(serverID)
+	entry, err := h.redactorEntryForServer(rt, serverID)
 	if err != nil {
 		writeHTTPJSONRPCError(w, http.StatusForbidden, extractTopLevelID(rawItem), protocol.ErrPolicyDenied, fmt.Sprintf("credential broker error: %v", err))
 		return
 	}
-	inboundAuth := r.Header.Get("Authorization")
+	inboundAuth := sess.effectiveInboundAuth(r.Header.Get("Authorization"), srv.ForwardClientAuth)
 	redactor := h.requestScopedRedactor(entry, srv, inboundAuth)
 
-	env, canon, meta, syntheticResult, errCode, errMsg, ok, isClientResponse := h.prepareInboundHTTPItem(r.Context(), serverID, srv, sess, redactor, rawItem, maxFrame, maxDepth)
+	env, canon, meta, syntheticResult, perr, ok, isClientResponse := h.prepareInboundHTTPItem(r.Context(), rt, serverID, srv, sess, inboundAuth, redactor, rawItem, maxFrame, maxDepth)
 	if !ok {
 		if !env.IsNotification() {
-			writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(errCode), env.ID, errCode, errMsg)
+			code, _ := extractProtoErr(perr, protocol.ErrPolicyDenied)
+			writeHTTPProtoError(w, httpStatusForJSONRPCCode(code), env.ID, perr, code)
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
@@ -1019,6 +1191,8 @@ func (h *HTTPProxyHandler) handleSingleItem(
 					LatencyUs:         time.Since(meta.startTime).Microseconds(),
 					ClassifierTimeout: meta.classifierTimedOut,
 					OperationName:     "execute_tool",
+					ReasonCode:        meta.reasonCode,
+					Detail:            meta.detail,
 				}, false)
 			}
 			w.WriteHeader(http.StatusAccepted)
@@ -1029,9 +1203,9 @@ func (h *HTTPProxyHandler) handleSingleItem(
 			ID:      env.ID,
 			Result:  syntheticResult,
 		}
-		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
-			code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-			writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), env.ID, code, msg)
+		if verr := h.processUpstreamEnvelope(r.Context(), rt, serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
+			code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+			writeHTTPProtoError(w, httpStatusForJSONRPCCode(code), env.ID, verr, code)
 			return
 		}
 		marshaled, merr := upEnv.MarshalJSON()
@@ -1045,7 +1219,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 		return
 	}
 
-	resp, err := h.forwardUpstreamStream(r.Context(), serverID, srv, sess, sess.sm.NegotiatedVersion(), inboundAuth, canon)
+	resp, err := h.forwardUpstreamStream(r.Context(), rt, serverID, srv, sess, sess.sm.NegotiatedVersion(), inboundAuth, canon)
 	if err != nil {
 		if IsSSRFError(err) {
 			writeHTTPJSONRPCError(w, http.StatusBadGateway, env.ID, protocol.ErrSSRFBlocked, err.Error())
@@ -1062,14 +1236,14 @@ func (h *HTTPProxyHandler) handleSingleItem(
 	}
 
 	if isSSEContentType(resp.Header) {
-		h.streamSSE(r.Context(), w, resp.Body, serverID, srv, sess, redactor, meta, env.ID, reqEpochs, maxFrame, maxDepth, false)
+		h.streamSSE(r.Context(), w, resp.Body, rt, serverID, srv, sess, inboundAuth, redactor, meta, env.ID, reqEpochs, maxFrame, maxDepth, false)
 		return
 	}
 
 	upBody, rerr := readBoundedBody(resp.Body, maxFrame)
 	if rerr != nil {
-		code, msg := extractProtoErr(rerr, protocol.ErrInvalidRequest)
-		writeHTTPJSONRPCError(w, http.StatusBadGateway, env.ID, code, msg)
+		code, _ := extractProtoErr(rerr, protocol.ErrInvalidRequest)
+		writeHTTPProtoError(w, http.StatusBadGateway, env.ID, rerr, code)
 		return
 	}
 
@@ -1097,15 +1271,15 @@ func (h *HTTPProxyHandler) handleSingleItem(
 	if upEnv.Method != "" {
 		if upEnv.IsRequest() {
 			if policy.IsGovernedReverseMethod(upEnv.Method) {
-				revErr := h.evaluateReverseRequest(r.Context(), serverID, srv, sess, upEnv.Method, upEnv.Params)
+				revErr := h.evaluateReverseRequest(r.Context(), rt, serverID, srv, sess, upEnv.Method, upEnv.Params)
 				if revErr != nil {
-					code, msg := extractProtoErr(revErr, protocol.ErrPolicyDenied)
-					h.postReverseErrorUpstream(r.Context(), serverID, srv, sess, upEnv.ID, code, msg)
-					writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), env.ID, code, msg)
+					code, _ := extractProtoErr(revErr, protocol.ErrPolicyDenied)
+					h.postReverseErrorUpstream(r.Context(), rt, serverID, srv, sess, inboundAuth, upEnv.ID, revErr, code)
+					writeHTTPProtoError(w, httpStatusForJSONRPCCode(code), env.ID, revErr, code)
 					return
 				}
 			}
-			idKey, validID := sess.addPendingReverse(upEnv.ID)
+			idKey, validID := sess.addPendingReverse(upEnv.ID, upEnv.Method)
 			if !validID {
 				writeHTTPJSONRPCError(w, http.StatusBadGateway, env.ID, protocol.ErrInvalidRequest, "reverse request missing valid id")
 				return
@@ -1140,9 +1314,9 @@ func (h *HTTPProxyHandler) handleSingleItem(
 		return
 	}
 
-	if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
-		code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-		writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), env.ID, code, msg)
+	if verr := h.processUpstreamEnvelope(r.Context(), rt, serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
+		code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
+		writeHTTPProtoError(w, httpStatusForJSONRPCCode(code), env.ID, verr, code)
 		return
 	}
 
@@ -1159,6 +1333,7 @@ func (h *HTTPProxyHandler) handleSingleItem(
 func (h *HTTPProxyHandler) handleBatchItems(
 	w http.ResponseWriter,
 	r *http.Request,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
@@ -1166,21 +1341,21 @@ func (h *HTTPProxyHandler) handleBatchItems(
 	maxFrame int,
 	maxDepth int,
 ) {
-	entry, err := h.redactorEntryForServer(serverID)
+	entry, err := h.redactorEntryForServer(rt, serverID)
 	if err != nil {
 		writeHTTPJSONRPCError(w, http.StatusForbidden, nil, protocol.ErrPolicyDenied, fmt.Sprintf("credential broker error: %v", err))
 		return
 	}
-	inboundAuth := r.Header.Get("Authorization")
+	inboundAuth := sess.effectiveInboundAuth(r.Header.Get("Authorization"), srv.ForwardClientAuth)
 	redactor := h.requestScopedRedactor(entry, srv, inboundAuth)
 
 	var responses []json.RawMessage
 
 	for _, rawItem := range items {
-		env, canon, meta, syntheticResult, errCode, errMsg, ok, isClientResponse := h.prepareInboundHTTPItem(r.Context(), serverID, srv, sess, redactor, rawItem, maxFrame, maxDepth)
+		env, canon, meta, syntheticResult, perr, ok, isClientResponse := h.prepareInboundHTTPItem(r.Context(), rt, serverID, srv, sess, inboundAuth, redactor, rawItem, maxFrame, maxDepth)
 		if !ok {
 			if !env.IsNotification() {
-				if resp, merr := protocol.MarshalErrorResponse(env.ID, errCode, errMsg); merr == nil {
+				if resp, merr := marshalProtoErrorResponse(env.ID, perr, protocol.ErrPolicyDenied); merr == nil {
 					responses = append(responses, resp)
 				}
 			}
@@ -1206,6 +1381,8 @@ func (h *HTTPProxyHandler) handleBatchItems(
 						LatencyUs:         time.Since(meta.startTime).Microseconds(),
 						ClassifierTimeout: meta.classifierTimedOut,
 						OperationName:     "execute_tool",
+						ReasonCode:        meta.reasonCode,
+						Detail:            meta.detail,
 					}, false)
 				}
 				continue
@@ -1215,9 +1392,8 @@ func (h *HTTPProxyHandler) handleBatchItems(
 				ID:      env.ID,
 				Result:  syntheticResult,
 			}
-			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
-				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
+			if verr := h.processUpstreamEnvelope(r.Context(), rt, serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
+				if errResp, merr := marshalProtoErrorResponse(env.ID, verr, protocol.ErrToolPoisoningDetected); merr == nil {
 					responses = append(responses, errResp)
 				}
 				continue
@@ -1228,7 +1404,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 			continue
 		}
 
-		resp, err := h.forwardUpstreamStream(r.Context(), serverID, srv, sess, sess.sm.NegotiatedVersion(), inboundAuth, canon)
+		resp, err := h.forwardUpstreamStream(r.Context(), rt, serverID, srv, sess, sess.sm.NegotiatedVersion(), inboundAuth, canon)
 		if err != nil {
 			if IsSSRFError(err) {
 				writeHTTPJSONRPCError(w, http.StatusBadGateway, env.ID, protocol.ErrSSRFBlocked, err.Error())
@@ -1259,7 +1435,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 		}
 
 		if isSSEContentType(resp.Header) {
-			upEnv, approvedReqs, revErr, cerr := h.collectSSEResponse(r.Context(), resp.Body, serverID, srv, sess, redactor, env.Method, maxFrame, maxDepth)
+			upEnv, approvedReqs, revErr, cerr := h.collectSSEResponse(r.Context(), resp.Body, rt, serverID, srv, sess, inboundAuth, redactor, env.Method, maxFrame, maxDepth)
 			_ = resp.Body.Close()
 			for _, revReq := range approvedReqs {
 				if marshaled, merr := revReq.MarshalJSON(); merr == nil {
@@ -1270,15 +1446,13 @@ func (h *HTTPProxyHandler) handleBatchItems(
 				continue
 			}
 			if cerr != nil {
-				code, msg := extractProtoErr(cerr, protocol.ErrInvalidRequest)
-				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
+				if errResp, merr := marshalProtoErrorResponse(env.ID, cerr, protocol.ErrInvalidRequest); merr == nil {
 					responses = append(responses, errResp)
 				}
 				continue
 			}
 			if upEnv == nil && revErr != nil {
-				code, msg := extractProtoErr(revErr, protocol.ErrPolicyDenied)
-				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
+				if errResp, merr := marshalProtoErrorResponse(env.ID, revErr, protocol.ErrPolicyDenied); merr == nil {
 					responses = append(responses, errResp)
 				}
 				continue
@@ -1286,9 +1460,8 @@ func (h *HTTPProxyHandler) handleBatchItems(
 			if upEnv == nil {
 				continue
 			}
-			if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, upEnv, true, reqEpochs); verr != nil {
-				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
+			if verr := h.processUpstreamEnvelope(r.Context(), rt, serverID, srv, sess, redactor, meta, upEnv, true, reqEpochs); verr != nil {
+				if errResp, merr := marshalProtoErrorResponse(env.ID, verr, protocol.ErrToolPoisoningDetected); merr == nil {
 					responses = append(responses, errResp)
 				}
 				continue
@@ -1304,8 +1477,7 @@ func (h *HTTPProxyHandler) handleBatchItems(
 		_ = resp.Body.Close()
 		if rerr != nil {
 			if !env.IsNotification() && !isClientResponse {
-				code, msg := extractProtoErr(rerr, protocol.ErrInvalidRequest)
-				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
+				if errResp, merr := marshalProtoErrorResponse(env.ID, rerr, protocol.ErrInvalidRequest); merr == nil {
 					responses = append(responses, errResp)
 				}
 			}
@@ -1341,19 +1513,19 @@ func (h *HTTPProxyHandler) handleBatchItems(
 		if upEnv.Method != "" {
 			if upEnv.IsRequest() {
 				if policy.IsGovernedReverseMethod(upEnv.Method) {
-					revErr := h.evaluateReverseRequest(r.Context(), serverID, srv, sess, upEnv.Method, upEnv.Params)
+					revErr := h.evaluateReverseRequest(r.Context(), rt, serverID, srv, sess, upEnv.Method, upEnv.Params)
 					if revErr != nil {
-						code, msg := extractProtoErr(revErr, protocol.ErrPolicyDenied)
-						h.postReverseErrorUpstream(r.Context(), serverID, srv, sess, upEnv.ID, code, msg)
+						code, _ := extractProtoErr(revErr, protocol.ErrPolicyDenied)
+						h.postReverseErrorUpstream(r.Context(), rt, serverID, srv, sess, inboundAuth, upEnv.ID, revErr, code)
 						if !env.IsNotification() && !isClientResponse {
-							if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
+							if errResp, merr := marshalProtoErrorResponse(env.ID, revErr, code); merr == nil {
 								responses = append(responses, errResp)
 							}
 						}
 						continue
 					}
 				}
-				idKey, validID := sess.addPendingReverse(upEnv.ID)
+				idKey, validID := sess.addPendingReverse(upEnv.ID, upEnv.Method)
 				if !validID {
 					if !env.IsNotification() && !isClientResponse {
 						if errResp, merr := protocol.MarshalErrorResponse(env.ID, protocol.ErrInvalidRequest, "reverse request missing valid id"); merr == nil {
@@ -1382,10 +1554,9 @@ func (h *HTTPProxyHandler) handleBatchItems(
 			continue
 		}
 
-		if verr := h.processUpstreamEnvelope(r.Context(), serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
+		if verr := h.processUpstreamEnvelope(r.Context(), rt, serverID, srv, sess, redactor, meta, &upEnv, true, reqEpochs); verr != nil {
 			if !env.IsNotification() && !isClientResponse {
-				code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-				if errResp, merr := protocol.MarshalErrorResponse(env.ID, code, msg); merr == nil {
+				if errResp, merr := marshalProtoErrorResponse(env.ID, verr, protocol.ErrToolPoisoningDetected); merr == nil {
 					responses = append(responses, errResp)
 				}
 			}
@@ -1413,68 +1584,73 @@ func (h *HTTPProxyHandler) handleBatchItems(
 
 func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
+	inboundAuthHeader string,
 	redactor *policy.Redactor,
 	rawItem json.RawMessage,
 	maxFrame int,
 	maxDepth int,
-) (env protocol.JSONRPCEnvelope, canon []byte, meta outboundCallMeta, syntheticResult json.RawMessage, errCode int, errMsg string, ok bool, isClientResponse bool) {
+) (env protocol.JSONRPCEnvelope, canon []byte, meta outboundCallMeta, syntheticResult json.RawMessage, retErr error, ok bool, isClientResponse bool) {
 	startTime := time.Now()
 	if err := json.Unmarshal(rawItem, &env); err != nil || !env.HasValidVersion() {
 		env.ID = extractTopLevelID(rawItem)
-		return env, nil, meta, nil, protocol.ErrInvalidRequest, "invalid json-rpc 2.0 request", false, false
+		return env, nil, meta, nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "invalid json-rpc 2.0 request"}, false, false
 	}
 	meta = outboundCallMeta{
-		method:     env.Method,
-		toolName:   env.Method,
-		riskLevel:  "low",
-		argsSHA256: sha256Hex(env.Params),
-		rawID:      append(json.RawMessage(nil), env.ID...),
-		startTime:  startTime,
+		method:             env.Method,
+		toolName:           env.Method,
+		riskLevel:          "low",
+		argsSHA256:         sha256Hex(env.Params),
+		rawID:              append(json.RawMessage(nil), env.ID...),
+		startTime:          startTime,
+		toolsListHasCursor: env.Method == "tools/list" && extractParamsCursor(env.Params) != "",
 	}
 	if isReservedRevalID(env.ID) {
-		return env, nil, meta, nil, protocol.ErrInvalidRequest, "reserved internal request id namespace", false, false
+		return env, nil, meta, nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "reserved internal request id namespace"}, false, false
 	}
 	if env.Method == "" && env.IsResponse() {
-		if sess.takePendingReverse(env.ID) {
+		if revMethod, matched := sess.takePendingReverse(env.ID); matched {
+			if revMethod == "roots/list" && len(bytes.TrimSpace(env.Result)) > 0 && rt.cfg != nil && len(rt.cfg.Security.AllowedWorkspaceRoots) > 0 {
+				env.Result = filterRootsListResult(env.Result, rt.cfg.Security.AllowedWorkspaceRoots)
+			}
 			if _, rerr := redactor.RedactEnvelope(serverID, sess.sessionID, "", &env); rerr != nil {
-				return env, nil, meta, nil, protocol.ErrInvalidRequest, "failed to redact client response", false, false
+				return env, nil, meta, nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "failed to redact client response"}, false, false
 			}
 			marshaled, merr := env.MarshalJSON()
 			if merr != nil {
-				return env, nil, meta, nil, protocol.ErrInvalidRequest, "failed to marshal client response", false, false
+				return env, nil, meta, nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "failed to marshal client response"}, false, false
 			}
 			c, cerr := protocol.CanonicalizeJSON(marshaled, maxDepth)
 			if cerr != nil {
-				code, msg := extractProtoErr(cerr, protocol.ErrInvalidRequest)
-				return env, nil, meta, nil, code, msg, false, false
+				return env, nil, meta, nil, cerr, false, false
 			}
-			return env, c, meta, nil, 0, "", true, true
+			return env, c, meta, nil, nil, true, true
 		}
-		return env, nil, meta, nil, protocol.ErrInvalidRequest, "json-rpc object must specify method", false, false
+		return env, nil, meta, nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "json-rpc object must specify method"}, false, false
 	}
 	if !env.IsRequest() && !env.IsNotification() {
-		return env, nil, meta, nil, protocol.ErrInvalidRequest, "json-rpc object must specify method", false, false
+		return env, nil, meta, nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "json-rpc object must specify method"}, false, false
 	}
 
 	forwardRaw := rawItem
 	switch env.Method {
 	case "tools/call":
-		if h.policyErr != nil {
+		if rt.policyErr != nil {
 			recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, "tools/call", "tools/call", env.Params, "low", 0, false, env.ID, protocol.ErrPolicyDenied, startTime)
-			return env, nil, meta, nil, protocol.ErrPolicyDenied, fmt.Sprintf("policy engine error: %v", h.policyErr), false, false
+			return env, nil, meta, nil, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("policy engine error: %v", rt.policyErr)}, false, false
 		}
 		revalidateFn := func(rctx context.Context) error {
-			return h.revalidateCatalogHTTP(rctx, serverID, srv, sess, redactor, maxFrame, maxDepth)
+			return h.revalidateCatalogHTTP(rctx, rt, serverID, srv, sess, inboundAuthHeader, redactor, maxFrame, maxDepth)
 		}
 		recheckFn := func(rctx context.Context) error {
 			pinsCopy := sess.catalogState.ToolPinsCopy()
 			if len(pinsCopy) == 0 {
 				return nil
 			}
-			updatedStatuses, rerr := recheckCachedPinsWithMode(rctx, serverID, h.cfg, srv, h.pinStore, sess.sm, pinsCopy)
+			updatedStatuses, rerr := recheckCachedPinsWithMode(rctx, serverID, rt.cfg, srv, h.pinStore, sess.sm, pinsCopy)
 			if rerr != nil {
 				return rerr
 			}
@@ -1483,23 +1659,23 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 			}
 			return nil
 		}
-		isMultiServer := h.cfg != nil && len(h.cfg.Servers) > 1
+		isMultiServer := rt.cfg != nil && len(rt.cfg.Servers) > 1
 		res, perr := executeToolsCallPipeline(ctx, toolsCallPipelineInput{
 			ServerID:          serverID,
 			SessionID:         sess.sessionID,
-			Config:            h.cfg,
+			Config:            rt.cfg,
 			Server:            srv,
 			IsMultiServer:     isMultiServer,
 			ToolPinStatusFn:   sess.catalogState.ToolStatus,
 			ToolAnnotationsFn: sess.catalogState.ToolAnnotation,
 			SM:                sess.sm,
 			NSMapper:          sess.nsMapper,
-			PolicyEngine:      h.policyEngine,
+			PolicyEngine:      rt.policyEngine,
 			Redactor:          redactor,
 			Clients:           h.pipeClients,
 			HITLApprover:      h.hitlApprover,
 			HITLRegistry:      h.hitlReg,
-			ClassifierHook:    h.classifierHook,
+			ClassifierHook:    rt.classifierHook,
 			LocalTaintCache:   h.localTaintCache,
 			IsKilled:          h.isDaemonKilled,
 			StrictDaemon:      h.strictDaemon,
@@ -1510,23 +1686,26 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 			RawParams:         env.Params,
 			RevalidateFn:      revalidateFn,
 			RecheckPinsFn:     recheckFn,
+			DriftGate:         sess.catalogState.DriftGate(),
 		})
 		if perr != nil {
-			code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
-			return env, nil, meta, nil, code, msg, false, false
+			return env, nil, meta, nil, perr, false, false
 		}
 		meta.toolName = res.ToolName
 		meta.tags = res.Tags
 		meta.riskLevel = res.RiskLevel
 		meta.decision = res.Decision
+		meta.reasonCode = res.ReasonCode
+		meta.detail = res.Detail
 		meta.argsSHA256 = res.ArgsSHA256
 		meta.taintFlags = res.TaintFlags
 		meta.sensitiveRead = res.SensitiveRead
+		meta.openWorld = res.OpenWorld
 		meta.classifierTimedOut = res.ClassifierTimedOut
 		meta.preAudited = res.PreAudited
 
 		if len(res.SyntheticResult) > 0 {
-			return env, nil, meta, res.SyntheticResult, 0, "", true, false
+			return env, nil, meta, res.SyntheticResult, nil, true, false
 		}
 		if env.IsNotification() && !res.PreAudited {
 			decision := res.Decision
@@ -1544,6 +1723,8 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 				LatencyUs:         time.Since(startTime).Microseconds(),
 				ClassifierTimeout: res.ClassifierTimedOut,
 				OperationName:     "execute_tool",
+				ReasonCode:        res.ReasonCode,
+				Detail:            res.Detail,
 			}, false)
 		}
 		forwardRaw = res.ForwardRaw
@@ -1552,7 +1733,7 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 		resOut, rerr := evaluateResourcesReadPipeline(ctx, resourcesReadPipelineInput{
 			ServerID:            serverID,
 			SessionID:           sess.sessionID,
-			Config:              h.cfg,
+			Config:              rt.cfg,
 			Server:              srv,
 			SM:                  sess.sm,
 			Clients:             h.pipeClients,
@@ -1567,19 +1748,20 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 			RawParams:           env.Params,
 			ResourcePinStatusFn: sess.catalogState.ResourceStatus,
 			RevalidateResourceFn: func(rctx context.Context) error {
-				return h.revalidateResourcesHTTP(rctx, serverID, srv, sess, redactor, maxFrame, maxDepth)
+				return h.revalidateResourcesHTTP(rctx, rt, serverID, srv, sess, inboundAuthHeader, redactor, maxFrame, maxDepth)
 			},
 			RecheckResourcePinsFn: func(rctx context.Context) error {
-				return sess.catalogState.RecheckResourcePins(rctx, serverID, h.cfg, srv, h.pinStore)
+				return sess.catalogState.RecheckResourcePins(rctx, serverID, rt.cfg, srv, h.pinStore)
 			},
 		})
 		if rerr != nil {
-			code, msg := extractProtoErr(rerr, protocol.ErrPolicyDenied)
-			return env, nil, meta, nil, code, msg, false, false
+			return env, nil, meta, nil, rerr, false, false
 		}
 		meta.resourceURI = resOut.URI
 		meta.riskLevel = resOut.RiskLevel
 		meta.decision = resOut.Decision
+		meta.reasonCode = resOut.ReasonCode
+		meta.detail = resOut.Detail
 		meta.taintFlags = resOut.TaintFlags
 		meta.argsSHA256 = resOut.ArgsSHA256
 		meta.preAudited = resOut.PreAudited
@@ -1588,7 +1770,7 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 		promptOut, perr := evaluatePromptsGetPipeline(ctx, promptsGetPipelineInput{
 			ServerID:          serverID,
 			SessionID:         sess.sessionID,
-			Config:            h.cfg,
+			Config:            rt.cfg,
 			Server:            srv,
 			SM:                sess.sm,
 			Clients:           h.pipeClients,
@@ -1603,28 +1785,66 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 			RawParams:         env.Params,
 			PromptPinStatusFn: sess.catalogState.PromptStatus,
 			RevalidatePromptFn: func(rctx context.Context) error {
-				return h.revalidatePromptsHTTP(rctx, serverID, srv, sess, redactor, maxFrame, maxDepth)
+				return h.revalidatePromptsHTTP(rctx, rt, serverID, srv, sess, inboundAuthHeader, redactor, maxFrame, maxDepth)
 			},
 			RecheckPromptPinsFn: func(rctx context.Context) error {
-				return sess.catalogState.RecheckPromptPins(rctx, serverID, h.cfg, srv, h.pinStore)
+				return sess.catalogState.RecheckPromptPins(rctx, serverID, rt.cfg, srv, h.pinStore)
 			},
 		})
 		if perr != nil {
-			code, msg := extractProtoErr(perr, protocol.ErrPolicyDenied)
-			return env, nil, meta, nil, code, msg, false, false
+			return env, nil, meta, nil, perr, false, false
 		}
 		meta.promptTaints = promptOut.PromptTaints
 		meta.riskLevel = promptOut.RiskLevel
 		meta.decision = promptOut.Decision
+		meta.reasonCode = promptOut.ReasonCode
+		meta.detail = promptOut.Detail
 		meta.taintFlags = promptOut.TaintFlags
 		meta.argsSHA256 = promptOut.ArgsSHA256
 		meta.preAudited = promptOut.PreAudited
 
+	case "resources/subscribe", "resources/unsubscribe":
+		if rerr := evaluateResourceSubscriptionPipeline(ctx, resourceCheckPipelineInput{
+			ServerID:   serverID,
+			SessionID:  sess.sessionID,
+			Method:     env.Method,
+			Config:     rt.cfg,
+			Server:     srv,
+			SM:         sess.sm,
+			Clients:    h.pipeClients,
+			IsKilled:   h.isDaemonKilled,
+			Standalone: h.standalone,
+			RequestID:  env.ID,
+			StartTime:  startTime,
+			RawParams:  env.Params,
+		}); rerr != nil {
+			return env, nil, meta, nil, rerr, false, false
+		}
+
+	case "completion/complete":
+		if cerr := evaluateCompletionCompletePipeline(ctx, resourceCheckPipelineInput{
+			ServerID:   serverID,
+			SessionID:  sess.sessionID,
+			Method:     env.Method,
+			Config:     rt.cfg,
+			Server:     srv,
+			SM:         sess.sm,
+			Clients:    h.pipeClients,
+			IsKilled:   h.isDaemonKilled,
+			Standalone: h.standalone,
+			RequestID:  env.ID,
+			StartTime:  startTime,
+			RawParams:  env.Params,
+		}); cerr != nil {
+			return env, nil, meta, nil, cerr, false, false
+		}
+
 	case "notifications/cancelled":
 		if err := checkAndTransitionInbound(sess.sm, &env); err != nil {
-			code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
-			recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
-			return env, nil, meta, nil, code, msg, false, false
+			code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+			rc, detail := extractReasonCodeAndDetail(err, code)
+			recordInboundDenialAuditWithDetail(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, rc, detail, startTime)
+			return env, nil, meta, nil, err, false, false
 		}
 		var cancelParams struct {
 			RequestID json.RawMessage `json:"requestId"`
@@ -1635,33 +1855,36 @@ func (h *HTTPProxyHandler) prepareInboundHTTPItem(
 
 	case "tasks/get", "tasks/result":
 		if err := checkAndTransitionInbound(sess.sm, &env); err != nil {
-			code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
-			recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
-			return env, nil, meta, nil, code, msg, false, false
+			code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+			rc, detail := extractReasonCodeAndDetail(err, code)
+			recordInboundDenialAuditWithDetail(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, rc, detail, startTime)
+			return env, nil, meta, nil, err, false, false
 		}
 		meta.taskID = extractTaskIDFromParams(env.Params)
 
 	default:
 		if err := checkAndTransitionInbound(sess.sm, &env); err != nil {
-			code, msg := extractProtoErr(err, protocol.ErrPolicyDenied)
-			recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, startTime)
-			return env, nil, meta, nil, code, msg, false, false
+			code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+			rc, detail := extractReasonCodeAndDetail(err, code)
+			recordInboundDenialAuditWithDetail(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, env.Method, env.Method, env.Params, "low", 0, false, env.ID, code, rc, detail, startTime)
+			return env, nil, meta, nil, err, false, false
 		}
 	}
 
 	c, cerr := protocol.CanonicalizeJSON(forwardRaw, maxDepth)
 	if cerr != nil {
-		code, msg := extractProtoErr(cerr, protocol.ErrInvalidRequest)
-		return env, nil, meta, nil, code, msg, false, false
+		return env, nil, meta, nil, cerr, false, false
 	}
-	return env, c, meta, nil, 0, "", true, false
+	return env, c, meta, nil, nil, true, false
 }
 
 func (h *HTTPProxyHandler) revalidateCatalogHTTP(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
+	inboundAuthHeader string,
 	redactor *policy.Redactor,
 	maxFrame int,
 	maxDepth int,
@@ -1669,7 +1892,13 @@ func (h *HTTPProxyHandler) revalidateCatalogHTTP(
 	sess.revalMu.Lock()
 	defer sess.revalMu.Unlock()
 
+	effectiveAuth := sess.effectiveInboundAuth(inboundAuthHeader, srv.ForwardClientAuth)
+	if entry, eerr := h.redactorEntryForServer(rt, serverID); eerr == nil {
+		redactor = h.requestScopedRedactor(entry, srv, effectiveAuth)
+	}
+
 	const maxRevalAttempts = 5
+	const maxCatalogPages = 64
 	for attempt := 0; attempt < maxRevalAttempts; attempt++ {
 		if sess.sm.ToolCatalogState() != protocol.ToolCatalogStaleRevalidating {
 			return nil
@@ -1680,77 +1909,108 @@ func (h *HTTPProxyHandler) revalidateCatalogHTTP(
 		if timeoutMs <= 0 {
 			timeoutMs = config.DefaultServerTimeoutMs
 		}
-		revalCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 
-		revalID := fmt.Sprintf("%s%d", reservedRevalIDPrefix, h.revalSeq.Add(1))
-		reqBytes, err := json.Marshal(struct {
-			JSONRPC string `json:"jsonrpc"`
-			ID      string `json:"id"`
-			Method  string `json:"method"`
-		}{
-			JSONRPC: "2.0",
-			ID:      revalID,
-			Method:  "tools/list",
-		})
-		if err != nil {
-			cancel()
-			return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "failed to construct tools/list revalidation"}
+		var pages []json.RawMessage
+		seenCursors := make(map[string]struct{})
+		cursor := ""
+		for page := 0; page < maxCatalogPages; page++ {
+			revalCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+			revalID := fmt.Sprintf("%s%d", reservedRevalIDPrefix, h.revalSeq.Add(1))
+			var reqPayload struct {
+				JSONRPC string         `json:"jsonrpc"`
+				ID      string         `json:"id"`
+				Method  string         `json:"method"`
+				Params  map[string]any `json:"params,omitempty"`
+			}
+			reqPayload.JSONRPC = "2.0"
+			reqPayload.ID = revalID
+			reqPayload.Method = "tools/list"
+			if cursor != "" {
+				reqPayload.Params = map[string]any{"cursor": cursor}
+			}
+			reqBytes, err := json.Marshal(reqPayload)
+			if err != nil {
+				cancel()
+				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "failed to construct tools/list revalidation"}
+			}
+
+			resp, err := h.forwardUpstreamStream(revalCtx, rt, serverID, srv, sess, sess.sm.NegotiatedVersion(), effectiveAuth, reqBytes)
+			if err != nil {
+				cancel()
+				if IsSSRFError(err) {
+					return err
+				}
+				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("tools/list revalidation failed: %v", err)}
+			}
+
+			var upEnv protocol.JSONRPCEnvelope
+			if isSSEContentType(resp.Header) {
+				collected, _, _, cerr := h.collectSSEResponse(revalCtx, resp.Body, rt, serverID, srv, sess, effectiveAuth, redactor, "", maxFrame, maxDepth)
+				_ = resp.Body.Close()
+				cancel()
+				if cerr != nil {
+					return cerr
+				}
+				if collected == nil {
+					return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "empty SSE response during tools/list revalidation"}
+				}
+				upEnv = *collected
+			} else {
+				upBody, rerr := readBoundedBody(resp.Body, maxFrame)
+				statusCode := resp.StatusCode
+				_ = resp.Body.Close()
+				cancel()
+				if rerr != nil {
+					return rerr
+				}
+				if statusCode >= 400 && len(bytes.TrimSpace(upBody)) == 0 {
+					return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("tools/list revalidation status %d", statusCode)}
+				}
+				if err := protocol.ValidateJSON(upBody, maxDepth); err != nil {
+					return err
+				}
+				if err := json.Unmarshal(upBody, &upEnv); err != nil {
+					return &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "invalid tools/list revalidation response"}
+				}
+			}
+
+			if len(bytes.TrimSpace(upEnv.Error)) > 0 || len(bytes.TrimSpace(upEnv.Result)) == 0 {
+				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "upstream returned error during tools/list revalidation"}
+			}
+
+			pages = append(pages, upEnv.Result)
+			nextCursor := extractNextCursor(upEnv.Result)
+			if nextCursor == "" {
+				break
+			}
+			if _, dup := seenCursors[nextCursor]; dup {
+				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "tools/list revalidation pagination cursor loop detected"}
+			}
+			seenCursors[nextCursor] = struct{}{}
+			if page == maxCatalogPages-1 {
+				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "tools/list revalidation pagination exceeded max pages (64)"}
+			}
+			cursor = nextCursor
 		}
 
-		resp, err := h.forwardUpstreamStream(revalCtx, serverID, srv, sess, sess.sm.NegotiatedVersion(), "", reqBytes)
-		if err != nil {
-			cancel()
-			if IsSSRFError(err) {
-				return err
-			}
-			return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("tools/list revalidation failed: %v", err)}
+		mergedResult, merr := mergePaginatedToolsResults(pages)
+		if merr != nil {
+			return merr
 		}
 
-		var upEnv protocol.JSONRPCEnvelope
-		if isSSEContentType(resp.Header) {
-			collected, _, _, cerr := h.collectSSEResponse(revalCtx, resp.Body, serverID, srv, sess, redactor, "", maxFrame, maxDepth)
-			_ = resp.Body.Close()
-			cancel()
-			if cerr != nil {
-				return cerr
-			}
-			if collected == nil {
-				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "empty SSE response during tools/list revalidation"}
-			}
-			upEnv = *collected
-		} else {
-			upBody, rerr := readBoundedBody(resp.Body, maxFrame)
-			statusCode := resp.StatusCode
-			_ = resp.Body.Close()
-			cancel()
-			if rerr != nil {
-				return rerr
-			}
-			if statusCode >= 400 && len(bytes.TrimSpace(upBody)) == 0 {
-				return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("tools/list revalidation status %d", statusCode)}
-			}
-			if err := protocol.ValidateJSON(upBody, maxDepth); err != nil {
-				return err
-			}
-			if err := json.Unmarshal(upBody, &upEnv); err != nil {
-				return &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "invalid tools/list revalidation response"}
-			}
-		}
-
-		if len(bytes.TrimSpace(upEnv.Error)) > 0 || len(bytes.TrimSpace(upEnv.Result)) == 0 {
-			return &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "upstream returned error during tools/list revalidation"}
-		}
-
-		isMultiServer := h.cfg != nil && len(h.cfg.Servers) > 1
+		isMultiServer := rt.cfg != nil && len(rt.cfg.Servers) > 1
 		vres, verr := validateAndProcessToolsListFull(
-			ctx, serverID, serverID, upEnv.Result,
-			h.cfg, srv, h.pinStore, h.policyEngine, sess.nsMapper, sess.sm, h.validator,
-			isMultiServer, true, expectedEpoch, false,
+			ctx, serverID, serverID, mergedResult,
+			rt.cfg, srv, h.pinStore, rt.policyEngine, sess.nsMapper, sess.sm, h.validator,
+			isMultiServer, true, expectedEpoch, false, false,
 		)
 		if verr != nil {
+			if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected && len(vres.pins) > 0 {
+				sess.catalogState.SetToolsWithSchemas(vres.pins, vres.pinStatuses, vres.toolAnnotations, vres.toolSchemas, false)
+			}
 			return verr
 		}
-		sess.catalogState.SetTools(vres.pins, vres.pinStatuses, vres.toolAnnotations)
+		sess.catalogState.SetToolsWithSchemas(vres.pins, vres.pinStatuses, vres.toolAnnotations, vres.toolSchemas, false)
 
 		if sess.sm.ToolCatalogState() != protocol.ToolCatalogStaleRevalidating {
 			return nil
@@ -1768,9 +2028,11 @@ func (h *HTTPProxyHandler) revalidateCatalogHTTP(
 
 func (h *HTTPProxyHandler) fetchInternalCatalogHTTP(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
+	inboundAuthHeader string,
 	redactor *policy.Redactor,
 	method string,
 	maxFrame int,
@@ -1782,6 +2044,11 @@ func (h *HTTPProxyHandler) fetchInternalCatalogHTTP(
 	}
 	revalCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
+
+	effectiveAuth := sess.effectiveInboundAuth(inboundAuthHeader, srv.ForwardClientAuth)
+	if entry, eerr := h.redactorEntryForServer(rt, serverID); eerr == nil {
+		redactor = h.requestScopedRedactor(entry, srv, effectiveAuth)
+	}
 
 	revalID := fmt.Sprintf("%s%d", reservedRevalIDPrefix, h.revalSeq.Add(1))
 	reqBytes, err := json.Marshal(struct {
@@ -1797,7 +2064,7 @@ func (h *HTTPProxyHandler) fetchInternalCatalogHTTP(
 		return protocol.JSONRPCEnvelope{}, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: fmt.Sprintf("failed to construct %s revalidation", method)}
 	}
 
-	resp, err := h.forwardUpstreamStream(revalCtx, serverID, srv, sess, sess.sm.NegotiatedVersion(), "", reqBytes)
+	resp, err := h.forwardUpstreamStream(revalCtx, rt, serverID, srv, sess, sess.sm.NegotiatedVersion(), effectiveAuth, reqBytes)
 	if err != nil {
 		if IsSSRFError(err) {
 			return protocol.JSONRPCEnvelope{}, err
@@ -1807,7 +2074,7 @@ func (h *HTTPProxyHandler) fetchInternalCatalogHTTP(
 
 	var upEnv protocol.JSONRPCEnvelope
 	if isSSEContentType(resp.Header) {
-		collected, _, _, cerr := h.collectSSEResponse(revalCtx, resp.Body, serverID, srv, sess, redactor, "", maxFrame, maxDepth)
+		collected, _, _, cerr := h.collectSSEResponse(revalCtx, resp.Body, rt, serverID, srv, sess, effectiveAuth, redactor, "", maxFrame, maxDepth)
 		_ = resp.Body.Close()
 		if cerr != nil {
 			return protocol.JSONRPCEnvelope{}, cerr
@@ -1842,9 +2109,11 @@ func (h *HTTPProxyHandler) fetchInternalCatalogHTTP(
 
 func (h *HTTPProxyHandler) revalidateResourcesHTTP(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
+	inboundAuthHeader string,
 	redactor *policy.Redactor,
 	maxFrame int,
 	maxDepth int,
@@ -1865,11 +2134,11 @@ func (h *HTTPProxyHandler) revalidateResourcesHTTP(
 			if !sess.catalogState.IsResourceMethodStale(method) {
 				continue
 			}
-			upEnv, err := h.fetchInternalCatalogHTTP(ctx, serverID, srv, sess, redactor, method, maxFrame, maxDepth)
+			upEnv, err := h.fetchInternalCatalogHTTP(ctx, rt, serverID, srv, sess, inboundAuthHeader, redactor, method, maxFrame, maxDepth)
 			if err != nil {
 				return err
 			}
-			pins, statuses, verr := validateAndProcessResourceCatalog(ctx, serverID, serverID, upEnv.Result, h.cfg, srv, h.pinStore)
+			pins, statuses, verr := validateAndProcessResourceCatalog(ctx, serverID, serverID, upEnv.Result, rt.cfg, srv, h.pinStore)
 			if verr != nil {
 				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
 					sess.catalogState.ApplyResourcesCatalog(method, pins, statuses, true, true, expectedEpoch, false)
@@ -1893,9 +2162,11 @@ func (h *HTTPProxyHandler) revalidateResourcesHTTP(
 
 func (h *HTTPProxyHandler) revalidatePromptsHTTP(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
+	inboundAuthHeader string,
 	redactor *policy.Redactor,
 	maxFrame int,
 	maxDepth int,
@@ -1912,11 +2183,11 @@ func (h *HTTPProxyHandler) revalidatePromptsHTTP(
 			return nil
 		}
 		expectedEpoch := sess.catalogState.PromptEpoch()
-		upEnv, err := h.fetchInternalCatalogHTTP(ctx, serverID, srv, sess, redactor, "prompts/list", maxFrame, maxDepth)
+		upEnv, err := h.fetchInternalCatalogHTTP(ctx, rt, serverID, srv, sess, inboundAuthHeader, redactor, "prompts/list", maxFrame, maxDepth)
 		if err != nil {
 			return err
 		}
-		pins, statuses, verr := validateAndProcessPromptCatalog(ctx, serverID, serverID, upEnv.Result, h.cfg, srv, h.pinStore)
+		pins, statuses, verr := validateAndProcessPromptCatalog(ctx, serverID, serverID, upEnv.Result, rt.cfg, srv, h.pinStore)
 		if verr != nil {
 			if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected {
 				sess.catalogState.ApplyPromptsList(pins, statuses, true, true, expectedEpoch, false)
@@ -1939,6 +2210,7 @@ func (h *HTTPProxyHandler) revalidatePromptsHTTP(
 
 func (h *HTTPProxyHandler) processUpstreamEnvelope(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
@@ -1951,40 +2223,46 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 	if len(bytes.TrimSpace(upEnv.Error)) == 0 && len(bytes.TrimSpace(upEnv.Result)) > 0 {
 		switch meta.method {
 		case "tools/list":
-			isMultiServer := h.cfg != nil && len(h.cfg.Servers) > 1
+			isMultiServer := rt.cfg != nil && len(rt.cfg.Servers) > 1
 			vres, verr := validateAndProcessToolsListFull(
 				ctx, serverID, serverID, upEnv.Result,
-				h.cfg, srv, h.pinStore, h.policyEngine, sess.nsMapper, sess.sm, h.validator,
-				isMultiServer, checkEpoch, reqEpochs.tool, true,
+				rt.cfg, srv, h.pinStore, rt.policyEngine, sess.nsMapper, sess.sm, h.validator,
+				isMultiServer, checkEpoch, reqEpochs.tool, true, meta.toolsListHasCursor,
 			)
 			if verr != nil {
+				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected && len(vres.pins) > 0 {
+					sess.catalogState.SetToolsWithSchemas(vres.pins, vres.pinStatuses, vres.toolAnnotations, vres.toolSchemas, meta.toolsListHasCursor)
+				}
 				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-				recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, meta.startTime)
+				rc, detail := extractReasonCodeAndDetail(verr, code)
+				recordInboundDenialAuditWithDetail(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, rc, detail, meta.startTime)
 				return verr
 			}
-			sess.catalogState.SetTools(vres.pins, vres.pinStatuses, vres.toolAnnotations)
+			sess.catalogState.SetToolsWithSchemas(vres.pins, vres.pinStatuses, vres.toolAnnotations, vres.toolSchemas, meta.toolsListHasCursor)
 			upEnv.Result = vres.rewritten
 		case "resources/list", "resources/templates/list":
-			pins, statuses, verr := validateAndProcessResourceCatalog(ctx, serverID, serverID, upEnv.Result, h.cfg, srv, h.pinStore)
+			pins, statuses, verr := validateAndProcessResourceCatalog(ctx, serverID, serverID, upEnv.Result, rt.cfg, srv, h.pinStore)
 			if verr != nil {
 				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected && sess.catalogState != nil {
 					sess.catalogState.ApplyResourcesCatalog(meta.method, pins, statuses, true, checkEpoch, reqEpochs.resource, true)
 				}
 				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-				recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, meta.startTime)
+				rc, detail := extractReasonCodeAndDetail(verr, code)
+				recordInboundDenialAuditWithDetail(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, rc, detail, meta.startTime)
 				return verr
 			}
 			if sess.catalogState != nil {
 				sess.catalogState.ApplyResourcesCatalog(meta.method, pins, statuses, false, checkEpoch, reqEpochs.resource, true)
 			}
 		case "prompts/list":
-			pins, statuses, verr := validateAndProcessPromptCatalog(ctx, serverID, serverID, upEnv.Result, h.cfg, srv, h.pinStore)
+			pins, statuses, verr := validateAndProcessPromptCatalog(ctx, serverID, serverID, upEnv.Result, rt.cfg, srv, h.pinStore)
 			if verr != nil {
 				if pe, ok := protocol.AsProtocolError(verr); ok && pe.Code == protocol.ErrRugPullDetected && sess.catalogState != nil {
 					sess.catalogState.ApplyPromptsList(pins, statuses, true, checkEpoch, reqEpochs.prompt, true)
 				}
 				code, _ := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-				recordInboundDenialAudit(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, meta.startTime)
+				rc, detail := extractReasonCodeAndDetail(verr, code)
+				recordInboundDenialAuditWithDetail(ctx, h.pipeClients.audit, h.standalone, sess.sessionID, serverID, meta.method, meta.method, nil, "low", 0, false, meta.rawID, code, rc, detail, meta.startTime)
 				return verr
 			}
 			if sess.catalogState != nil {
@@ -1996,7 +2274,7 @@ func (h *HTTPProxyHandler) processUpstreamEnvelope(
 	return processOutboundEnvelope(ctx, outboundPipelineInput{
 		ServerID:        serverID,
 		SessionID:       sess.sessionID,
-		Config:          h.cfg,
+		Config:          rt.cfg,
 		Server:          srv,
 		Redactor:        redactor,
 		TaintClient:     h.pipeClients.taint,
@@ -2014,9 +2292,11 @@ func (h *HTTPProxyHandler) streamSSE(
 	ctx context.Context,
 	w http.ResponseWriter,
 	body io.Reader,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
+	inboundAuthHeader string,
 	redactor *policy.Redactor,
 	meta outboundCallMeta,
 	reqID json.RawMessage,
@@ -2062,13 +2342,13 @@ func (h *HTTPProxyHandler) streamSSE(
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			code, msg := extractProtoErr(err, protocol.ErrInvalidRequest)
+			code, _ := extractProtoErr(err, protocol.ErrInvalidRequest)
 			wg.Wait()
 			writeMu.Lock()
 			already := wroteHeaders
 			writeMu.Unlock()
 			if !already {
-				writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), reqID, code, msg)
+				writeHTTPProtoError(w, httpStatusForJSONRPCCode(code), reqID, err, code)
 				return
 			}
 			break
@@ -2116,18 +2396,18 @@ func (h *HTTPProxyHandler) streamSSE(
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						revErr := h.evaluateReverseRequest(ctx, serverID, srv, sess, evCopy.Method, evCopy.Params)
+						revErr := h.evaluateReverseRequest(ctx, rt, serverID, srv, sess, evCopy.Method, evCopy.Params)
 						if revErr != nil {
 							revErrMu.Lock()
 							lastReverseErr = revErr
 							revErrMu.Unlock()
-							code, msg := extractProtoErr(revErr, protocol.ErrPolicyDenied)
-							h.postReverseErrorUpstream(ctx, serverID, srv, sess, evCopy.ID, code, msg)
+							code, _ := extractProtoErr(revErr, protocol.ErrPolicyDenied)
+							h.postReverseErrorUpstream(ctx, rt, serverID, srv, sess, inboundAuthHeader, evCopy.ID, revErr, code)
 							return
 						}
-						idKey, validID := sess.addPendingReverse(evCopy.ID)
+						idKey, validID := sess.addPendingReverse(evCopy.ID, evCopy.Method)
 						if !validID {
-							h.postReverseErrorUpstream(ctx, serverID, srv, sess, evCopy.ID, protocol.ErrHITLTimeoutOrRejected, "reverse request missing valid id")
+							h.postReverseErrorUpstream(ctx, rt, serverID, srv, sess, inboundAuthHeader, evCopy.ID, nil, protocol.ErrHITLTimeoutOrRejected)
 							return
 						}
 						if _, rerr := redactor.RedactEnvelope(serverID, sid, evCopy.Method, evCopy); rerr != nil {
@@ -2143,7 +2423,7 @@ func (h *HTTPProxyHandler) streamSSE(
 					continue
 				}
 
-				idKey, validID := sess.addPendingReverse(evEnv.ID)
+				idKey, validID := sess.addPendingReverse(evEnv.ID, evEnv.Method)
 				if !validID {
 					continue
 				}
@@ -2163,9 +2443,8 @@ func (h *HTTPProxyHandler) streamSSE(
 
 		// JSON-RPC response on SSE stream.
 		isCatalogList := meta.method == "tools/list" || meta.method == "resources/list" || meta.method == "resources/templates/list" || meta.method == "prompts/list"
-		if verr := h.processUpstreamEnvelope(ctx, serverID, srv, sess, redactor, meta, &evEnv, isCatalogList, reqEpochs); verr != nil {
-			code, msg := extractProtoErr(verr, protocol.ErrToolPoisoningDetected)
-			if errPayload, merr := protocol.MarshalErrorResponse(evEnv.ID, code, msg); merr == nil {
+		if verr := h.processUpstreamEnvelope(ctx, rt, serverID, srv, sess, redactor, meta, &evEnv, isCatalogList, reqEpochs); verr != nil {
+			if errPayload, merr := marshalProtoErrorResponse(evEnv.ID, verr, protocol.ErrToolPoisoningDetected); merr == nil {
 				emitFrame(ev.event, ev.id, errPayload)
 				clientResponded = true
 			}
@@ -2185,15 +2464,15 @@ func (h *HTTPProxyHandler) streamSSE(
 	revErrMu.Unlock()
 
 	if !headersAlreadySent && !clientResponded && revErr != nil {
-		code, msg := extractProtoErr(revErr, protocol.ErrPolicyDenied)
+		code, _ := extractProtoErr(revErr, protocol.ErrPolicyDenied)
 		writeMu.Lock()
 		already := wroteHeaders
 		writeMu.Unlock()
 		if !already {
-			writeHTTPJSONRPCError(w, httpStatusForJSONRPCCode(code), reqID, code, msg)
+			writeHTTPProtoError(w, httpStatusForJSONRPCCode(code), reqID, revErr, code)
 			return
 		}
-		if errPayload, merr := protocol.MarshalErrorResponse(reqID, code, msg); merr == nil {
+		if errPayload, merr := marshalProtoErrorResponse(reqID, revErr, code); merr == nil {
 			emitFrame("message", "", errPayload)
 		}
 	}
@@ -2202,9 +2481,11 @@ func (h *HTTPProxyHandler) streamSSE(
 func (h *HTTPProxyHandler) collectSSEResponse(
 	ctx context.Context,
 	body io.Reader,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
+	inboundAuthHeader string,
 	redactor *policy.Redactor,
 	reqMethod string,
 	maxFrame int,
@@ -2250,13 +2531,13 @@ func (h *HTTPProxyHandler) collectSSEResponse(
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						rErr := h.evaluateReverseRequest(ctx, serverID, srv, sess, evCopy.Method, evCopy.Params)
+						rErr := h.evaluateReverseRequest(ctx, rt, serverID, srv, sess, evCopy.Method, evCopy.Params)
 						if rErr != nil {
 							revErrMu.Lock()
 							lastReverseErr = rErr
 							revErrMu.Unlock()
-							code, msg := extractProtoErr(rErr, protocol.ErrPolicyDenied)
-							h.postReverseErrorUpstream(ctx, serverID, srv, sess, evCopy.ID, code, msg)
+							code, _ := extractProtoErr(rErr, protocol.ErrPolicyDenied)
+							h.postReverseErrorUpstream(ctx, rt, serverID, srv, sess, inboundAuthHeader, evCopy.ID, rErr, code)
 							return
 						}
 						sid := ""
@@ -2264,9 +2545,9 @@ func (h *HTTPProxyHandler) collectSSEResponse(
 						if sess != nil {
 							sid = sess.sessionID
 							var validID bool
-							idKey, validID = sess.addPendingReverse(evCopy.ID)
+							idKey, validID = sess.addPendingReverse(evCopy.ID, evCopy.Method)
 							if !validID {
-								h.postReverseErrorUpstream(ctx, serverID, srv, sess, evCopy.ID, protocol.ErrHITLTimeoutOrRejected, "reverse request missing valid id")
+								h.postReverseErrorUpstream(ctx, rt, serverID, srv, sess, inboundAuthHeader, evCopy.ID, nil, protocol.ErrHITLTimeoutOrRejected)
 								return
 							}
 						}
@@ -2291,7 +2572,7 @@ func (h *HTTPProxyHandler) collectSSEResponse(
 				if sess != nil {
 					sid = sess.sessionID
 					var validID bool
-					idKey, validID = sess.addPendingReverse(evCopy.ID)
+					idKey, validID = sess.addPendingReverse(evCopy.ID, evCopy.Method)
 					if !validID {
 						continue
 					}
@@ -2329,13 +2610,15 @@ func (h *HTTPProxyHandler) collectSSEResponse(
 
 func (h *HTTPProxyHandler) evaluateReverseRequest(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
 	method string,
 	params json.RawMessage,
 ) error {
-	hitlSec := h.cfg.Daemon.HitlTimeoutSec
+	startTime := time.Now()
+	hitlSec := rt.cfg.Daemon.HitlTimeoutSec
 	if hitlSec <= 0 {
 		hitlSec = config.DefaultHitlTimeoutSec
 	}
@@ -2346,19 +2629,61 @@ func (h *HTTPProxyHandler) evaluateReverseRequest(
 	if sess != nil {
 		sid = sess.sessionID
 	}
-	return policy.EvaluateReverseRequest(revCtx, srv, serverID, sid, method, params, h.effectiveApprover)
+	err := policy.EvaluateReverseRequest(revCtx, srv, serverID, sid, method, params, h.effectiveApprover)
+	if err != nil {
+		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+		rc := "RULE_REVERSE_DENIED"
+		if code == protocol.ErrHITLTimeoutOrRejected {
+			rc = "RULE_HITL_REJECTED"
+		}
+		recordInboundDenialAuditWithDetail(
+			ctx, h.pipeClients.audit, h.standalone, sid, serverID,
+			method, method, params, "high", 0, false,
+			nil, code, rc, sanitizeAuditDetail(err.Error(), 512), startTime,
+		)
+		return &protocol.ProtocolError{
+			Code:    code,
+			Message: err.Error(),
+			Data: &protocol.ProtocolErrorData{
+				RuleID:      rc,
+				ServerID:    serverID,
+				ToolName:    method,
+				Remediation: fmt.Sprintf("Configure servers.%s.reverse_requests or approve via HITL", serverID),
+			},
+		}
+	}
+	_ = emitAuditRecord(ctx, h.pipeClients.audit, h.standalone, ipc.AuditRecord{
+		SessionID:     sid,
+		ServerID:      serverID,
+		ToolName:      method,
+		ArgsSHA256:    sha256Hex(params),
+		Decision:      "HITL_APPROVE",
+		RiskLevel:     "high",
+		LatencyUs:     time.Since(startTime).Microseconds(),
+		OperationName: method,
+		ReasonCode:    "RULE_REVERSE_HITL_APPROVED",
+	}, false)
+	return nil
 }
 
 func (h *HTTPProxyHandler) postReverseErrorUpstream(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
+	inboundAuthHeader string,
 	reqID json.RawMessage,
-	code int,
-	msg string,
+	revErr error,
+	fallbackCode int,
 ) {
-	payload, err := protocol.MarshalErrorResponse(reqID, code, msg)
+	var payload []byte
+	var err error
+	if revErr != nil {
+		payload, err = marshalProtoErrorResponse(reqID, revErr, fallbackCode)
+	} else {
+		payload, err = protocol.MarshalErrorResponse(reqID, fallbackCode, "reverse request missing valid id")
+	}
 	if err != nil {
 		return
 	}
@@ -2368,7 +2693,8 @@ func (h *HTTPProxyHandler) postReverseErrorUpstream(
 	if sess != nil {
 		protoVer = sess.sm.NegotiatedVersion()
 	}
-	_, _, _, _ = h.forwardUpstream(postCtx, serverID, srv, sess, protoVer, payload, config.DefaultMaxFrameBytes)
+	effectiveAuth := sess.effectiveInboundAuth(inboundAuthHeader, srv.ForwardClientAuth)
+	_, _, _, _ = h.forwardUpstreamWithAuth(postCtx, rt, serverID, srv, sess, protoVer, effectiveAuth, payload, config.DefaultMaxFrameBytes)
 }
 
 func resolveServerUpstreamAuth(cfg *config.Config, serverID string, lookupEnv func(string) (string, bool)) (serverUpstreamAuth, error) {
@@ -2515,15 +2841,15 @@ func resolveServerUpstreamAuth(cfg *config.Config, serverID string, lookupEnv fu
 	}, nil
 }
 
-func (h *HTTPProxyHandler) redactorEntryForServer(serverID string) (*serverRedactorEntry, error) {
-	h.redactorsMu.RLock()
-	entry, ok := h.redactors[serverID]
-	h.redactorsMu.RUnlock()
+func (h *HTTPProxyHandler) redactorEntryForServer(rt *httpRuntimeState, serverID string) (*serverRedactorEntry, error) {
+	rt.redactorsMu.RLock()
+	entry, ok := rt.redactors[serverID]
+	rt.redactorsMu.RUnlock()
 	if ok {
 		return entry, nil
 	}
 
-	auth, err := resolveServerUpstreamAuth(h.cfg, serverID, os.LookupEnv)
+	auth, err := resolveServerUpstreamAuth(rt.cfg, serverID, os.LookupEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -2534,18 +2860,18 @@ func (h *HTTPProxyHandler) redactorEntryForServer(serverID string) (*serverRedac
 		redactor:    policy.NewRedactor(baseSecrets, h.onSecretLeak),
 	}
 
-	h.redactorsMu.Lock()
-	if existing, exists := h.redactors[serverID]; exists {
-		h.redactorsMu.Unlock()
+	rt.redactorsMu.Lock()
+	if existing, exists := rt.redactors[serverID]; exists {
+		rt.redactorsMu.Unlock()
 		return existing, nil
 	}
-	h.redactors[serverID] = entry
-	h.redactorsMu.Unlock()
+	rt.redactors[serverID] = entry
+	rt.redactorsMu.Unlock()
 	return entry, nil
 }
 
 func (h *HTTPProxyHandler) redactorForServer(serverID string) (*policy.Redactor, error) {
-	entry, err := h.redactorEntryForServer(serverID)
+	entry, err := h.redactorEntryForServer(h.runtimeState(), serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -2648,8 +2974,17 @@ func (h *HTTPProxyHandler) getOrCreateSessionMapper(sessionID string) *scanner.N
 	return m
 }
 
+func validateServerUpstreamURL(srv config.ServerConfig) (*url.URL, error) {
+	ssrfOpts, err := SSRFOptionsFromServer(srv.AllowPrivateUpstream, srv.AllowedUpstreamCIDRs, srv.AllowedUpstreamHosts)
+	if err != nil {
+		return nil, err
+	}
+	return ValidateUpstreamURLWithOptions(srv.UpstreamURL, ssrfOpts)
+}
+
 func (h *HTTPProxyHandler) forwardUpstreamStream(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
@@ -2657,11 +2992,11 @@ func (h *HTTPProxyHandler) forwardUpstreamStream(
 	inboundAuthHeader string,
 	payload []byte,
 ) (*http.Response, error) {
-	if _, err := ValidateUpstreamURL(srv.UpstreamURL, srv.AllowPrivateUpstream); err != nil {
+	if _, err := validateServerUpstreamURL(srv); err != nil {
 		return nil, err
 	}
 
-	entry, err := h.redactorEntryForServer(serverID)
+	entry, err := h.redactorEntryForServer(rt, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -2681,20 +3016,22 @@ func (h *HTTPProxyHandler) forwardUpstreamStream(
 		req.Header.Set("MCP-Protocol-Version", protoVersion)
 	}
 
-	client := h.httpClientForServer(serverID, srv)
+	client := h.httpClientForServer(rt, serverID, srv)
 	return client.Do(req)
 }
 
-func (h *HTTPProxyHandler) forwardUpstream(
+func (h *HTTPProxyHandler) forwardUpstreamWithAuth(
 	ctx context.Context,
+	rt *httpRuntimeState,
 	serverID string,
 	srv config.ServerConfig,
 	sess *httpSession,
 	protoVersion string,
+	inboundAuthHeader string,
 	payload []byte,
 	maxFrame int,
 ) ([]byte, http.Header, int, error) {
-	resp, err := h.forwardUpstreamStream(ctx, serverID, srv, sess, protoVersion, "", payload)
+	resp, err := h.forwardUpstreamStream(ctx, rt, serverID, srv, sess, protoVersion, inboundAuthHeader, payload)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -2808,13 +3145,34 @@ func isSSEContentType(hdr http.Header) bool {
 	return strings.EqualFold(mt, "text/event-stream")
 }
 
-func (h *HTTPProxyHandler) httpClientForServer(serverID string, srv config.ServerConfig) *http.Client {
+func (h *HTTPProxyHandler) httpClientForServer(args ...any) *http.Client {
+	// 兼容旧单测签名 (serverID, srv) 与内部新签名 (rt, serverID, srv)。
+	var (
+		rt       *httpRuntimeState
+		serverID string
+		srv      config.ServerConfig
+	)
+	switch len(args) {
+	case 2:
+		rt = h.runtimeState()
+		serverID, _ = args[0].(string)
+		srv, _ = args[1].(config.ServerConfig)
+	case 3:
+		rt, _ = args[0].(*httpRuntimeState)
+		serverID, _ = args[1].(string)
+		srv, _ = args[2].(config.ServerConfig)
+	default:
+		rt = h.runtimeState()
+	}
 	if h.overrideClient != nil {
 		return h.overrideClient
 	}
-	h.clientsMu.RLock()
-	c, ok := h.clients[serverID]
-	h.clientsMu.RUnlock()
+	if rt == nil {
+		rt = h.runtimeState()
+	}
+	rt.clientsMu.RLock()
+	c, ok := rt.clients[serverID]
+	rt.clientsMu.RUnlock()
 	if ok {
 		return c
 	}
@@ -2832,49 +3190,73 @@ func (h *HTTPProxyHandler) httpClientForServer(serverID string, srv config.Serve
 		}
 		sort.Strings(stripHeaders)
 	}
+	ssrfOpts, _ := SSRFOptionsFromServer(srv.AllowPrivateUpstream, srv.AllowedUpstreamCIDRs, srv.AllowedUpstreamHosts)
 	c = NewSSRFHTTPClientWithOptions(SSRFClientOptions{
-		AllowPrivate:                    srv.AllowPrivateUpstream,
+		AllowPrivate:                    ssrfOpts.AllowPrivate,
+		AllowedCIDRs:                    ssrfOpts.AllowedCIDRs,
+		AllowedHosts:                    ssrfOpts.AllowedHosts,
 		AllowRedirects:                  srv.AllowRedirects,
 		MaxRedirects:                    srv.MaxRedirects,
 		Timeout:                         timeout,
 		StripHeadersOnCrossHostRedirect: stripHeaders,
 	})
 
-	h.clientsMu.Lock()
-	if existing, exists := h.clients[serverID]; exists {
-		h.clientsMu.Unlock()
+	rt.clientsMu.Lock()
+	if existing, exists := rt.clients[serverID]; exists {
+		rt.clientsMu.Unlock()
 		return existing
 	}
-	h.clients[serverID] = c
-	h.clientsMu.Unlock()
+	rt.clients[serverID] = c
+	rt.clientsMu.Unlock()
 	return c
 }
 
-func (h *HTTPProxyHandler) streamClientForServer(serverID string, srv config.ServerConfig) *http.Client {
+func (h *HTTPProxyHandler) streamClientForServer(rt *httpRuntimeState, serverID string, srv config.ServerConfig) *http.Client {
 	if h.overrideClient != nil {
 		return h.overrideClient
 	}
-	h.streamClientsMu.RLock()
-	c, ok := h.streamClients[serverID]
-	h.streamClientsMu.RUnlock()
+	if rt == nil {
+		rt = h.runtimeState()
+	}
+	rt.streamClientsMu.RLock()
+	c, ok := rt.streamClients[serverID]
+	rt.streamClientsMu.RUnlock()
 	if ok {
 		return c
 	}
 
-	base := h.httpClientForServer(serverID, srv)
-	c = &http.Client{
-		Transport:     base.Transport,
-		CheckRedirect: base.CheckRedirect,
-		Timeout:       0, // bounded by request context & ResponseHeaderTimeout
+	headerTimeoutMs := max(srv.StreamTimeoutMs, max(srv.TimeoutMs, 30000))
+	stripHeaders := []string{"X-Api-Key", "X-Auth-Token"}
+	if len(srv.UpstreamHeaders) > 0 {
+		for k := range srv.UpstreamHeaders {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				stripHeaders = append(stripHeaders, trimmed)
+			}
+		}
+		sort.Strings(stripHeaders)
 	}
+	ssrfOpts, _ := SSRFOptionsFromServer(srv.AllowPrivateUpstream, srv.AllowedUpstreamCIDRs, srv.AllowedUpstreamHosts)
+	c = NewSSRFHTTPClientWithOptions(SSRFClientOptions{
+		AllowPrivate:                    ssrfOpts.AllowPrivate,
+		AllowedCIDRs:                    ssrfOpts.AllowedCIDRs,
+		AllowedHosts:                    ssrfOpts.AllowedHosts,
+		AllowRedirects:                  srv.AllowRedirects,
+		MaxRedirects:                    srv.MaxRedirects,
+		Timeout:                         5 * time.Second,
+		DialTimeout:                     5 * time.Second,
+		TLSHandshakeTimeout:             5 * time.Second,
+		ResponseHeaderTimeout:           time.Duration(headerTimeoutMs) * time.Millisecond,
+		DisableClientTimeout:            true,
+		StripHeadersOnCrossHostRedirect: stripHeaders,
+	})
 
-	h.streamClientsMu.Lock()
-	if existing, exists := h.streamClients[serverID]; exists {
-		h.streamClientsMu.Unlock()
+	rt.streamClientsMu.Lock()
+	if existing, exists := rt.streamClients[serverID]; exists {
+		rt.streamClientsMu.Unlock()
 		return existing
 	}
-	h.streamClients[serverID] = c
-	h.streamClientsMu.Unlock()
+	rt.streamClients[serverID] = c
+	rt.streamClientsMu.Unlock()
 	return c
 }
 
@@ -2887,6 +3269,79 @@ func (h *HTTPProxyHandler) isSessionExpired(s *httpSession, now time.Time) bool 
 		return false
 	}
 	return now.Sub(time.Unix(0, last)) >= h.sessionTTL
+}
+
+func (h *HTTPProxyHandler) maybeEvictExpiredSessions() {
+	nowNano := h.now().UnixNano()
+	prev := h.lastEvictNano.Load()
+	if prev != 0 && nowNano-prev < int64(httpEvictThrottleInterval) {
+		return
+	}
+	if h.lastEvictNano.CompareAndSwap(prev, nowNano) {
+		h.EvictExpiredSessions()
+	}
+}
+
+func (h *HTTPProxyHandler) insertSessionBounded(mcpSessionID string, sess *httpSession) {
+	var evicted []*httpSession
+	var orphanCandidateIDs []string
+
+	h.sessionsMu.Lock()
+	for len(h.sessions) >= maxHTTPSessions {
+		var oldestID string
+		var oldestNano int64
+		first := true
+		for id, cur := range h.sessions {
+			curLast := cur.lastActive.Load()
+			if first || curLast < oldestNano {
+				first = false
+				oldestID = id
+				oldestNano = curLast
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		if old := h.sessions[oldestID]; old != nil {
+			evicted = append(evicted, old)
+			if old.sessionID != "" {
+				orphanCandidateIDs = append(orphanCandidateIDs, old.sessionID)
+			}
+		}
+		delete(h.sessions, oldestID)
+	}
+	h.sessions[mcpSessionID] = sess
+
+	var orphans []string
+	if len(orphanCandidateIDs) > 0 {
+		activeSIDs := make(map[string]struct{}, len(h.sessions))
+		for _, s := range h.sessions {
+			if s.sessionID != "" {
+				activeSIDs[s.sessionID] = struct{}{}
+			}
+		}
+		seen := make(map[string]struct{}, len(orphanCandidateIDs))
+		for _, sid := range orphanCandidateIDs {
+			if _, alive := activeSIDs[sid]; !alive {
+				if _, dup := seen[sid]; !dup {
+					seen[sid] = struct{}{}
+					orphans = append(orphans, sid)
+				}
+			}
+		}
+	}
+	h.sessionsMu.Unlock()
+
+	for _, old := range evicted {
+		old.clearInboundAuthHeader()
+	}
+	if len(orphans) > 0 {
+		h.sessionCatalogsMu.Lock()
+		for _, sid := range orphans {
+			delete(h.sessionCatalogs, sid)
+		}
+		h.sessionCatalogsMu.Unlock()
+	}
 }
 
 func (h *HTTPProxyHandler) removeSession(mcpSessionID string) {
@@ -2910,6 +3365,9 @@ func (h *HTTPProxyHandler) removeSession(mcpSessionID string) {
 	}
 	h.sessionsMu.Unlock()
 
+	if sess != nil {
+		sess.clearInboundAuthHeader()
+	}
 	if orphanSessionID != "" {
 		h.sessionCatalogsMu.Lock()
 		delete(h.sessionCatalogs, orphanSessionID)
@@ -2923,10 +3381,12 @@ func (h *HTTPProxyHandler) EvictExpiredSessions() int {
 	now := h.now()
 	h.sessionsMu.Lock()
 	var expiredIDs []string
+	var expiredSessions []*httpSession
 	var candidateSessionIDs []string
 	for mcpID, s := range h.sessions {
 		if h.isSessionExpired(s, now) {
 			expiredIDs = append(expiredIDs, mcpID)
+			expiredSessions = append(expiredSessions, s)
 			if s.sessionID != "" {
 				candidateSessionIDs = append(candidateSessionIDs, s.sessionID)
 			}
@@ -2955,6 +3415,9 @@ func (h *HTTPProxyHandler) EvictExpiredSessions() int {
 	}
 	h.sessionsMu.Unlock()
 
+	for _, s := range expiredSessions {
+		s.clearInboundAuthHeader()
+	}
 	if len(orphans) > 0 {
 		h.sessionCatalogsMu.Lock()
 		for _, sid := range orphans {
@@ -2982,9 +3445,11 @@ func (h *HTTPProxyHandler) getSession(mcpSessionID string) (*httpSession, bool) 
 
 	h.sessionsMu.Lock()
 	s, ok = h.sessions[mcpSessionID]
+	var expiredSess *httpSession
 	var orphanSessionID string
 	if ok {
 		if h.isSessionExpired(s, now) {
+			expiredSess = s
 			delete(h.sessions, mcpSessionID)
 			if s.sessionID != "" {
 				stillReferenced := false
@@ -3006,6 +3471,9 @@ func (h *HTTPProxyHandler) getSession(mcpSessionID string) (*httpSession, bool) 
 	}
 	h.sessionsMu.Unlock()
 
+	if expiredSess != nil {
+		expiredSess.clearInboundAuthHeader()
+	}
 	if orphanSessionID != "" {
 		h.sessionCatalogsMu.Lock()
 		delete(h.sessionCatalogs, orphanSessionID)
@@ -3076,15 +3544,15 @@ func (h *HTTPProxyHandler) isAllowedHost(hostHeader string) bool {
 	return host == "127.0.0.1" || strings.EqualFold(host, "localhost") || host == "::1"
 }
 
-func (h *HTTPProxyHandler) isAllowedOrigin(origin, reqHost string) bool {
+func (h *HTTPProxyHandler) isAllowedOrigin(rt *httpRuntimeState, origin, reqHost string) bool {
 	if origin == "" || strings.EqualFold(origin, "null") {
 		return false
 	}
 	if !h.isAllowedHost(reqHost) {
 		return false
 	}
-	if len(h.allowedOrigins) > 0 {
-		_, ok := h.allowedOrigins[origin]
+	if rt != nil && len(rt.allowedOrigins) > 0 {
+		_, ok := rt.allowedOrigins[origin]
 		return ok
 	}
 
@@ -3116,6 +3584,21 @@ func writeHTTPJSONRPCError(w http.ResponseWriter, statusCode int, id json.RawMes
 	payload, err := protocol.MarshalErrorResponse(id, code, message)
 	if err != nil {
 		http.Error(w, message, statusCode)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_, _ = w.Write(payload)
+}
+
+func writeHTTPProtoError(w http.ResponseWriter, statusCode int, id json.RawMessage, err error, fallbackCode int) {
+	payload, merr := marshalProtoErrorResponse(id, err, fallbackCode)
+	if merr != nil {
+		msg := "internal error"
+		if err != nil {
+			msg = err.Error()
+		}
+		http.Error(w, msg, statusCode)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

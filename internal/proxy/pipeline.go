@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
@@ -676,6 +677,7 @@ type toolsCallPipelineInput struct {
 	RawParams           json.RawMessage
 	RevalidateFn        func(context.Context) error
 	RecheckPinsFn       func(context.Context) error
+	DriftGate           *driftRecheckGate
 }
 
 type toolsCallPipelineOutput struct {
@@ -685,11 +687,42 @@ type toolsCallPipelineOutput struct {
 	Tags               []string
 	RiskLevel          string
 	Decision           string
+	ReasonCode         string
+	Detail             string
 	ArgsSHA256         string
 	TaintFlags         uint32
 	SensitiveRead      bool
+	OpenWorld          bool
 	ClassifierTimedOut bool
 	PreAudited         bool
+}
+
+const defaultDriftRecheckInterval = time.Second
+
+type driftRecheckGate struct {
+	lastCheckUnixNano atomic.Int64
+}
+
+func newDriftRecheckGate() *driftRecheckGate {
+	return &driftRecheckGate{}
+}
+
+func (g *driftRecheckGate) Allow(now time.Time) bool {
+	if g == nil {
+		return true
+	}
+	nowNano := now.UnixNano()
+	prev := g.lastCheckUnixNano.Load()
+	if prev > 0 && nowNano-prev < int64(defaultDriftRecheckInterval) {
+		return false
+	}
+	return g.lastCheckUnixNano.CompareAndSwap(prev, nowNano)
+}
+
+func (g *driftRecheckGate) Reset() {
+	if g != nil {
+		g.lastCheckUnixNano.Store(0)
+	}
 }
 
 func canonicalRiskTag(tag string) string {
@@ -760,7 +793,8 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 	auditFail := func(err error) error {
 		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
 		if code != protocol.ErrAuditLedgerUnavailable {
-			recordInboundDenialAudit(
+			rc, detail := extractReasonCodeAndDetail(err, code)
+			recordInboundDenialAuditWithDetail(
 				ctx,
 				in.Clients.audit,
 				in.Standalone,
@@ -774,6 +808,8 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				classifierTimedOut,
 				in.RequestID,
 				code,
+				rc,
+				detail,
 				startTime,
 			)
 		}
@@ -795,6 +831,12 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrKillSwitchActive,
 			Message: "kill switch active",
+			Data: &protocol.ProtocolErrorData{
+				RuleID:      "RULE_KILL_SWITCH",
+				ServerID:    in.ServerID,
+				ToolName:    resolvedToolName,
+				Remediation: "Clear kill switch with `wardcage daemon resume` after incident review",
+			},
 		})
 	}
 
@@ -806,10 +848,23 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			}
 		}
 		if in.SM.ToolCatalogState() == protocol.ToolCatalogDriftBlocked {
-			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
-				Code:    protocol.ErrRugPullDetected,
-				Message: "tool catalog drift detected",
-			})
+			if in.RecheckPinsFn != nil && (in.DriftGate == nil || in.DriftGate.Allow(time.Now())) {
+				if rerr := in.RecheckPinsFn(ctx); rerr != nil {
+					return toolsCallPipelineOutput{}, auditFail(rerr)
+				}
+			}
+			if in.SM.ToolCatalogState() == protocol.ToolCatalogDriftBlocked {
+				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+					Code:    protocol.ErrRugPullDetected,
+					Message: "tool catalog drift detected",
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_DRIFT_BLOCKED",
+						ServerID:    in.ServerID,
+						ToolName:    resolvedToolName,
+						Remediation: fmt.Sprintf("Inspect schema diff and run `wardcage trust --server-id %s --force` to approve", in.ServerID),
+					},
+				})
+			}
 		}
 		if in.SM.ToolCatalogState() == protocol.ToolCatalogStaleRevalidating {
 			if in.RevalidateFn != nil {
@@ -854,6 +909,12 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: tool %q not registered for server %q", callParams.Name, in.ServerID),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_UNMAPPED_TOOL",
+					ServerID:    in.ServerID,
+					ToolName:    callParams.Name,
+					Remediation: "Call tools/list first to register server tool mappings",
+				},
 			})
 		}
 		resolved, ok := in.NSMapper.Resolve(in.ServerID, callParams.Name)
@@ -861,6 +922,12 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: unmapped or forged tool name %q for server %q", callParams.Name, in.ServerID),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_UNMAPPED_TOOL",
+					ServerID:    in.ServerID,
+					ToolName:    callParams.Name,
+					Remediation: "Use a tool name exposed by tools/list for this server",
+				},
 			})
 		}
 		rawToolName = resolved
@@ -892,11 +959,23 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrRugPullDetected,
 				Message: fmt.Sprintf("tool %q on server %q is DRIFT_BLOCKED; run 'wardcage trust --server-id %s --tool %s --force' after reviewing schema diff", rawToolName, in.ServerID, in.ServerID, rawToolName),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_DRIFT_BLOCKED",
+					ServerID:    in.ServerID,
+					ToolName:    rawToolName,
+					Remediation: fmt.Sprintf("Run `wardcage trust --server-id %s --tool %s --force` after reviewing schema diff", in.ServerID, rawToolName),
+				},
 			})
 		case scanner.PinStatusPendingTrust:
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("tool %q on server %q is PENDING_TRUST after compatible schema change; run 'wardcage trust --server-id %s --tool %s' to approve", rawToolName, in.ServerID, in.ServerID, rawToolName),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_PENDING_TRUST",
+					ServerID:    in.ServerID,
+					ToolName:    rawToolName,
+					Remediation: fmt.Sprintf("Run `wardcage trust --server-id %s --tool %s` to approve", in.ServerID, rawToolName),
+				},
 			})
 		}
 	}
@@ -1087,6 +1166,12 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrPathTraversalOrSymlink,
 				Message: "no allowed_workspace_roots configured for path-scoped tool",
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_PATH_BOUNDARY",
+					ServerID:    in.ServerID,
+					ToolName:    rawToolName,
+					Remediation: "Configure security.allowed_workspace_roots in wardcage.yaml",
+				},
 			})
 		}
 
@@ -1115,34 +1200,72 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 					}
 					if verr != nil {
 						code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
-						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+							Code:    code,
+							Message: msg,
+							Data: &protocol.ProtocolErrorData{
+								RuleID:      "RULE_PATH_BOUNDARY",
+								ServerID:    in.ServerID,
+								ToolName:    rawToolName,
+								Field:       field,
+								Remediation: "Ensure target path stays within configured allowed_workspace_roots",
+							},
+						})
 					}
 					physPath, perr = sandbox.PreForwardCheckWithOptions(effectiveRoots, cleanPath, sandbox.PathCheckOptions{
-						AllowIntraWorkspaceSymlinks: allowIntraSymlinks,
-						BlockSensitiveWrites:       isWriteOp,
+						AllowIntraWorkspaceSymlinks:  allowIntraSymlinks,
+						AllowIntraWorkspaceHardlinks: !isWriteOp,
+						BlockSensitiveWrites:         isWriteOp,
 					})
 				} else {
 					// NEVER percent-decode local tools/call paths: ValidateLocalPath preserves literal filenames.
 					cleanPath, _, verr = sandbox.ValidateLocalPath(effectiveRoots, rawPath)
 					if verr != nil {
 						code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
-						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+							Code:    code,
+							Message: msg,
+							Data: &protocol.ProtocolErrorData{
+								RuleID:      "RULE_PATH_BOUNDARY",
+								ServerID:    in.ServerID,
+								ToolName:    rawToolName,
+								Field:       field,
+								Remediation: "Ensure target path stays within configured allowed_workspace_roots",
+							},
+						})
 					}
 					physPath, perr = sandbox.PreForwardCheck(effectiveRoots, rawPath)
 				}
 				if perr != nil {
 					code, msg := extractProtoErr(perr, protocol.ErrPathTraversalOrSymlink)
-					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+					return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+						Code:    code,
+						Message: msg,
+						Data: &protocol.ProtocolErrorData{
+							RuleID:      "RULE_PATH_BOUNDARY",
+							ServerID:    in.ServerID,
+							ToolName:    rawToolName,
+							Field:       field,
+							Remediation: "Ensure path is not a forbidden symlink, hardlink, or sensitive host file",
+						},
+					})
 				}
 				if len(evalRes.PathPrefixes) > 0 {
 					if !matchesAnyPathPrefix(evalRes.PathPrefixes, cleanPath) {
 						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 							Code:    protocol.ErrPolicyDenied,
 							Message: fmt.Sprintf("policy denied: path %q outside tool path_prefixes", cleanPath),
+							Data: &protocol.ProtocolErrorData{
+								RuleID:      "RULE_PATH_BOUNDARY",
+								ServerID:    in.ServerID,
+								ToolName:    rawToolName,
+								Field:       field,
+								Remediation: "Target path must match declared tool path_prefixes",
+							},
 						})
 					}
 				}
-				if !isWriteOp && isSensitiveLocalPathOrURI(physPath) {
+				if !isWriteOp && isSensitiveLocalPathOrURIWithProfile(physPath, effectiveProfile) {
 					sensitiveReadDetected = true
 				}
 				checked = append(checked, physPath)
@@ -1167,12 +1290,32 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				for _, rawPath := range rawPaths {
 					if serr := sandbox.CheckSensitiveHostPath(rawPath); serr != nil {
 						code, msg := extractProtoErr(serr, protocol.ErrPathTraversalOrSymlink)
-						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+						return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+							Code:    code,
+							Message: msg,
+							Data: &protocol.ProtocolErrorData{
+								RuleID:      "RULE_PATH_BOUNDARY",
+								ServerID:    in.ServerID,
+								ToolName:    rawToolName,
+								Field:       field,
+								Remediation: "Access to sensitive host paths is blocked",
+							},
+						})
 					}
 					if isWriteOp {
 						if werr := sandbox.CheckSensitiveWriteTarget(rawPath); werr != nil {
 							code, msg := extractProtoErr(werr, protocol.ErrPathTraversalOrSymlink)
-							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+								Code:    code,
+								Message: msg,
+								Data: &protocol.ProtocolErrorData{
+									RuleID:      "RULE_PATH_BOUNDARY",
+									ServerID:    in.ServerID,
+									ToolName:    rawToolName,
+									Field:       field,
+									Remediation: "Writing to sensitive configuration or credential files is blocked",
+								},
+							})
 						}
 					}
 					if len(effectiveRoots) > 0 {
@@ -1185,22 +1328,43 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 						}
 						if verr != nil {
 							code, msg := extractProtoErr(verr, protocol.ErrPathTraversalOrSymlink)
-							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+								Code:    code,
+								Message: msg,
+								Data: &protocol.ProtocolErrorData{
+									RuleID:      "RULE_PATH_BOUNDARY",
+									ServerID:    in.ServerID,
+									ToolName:    rawToolName,
+									Field:       field,
+									Remediation: "Ensure target path stays within configured allowed_workspace_roots",
+								},
+							})
 						}
 						physPath, perr := sandbox.PreForwardCheckWithOptions(effectiveRoots, cleanPath, sandbox.PathCheckOptions{
-							AllowIntraWorkspaceSymlinks: allowIntraSymlinks,
-							BlockSensitiveWrites:       isWriteOp,
+							AllowIntraWorkspaceSymlinks:  allowIntraSymlinks,
+							AllowIntraWorkspaceHardlinks: !isWriteOp,
+							BlockSensitiveWrites:         isWriteOp,
 						})
 						if perr != nil {
 							code, msg := extractProtoErr(perr, protocol.ErrPathTraversalOrSymlink)
-							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+							return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
+								Code:    code,
+								Message: msg,
+								Data: &protocol.ProtocolErrorData{
+									RuleID:      "RULE_PATH_BOUNDARY",
+									ServerID:    in.ServerID,
+									ToolName:    rawToolName,
+									Field:       field,
+									Remediation: "Ensure path is not a forbidden symlink, hardlink, or sensitive host file",
+								},
+							})
 						}
-						if !isWriteOp && isSensitiveLocalPathOrURI(physPath) {
+						if !isWriteOp && isSensitiveLocalPathOrURIWithProfile(physPath, effectiveProfile) {
 							sensitiveReadDetected = true
 						}
 						checked = append(checked, physPath)
 					} else {
-						if !isWriteOp && isSensitiveLocalPathOrURI(rawPath) {
+						if !isWriteOp && isSensitiveLocalPathOrURIWithProfile(rawPath, effectiveProfile) {
 							sensitiveReadDetected = true
 						}
 						checked = append(checked, rawPath)
@@ -1233,16 +1397,24 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		if !outcome.Allowed && !outcome.EscalateToHITL {
 			msg := "policy denied by classifier"
 			code := protocol.ErrPolicyDenied
+			ruleID := "RULE_CLASSIFIER_DENY"
 			if strings.TrimSpace(outcome.Reason) != "" {
 				msg = fmt.Sprintf("policy denied by classifier: %s", outcome.Reason)
 				lowerReason := strings.ToLower(outcome.Reason)
 				if strings.Contains(lowerReason, "ssrf blocked") || strings.Contains(lowerReason, "network_url") {
 					code = protocol.ErrSSRFBlocked
+					ruleID = "RULE_SSRF_BLOCKED"
 				}
 			}
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    code,
 				Message: msg,
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      ruleID,
+					ServerID:    in.ServerID,
+					ToolName:    rawToolName,
+					Remediation: "Review tool arguments against contextual security rules",
+				},
 			})
 		}
 		if outcome.EscalateToHITL {
@@ -1285,10 +1457,19 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 					ClassifierTimeout: classifierTimedOut,
 					OperationName:     "execute_tool",
 					ToolCallID:        canonicalIDKey(in.RequestID),
+					ReasonCode:        "RULE_INBOUND_SECRET",
+					Detail:            "inbound secret detected in tool arguments",
 				}, true)
 				return toolsCallPipelineOutput{}, &protocol.ProtocolError{
 					Code:    protocol.ErrPolicyDenied,
 					Message: fmt.Sprintf("policy denied: inbound secret detected in arguments for tool %q", rawToolName),
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_INBOUND_SECRET",
+						ServerID:    in.ServerID,
+						ToolName:    rawToolName,
+						Field:       "arguments",
+						Remediation: "Remove literal secrets from arguments or configure server injected_secrets",
+					},
 				}
 			}
 			_ = emitAuditRecord(ctx, in.Clients.audit, in.Standalone, ipc.AuditRecord{
@@ -1304,6 +1485,8 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				ClassifierTimeout: classifierTimedOut,
 				OperationName:     "execute_tool",
 				ToolCallID:        canonicalIDKey(in.RequestID),
+				ReasonCode:        "RULE_INBOUND_SECRET",
+				Detail:            "inbound secret redacted from tool arguments",
 			}, true)
 			if len(bytes.TrimSpace(forwardRaw)) > 0 {
 				rewrittenArgs, werr := rewriteToolCallParamsArguments(forwardRaw, redactedArgs)
@@ -1360,12 +1543,24 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrKillSwitchActive,
 				Message: "kill switch active",
+				Data: &protocol.ProtocolErrorData{
+					RuleID:   "RULE_KILL_SWITCH",
+					ServerID: in.ServerID,
+					ToolName: rawToolName,
+				},
 			})
 		}
 		if in.HITLApprover == nil && in.Clients.hitl == nil {
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrHITLTimeoutOrRejected,
 				Message: fmt.Sprintf("tool %q requires HITL approval, but no HITL handler is configured", rawToolName),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_HITL_REJECTED",
+					ServerID:    in.ServerID,
+					ToolName:    rawToolName,
+					TaintReason: sanitizeAuditDetail(taintState.TaintReason, 160),
+					Remediation: "Configure HITL handler or run with daemon control plane",
+				},
 			})
 		}
 		if in.SM != nil {
@@ -1403,6 +1598,11 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 				Code:    protocol.ErrKillSwitchActive,
 				Message: "kill switch active",
+				Data: &protocol.ProtocolErrorData{
+					RuleID:   "RULE_KILL_SWITCH",
+					ServerID: in.ServerID,
+					ToolName: rawToolName,
+				},
 			})
 		}
 		defer func() {
@@ -1434,6 +1634,13 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrHITLTimeoutOrRejected,
 					Message: fmt.Sprintf("HITL approval rejected or timed out for tool %q", rawToolName),
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_HITL_REJECTED",
+						ServerID:    in.ServerID,
+						ToolName:    rawToolName,
+						TaintReason: sanitizeAuditDetail(taintState.TaintReason, 160),
+						Remediation: "Approve pending HITL request via `wardcage hitl watch` or `wardcage hitl approve <id>`",
+					},
 				})
 			}
 		} else {
@@ -1451,6 +1658,13 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrHITLTimeoutOrRejected,
 					Message: formatNoSubscriberHITLMessage(card.ApprovalID, herr),
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_HITL_REJECTED",
+						ServerID:    in.ServerID,
+						ToolName:    rawToolName,
+						TaintReason: sanitizeAuditDetail(taintState.TaintReason, 160),
+						Remediation: fmt.Sprintf("Run `wardcage hitl watch` or `wardcage hitl approve %s`", card.ApprovalID),
+					},
 				})
 			}
 			if herr != nil {
@@ -1463,16 +1677,43 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrHITLTimeoutOrRejected,
 					Message: fmt.Sprintf("HITL approval failed or timed out for tool %q: %v", rawToolName, herr),
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_HITL_REJECTED",
+						ServerID:    in.ServerID,
+						ToolName:    rawToolName,
+						TaintReason: sanitizeAuditDetail(taintState.TaintReason, 160),
+						Remediation: fmt.Sprintf("Run `wardcage hitl watch` or `wardcage hitl approve %s`", card.ApprovalID),
+					},
 				})
 			}
 			if !approved {
 				return toolsCallPipelineOutput{}, auditFail(&protocol.ProtocolError{
 					Code:    protocol.ErrHITLTimeoutOrRejected,
 					Message: fmt.Sprintf("HITL approval denied for tool %q", rawToolName),
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_HITL_REJECTED",
+						ServerID:    in.ServerID,
+						ToolName:    rawToolName,
+						TaintReason: sanitizeAuditDetail(taintState.TaintReason, 160),
+						Remediation: fmt.Sprintf("Run `wardcage hitl watch` or `wardcage hitl approve %s`", card.ApprovalID),
+					},
 				})
 			}
 		}
 		decision = "HITL_APPROVE"
+	}
+
+	reasonCode := evalRes.ReasonCode
+	if decision == "HITL_APPROVE" {
+		reasonCode = "RULE_HITL_APPROVED"
+	} else if decision == "CLASSIFIER_TIMEOUT" {
+		reasonCode = "RULE_CLASSIFIER_TIMEOUT"
+	} else if reasonCode == "" {
+		reasonCode = "RULE_ALLOW"
+	}
+	var detail string
+	if evalRes.OpenWorld {
+		detail = "openWorldHint=true"
 	}
 
 	// Pre-Forward Sync Audit Gate (-32019 Fail-Closed BEFORE Step 7 / downstream forwarding).
@@ -1497,6 +1738,8 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 			ClassifierTimeout: classifierTimedOut,
 			OperationName:     "execute_tool",
 			ToolCallID:        canonicalIDKey(in.RequestID),
+			ReasonCode:        reasonCode,
+			Detail:            detail,
 		}, true)
 		if aerr != nil {
 			if pe, ok := protocol.AsProtocolError(aerr); ok && pe.Code == protocol.ErrControlPlaneUnavailable && in.StrictDaemon {
@@ -1567,9 +1810,12 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 				Tags:               append([]string(nil), resolvedTags...),
 				RiskLevel:          resolvedRiskLevel,
 				Decision:           decision,
+				ReasonCode:         reasonCode,
+				Detail:             detail,
 				ArgsSHA256:         argsSHA256,
 				TaintFlags:         taintState.TaintFlags,
 				SensitiveRead:      sensitiveReadDetected,
+				OpenWorld:          evalRes.OpenWorld,
 				ClassifierTimedOut: classifierTimedOut,
 				PreAudited:         preAudited,
 			}, nil
@@ -1593,9 +1839,12 @@ func executeToolsCallPipeline(ctx context.Context, in toolsCallPipelineInput) (t
 		Tags:               append([]string(nil), resolvedTags...),
 		RiskLevel:          resolvedRiskLevel,
 		Decision:           decision,
+		ReasonCode:         reasonCode,
+		Detail:             detail,
 		ArgsSHA256:         argsSHA256,
 		TaintFlags:         taintState.TaintFlags,
 		SensitiveRead:      sensitiveReadDetected,
+		OpenWorld:          evalRes.OpenWorld,
 		ClassifierTimedOut: classifierTimedOut,
 		PreAudited:         preAudited,
 	}, nil
@@ -2036,6 +2285,8 @@ type resourcesReadPipelineOutput struct {
 	URI        string
 	RiskLevel  string
 	Decision   string
+	ReasonCode string
+	Detail     string
 	TaintFlags uint32
 	ArgsSHA256 string
 	PreAudited bool
@@ -2069,6 +2320,8 @@ type promptsGetPipelineOutput struct {
 	PromptTaints []string
 	RiskLevel    string
 	Decision     string
+	ReasonCode   string
+	Detail       string
 	TaintFlags   uint32
 	ArgsSHA256   string
 	PreAudited   bool
@@ -2103,7 +2356,8 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 	auditFail := func(err error) error {
 		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
 		if code != protocol.ErrAuditLedgerUnavailable {
-			recordInboundDenialAudit(
+			rc, detail := extractReasonCodeAndDetail(err, code)
+			recordInboundDenialAuditWithDetail(
 				ctx,
 				in.Clients.audit,
 				in.Standalone,
@@ -2117,6 +2371,8 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 				false,
 				in.RequestID,
 				code,
+				rc,
+				detail,
 				startTime,
 			)
 		}
@@ -2240,15 +2496,36 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 		}
 		if in.Config != nil && (in.Config.EffectiveProfile() == "guarded" || in.Config.EffectiveProfile() == "observe") {
 			if _, err := sandbox.PreForwardCheckWithOptions(allowedRoots, cleanPath, sandbox.PathCheckOptions{
-				AllowIntraWorkspaceSymlinks: in.Config.EffectiveAllowIntraWorkspaceSymlinks(),
+				AllowIntraWorkspaceSymlinks:  in.Config.EffectiveAllowIntraWorkspaceSymlinks(),
+				AllowIntraWorkspaceHardlinks: true,
 			}); err != nil {
 				code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
-				return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+				return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+					Code:    code,
+					Message: msg,
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_PATH_BOUNDARY",
+						ServerID:    in.ServerID,
+						ToolName:    "resources/read",
+						Field:       "uri",
+						Remediation: "Ensure file:// URI stays within configured allowed_workspace_roots",
+					},
+				})
 			}
 		} else {
 			if _, err := sandbox.PreForwardCheck(allowedRoots, cleanPath); err != nil {
 				code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
-				return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{Code: code, Message: msg})
+				return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
+					Code:    code,
+					Message: msg,
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_PATH_BOUNDARY",
+						ServerID:    in.ServerID,
+						ToolName:    "resources/read",
+						Field:       "uri",
+						Remediation: "Ensure file:// URI stays within configured allowed_workspace_roots",
+					},
+				})
 			}
 		}
 	}
@@ -2264,6 +2541,13 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 		return resourcesReadPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrPolicyDenied,
 			Message: fmt.Sprintf("policy denied: resource URI %q does not match allow_resources", uri),
+			Data: &protocol.ProtocolErrorData{
+				RuleID:      "RULE_RESOURCE_DENIED",
+				ServerID:    in.ServerID,
+				ToolName:    "resources/read",
+				Field:       "uri",
+				Remediation: fmt.Sprintf("Declare matching uri_prefix under servers.%s.allow_resources", in.ServerID),
+			},
 		})
 	}
 
@@ -2313,6 +2597,11 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 		decision = "HITL_APPROVE"
 	}
 
+	reasonCode := "RULE_ALLOW"
+	if decision == "HITL_APPROVE" {
+		reasonCode = "RULE_HITL_APPROVED"
+	}
+
 	// 6. Synchronous pre-audit (-32019 fail-closed).
 	preAudited := false
 	requiresSyncPreAudit := resolvedRiskLevel == "medium" ||
@@ -2332,6 +2621,7 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 			LatencyUs:     time.Since(startTime).Microseconds(),
 			OperationName: "resources/read",
 			ToolCallID:    canonicalIDKey(in.RequestID),
+			ReasonCode:    reasonCode,
 		}); aerr != nil {
 			return resourcesReadPipelineOutput{}, aerr
 		}
@@ -2342,6 +2632,7 @@ func evaluateResourcesReadPipeline(ctx context.Context, in resourcesReadPipeline
 		URI:        uri,
 		RiskLevel:  resolvedRiskLevel,
 		Decision:   decision,
+		ReasonCode: reasonCode,
 		TaintFlags: currentTaintFlags,
 		ArgsSHA256: argsSHA256,
 		PreAudited: preAudited,
@@ -2378,7 +2669,8 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 	auditFail := func(err error) error {
 		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
 		if code != protocol.ErrAuditLedgerUnavailable {
-			recordInboundDenialAudit(
+			rc, detail := extractReasonCodeAndDetail(err, code)
+			recordInboundDenialAuditWithDetail(
 				ctx,
 				in.Clients.audit,
 				in.Standalone,
@@ -2392,6 +2684,8 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 				false,
 				in.RequestID,
 				code,
+				rc,
+				detail,
 				startTime,
 			)
 		}
@@ -2525,6 +2819,13 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 		return promptsGetPipelineOutput{}, auditFail(&protocol.ProtocolError{
 			Code:    protocol.ErrPolicyDenied,
 			Message: fmt.Sprintf("policy denied: prompt %q does not match allow_prompts", promptName),
+			Data: &protocol.ProtocolErrorData{
+				RuleID:      "RULE_PROMPT_DENIED",
+				ServerID:    in.ServerID,
+				ToolName:    "prompts/get",
+				Field:       "name",
+				Remediation: fmt.Sprintf("Declare prompt %q under servers.%s.allow_prompts", promptName, in.ServerID),
+			},
 		})
 	}
 
@@ -2573,6 +2874,11 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 		decision = "HITL_APPROVE"
 	}
 
+	reasonCode := "RULE_ALLOW"
+	if decision == "HITL_APPROVE" {
+		reasonCode = "RULE_HITL_APPROVED"
+	}
+
 	preAudited := false
 	requiresSyncPreAudit := resolvedRiskLevel == "medium" ||
 		resolvedRiskLevel == "high" ||
@@ -2591,6 +2897,7 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 			LatencyUs:     time.Since(startTime).Microseconds(),
 			OperationName: "prompts/get",
 			ToolCallID:    canonicalIDKey(in.RequestID),
+			ReasonCode:    reasonCode,
 		}); aerr != nil {
 			return promptsGetPipelineOutput{}, aerr
 		}
@@ -2606,6 +2913,7 @@ func evaluatePromptsGetPipeline(ctx context.Context, in promptsGetPipelineInput)
 		PromptTaints: promptTaints,
 		RiskLevel:    resolvedRiskLevel,
 		Decision:     decision,
+		ReasonCode:   reasonCode,
 		TaintFlags:   currentTaintFlags,
 		ArgsSHA256:   argsSHA256,
 		PreAudited:   preAudited,
@@ -2987,6 +3295,8 @@ type catalogPinState struct {
 	toolPins        []scanner.PinVerifyInput
 	toolStatuses    map[string]string
 	toolAnnotations map[string]string
+	toolSchemas     map[string]json.RawMessage
+	driftGate       *driftRecheckGate
 
 	resVerified          bool
 	resListVerified      bool
@@ -3010,17 +3320,89 @@ func newCatalogPinState() *catalogPinState {
 	return &catalogPinState{
 		toolStatuses:    make(map[string]string),
 		toolAnnotations: make(map[string]string),
+		toolSchemas:     make(map[string]json.RawMessage),
+		driftGate:       newDriftRecheckGate(),
 		resStatuses:     make(map[string]string),
 		promptStatuses:  make(map[string]string),
 	}
 }
 
+func (s *catalogPinState) DriftGate() *driftRecheckGate {
+	if s == nil {
+		return nil
+	}
+	return s.driftGate
+}
+
 func (s *catalogPinState) SetTools(pins []scanner.PinVerifyInput, statuses map[string]string, annotations map[string]string) {
+	s.SetToolsWithSchemas(pins, statuses, annotations, nil, false)
+}
+
+func (s *catalogPinState) SetToolsWithSchemas(pins []scanner.PinVerifyInput, statuses map[string]string, annotations map[string]string, schemas map[string]json.RawMessage, merge bool) {
 	s.mu.Lock()
-	s.toolPins = pins
-	s.toolStatuses = statuses
-	s.toolAnnotations = annotations
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if !merge {
+		s.toolPins = append([]scanner.PinVerifyInput(nil), pins...)
+		s.toolStatuses = cloneStringMap(statuses)
+		s.toolAnnotations = cloneStringMap(annotations)
+		s.toolSchemas = cloneRawMessageMap(schemas)
+		return
+	}
+	idxByName := make(map[string]int, len(s.toolPins))
+	for i, p := range s.toolPins {
+		idxByName[p.ToolName] = i
+	}
+	for _, p := range pins {
+		if idx, ok := idxByName[p.ToolName]; ok {
+			s.toolPins[idx] = p
+		} else {
+			idxByName[p.ToolName] = len(s.toolPins)
+			s.toolPins = append(s.toolPins, p)
+		}
+	}
+	if s.toolStatuses == nil {
+		s.toolStatuses = make(map[string]string, len(statuses))
+	}
+	for k, v := range statuses {
+		s.toolStatuses[k] = v
+	}
+	if s.toolAnnotations == nil {
+		s.toolAnnotations = make(map[string]string, len(annotations))
+	}
+	for k, v := range annotations {
+		s.toolAnnotations[k] = v
+	}
+	if s.toolSchemas == nil {
+		s.toolSchemas = make(map[string]json.RawMessage, len(schemas))
+	}
+	for k, v := range schemas {
+		s.toolSchemas[k] = append(json.RawMessage(nil), v...)
+	}
+}
+
+func (s *catalogPinState) SnapshotSchemasAndAnnotations() (map[string]json.RawMessage, map[string]string) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneRawMessageMap(s.toolSchemas), cloneStringMap(s.toolAnnotations)
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneRawMessageMap(in map[string]json.RawMessage) map[string]json.RawMessage {
+	out := make(map[string]json.RawMessage, len(in))
+	for k, v := range in {
+		out[k] = append(json.RawMessage(nil), v...)
+	}
+	return out
 }
 
 func (s *catalogPinState) ToolPinsCopy() []scanner.PinVerifyInput {
@@ -3269,9 +3651,7 @@ func (s *catalogPinState) RecheckResourcePins(ctx context.Context, pinServerID s
 	}
 	s.mu.Lock()
 	s.resStatuses = statuses
-	if anyDrifted {
-		s.resDriftBlocked = true
-	}
+	s.resDriftBlocked = anyDrifted
 	s.mu.Unlock()
 	return nil
 }
@@ -3289,9 +3669,7 @@ func (s *catalogPinState) RecheckPromptPins(ctx context.Context, pinServerID str
 	}
 	s.mu.Lock()
 	s.promptStatuses = statuses
-	if anyDrifted {
-		s.promptDriftBlocked = true
-	}
+	s.promptDriftBlocked = anyDrifted
 	s.mu.Unlock()
 	return nil
 }
@@ -3508,4 +3886,317 @@ func validateAndProcessPromptCatalog(
 		}
 	}
 	return pins, statuses, nil
+}
+
+type resourceCheckPipelineInput struct {
+	ServerID     string
+	SessionID    string
+	Method       string
+	Config       *config.Config
+	Server       config.ServerConfig
+	SM           *protocol.SessionStateMachine
+	Clients      pipelineClients
+	IsKilled     func() bool
+	Standalone   bool
+	RequestID    json.RawMessage
+	StartTime    time.Time
+	RawParams    json.RawMessage
+}
+
+func evaluateResourceURIByPolicy(
+	ctx context.Context,
+	in resourceCheckPipelineInput,
+	uri string,
+	field string,
+	auditFail func(error) error,
+) error {
+	if strings.TrimSpace(uri) == "" {
+		return auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrInvalidRequest,
+			Message: fmt.Sprintf("%s requires non-empty %s", in.Method, field),
+		})
+	}
+	var allowedRoots []string
+	if in.Config != nil {
+		allowedRoots = in.Config.Security.AllowedWorkspaceRoots
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(uri)), "file://") {
+		cleanPath, _, err := sandbox.ValidateFileURI(allowedRoots, uri)
+		if err != nil {
+			code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
+			return auditFail(&protocol.ProtocolError{
+				Code:    code,
+				Message: msg,
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_PATH_BOUNDARY",
+					ServerID:    in.ServerID,
+					ToolName:    in.Method,
+					Field:       field,
+					Remediation: "Ensure file:// URI stays within configured allowed_workspace_roots",
+				},
+			})
+		}
+		if in.Config != nil && (in.Config.EffectiveProfile() == "guarded" || in.Config.EffectiveProfile() == "observe") {
+			if _, err := sandbox.PreForwardCheckWithOptions(allowedRoots, cleanPath, sandbox.PathCheckOptions{
+				AllowIntraWorkspaceSymlinks:  in.Config.EffectiveAllowIntraWorkspaceSymlinks(),
+				AllowIntraWorkspaceHardlinks: true,
+			}); err != nil {
+				code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
+				return auditFail(&protocol.ProtocolError{
+					Code:    code,
+					Message: msg,
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_PATH_BOUNDARY",
+						ServerID:    in.ServerID,
+						ToolName:    in.Method,
+						Field:       field,
+						Remediation: "Ensure file:// URI is not a forbidden symlink or sensitive host file",
+					},
+				})
+			}
+		} else {
+			if _, err := sandbox.PreForwardCheck(allowedRoots, cleanPath); err != nil {
+				code, msg := extractProtoErr(err, protocol.ErrPathTraversalOrSymlink)
+				return auditFail(&protocol.ProtocolError{
+					Code:    code,
+					Message: msg,
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_PATH_BOUNDARY",
+						ServerID:    in.ServerID,
+						ToolName:    in.Method,
+						Field:       field,
+						Remediation: "Ensure file:// URI is not a forbidden symlink or sensitive host file",
+					},
+				})
+			}
+		}
+	}
+
+	defaultAction := config.DefaultActionDeny
+	if in.Config != nil && in.Config.Security.DefaultAction != "" {
+		defaultAction = in.Config.Security.DefaultAction
+	}
+	if _, matched := matchAllowResource(uri, in.Server.AllowResources); !matched && defaultAction != config.DefaultActionAllow {
+		return auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrPolicyDenied,
+			Message: fmt.Sprintf("policy denied: resource URI %q does not match allow_resources", uri),
+			Data: &protocol.ProtocolErrorData{
+				RuleID:      "RULE_RESOURCE_DENIED",
+				ServerID:    in.ServerID,
+				ToolName:    in.Method,
+				Field:       field,
+				Remediation: fmt.Sprintf("Declare matching uri_prefix under servers.%s.allow_resources", in.ServerID),
+			},
+		})
+	}
+	return nil
+}
+
+func evaluateResourceSubscriptionPipeline(ctx context.Context, in resourceCheckPipelineInput) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	startTime := in.StartTime
+	if startTime.IsZero() {
+		startTime = time.Now()
+	}
+	auditFail := func(err error) error {
+		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+		if code != protocol.ErrAuditLedgerUnavailable {
+			rc, detail := extractReasonCodeAndDetail(err, code)
+			recordInboundDenialAuditWithDetail(
+				ctx, in.Clients.audit, in.Standalone, in.SessionID, in.ServerID,
+				in.Method, in.Method, in.RawParams, "low", 0, false,
+				in.RequestID, code, rc, detail, startTime,
+			)
+		}
+		return err
+	}
+	if in.IsKilled != nil && in.IsKilled() || (in.SM != nil && in.SM.SessionState() == protocol.SessionStateKilled) {
+		return auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrKillSwitchActive,
+			Message: "kill switch active",
+			Data:    &protocol.ProtocolErrorData{RuleID: "RULE_KILL_SWITCH", ServerID: in.ServerID, ToolName: in.Method},
+		})
+	}
+	if in.SM != nil {
+		if err := in.SM.CheckRequestAllowed(in.Method); err != nil {
+			return auditFail(err)
+		}
+	}
+	var params struct {
+		URI string `json:"uri"`
+	}
+	if len(bytes.TrimSpace(in.RawParams)) == 0 || json.Unmarshal(in.RawParams, &params) != nil {
+		return auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrInvalidRequest,
+			Message: fmt.Sprintf("%s requires params object with uri", in.Method),
+		})
+	}
+	return evaluateResourceURIByPolicy(ctx, in, params.URI, "uri", auditFail)
+}
+
+func evaluateCompletionCompletePipeline(ctx context.Context, in resourceCheckPipelineInput) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	startTime := in.StartTime
+	if startTime.IsZero() {
+		startTime = time.Now()
+	}
+	auditFail := func(err error) error {
+		code, _ := extractProtoErr(err, protocol.ErrPolicyDenied)
+		if code != protocol.ErrAuditLedgerUnavailable {
+			rc, detail := extractReasonCodeAndDetail(err, code)
+			recordInboundDenialAuditWithDetail(
+				ctx, in.Clients.audit, in.Standalone, in.SessionID, in.ServerID,
+				in.Method, in.Method, in.RawParams, "low", 0, false,
+				in.RequestID, code, rc, detail, startTime,
+			)
+		}
+		return err
+	}
+	if in.IsKilled != nil && in.IsKilled() || (in.SM != nil && in.SM.SessionState() == protocol.SessionStateKilled) {
+		return auditFail(&protocol.ProtocolError{
+			Code:    protocol.ErrKillSwitchActive,
+			Message: "kill switch active",
+			Data:    &protocol.ProtocolErrorData{RuleID: "RULE_KILL_SWITCH", ServerID: in.ServerID, ToolName: in.Method},
+		})
+	}
+	if in.SM != nil {
+		if err := in.SM.CheckRequestAllowed(in.Method); err != nil {
+			return auditFail(err)
+		}
+	}
+	var params struct {
+		Ref struct {
+			Type string `json:"type"`
+			URI  string `json:"uri"`
+		} `json:"ref"`
+	}
+	if len(bytes.TrimSpace(in.RawParams)) == 0 || json.Unmarshal(in.RawParams, &params) != nil {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(params.Ref.Type), "ref/resource") {
+		return evaluateResourceURIByPolicy(ctx, in, params.Ref.URI, "ref.uri", auditFail)
+	}
+	return nil
+}
+
+// filterRootsListResult 仅保留工作区（allowed_workspace_roots）内的合法 file:// URI。
+func filterRootsListResult(rawResult json.RawMessage, allowedRoots []string) json.RawMessage {
+	if len(allowedRoots) == 0 || len(bytes.TrimSpace(rawResult)) == 0 {
+		return rawResult
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(rawResult, &obj); err != nil || obj == nil {
+		return rawResult
+	}
+	rootsRaw, ok := obj["roots"]
+	if !ok {
+		return rawResult
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(rootsRaw, &items); err != nil {
+		return rawResult
+	}
+	filtered := make([]json.RawMessage, 0, len(items))
+	for _, it := range items {
+		var entry struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(it, &entry); err != nil {
+			continue
+		}
+		if _, _, verr := sandbox.ValidateFileURI(allowedRoots, entry.URI); verr == nil {
+			filtered = append(filtered, it)
+		}
+	}
+	rootsBytes, err := encodeJSONCompact(filtered)
+	if err != nil {
+		return rawResult
+	}
+	obj["roots"] = rootsBytes
+	out, err := encodeJSONCompact(obj)
+	if err != nil {
+		return rawResult
+	}
+	return out
+}
+
+func marshalProtoErrorResponse(id json.RawMessage, err error, fallbackCode int) ([]byte, error) {
+	if pe, ok := protocol.AsProtocolError(err); ok {
+		return protocol.MarshalErrorResponseWithData(id, pe.Code, pe.Message, pe.Data)
+	}
+	msg := "unknown error"
+	if err != nil {
+		msg = err.Error()
+	}
+	return protocol.MarshalErrorResponse(id, fallbackCode, msg)
+}
+
+func extractParamsCursor(rawParams json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawParams)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var p struct {
+		Cursor string `json:"cursor"`
+	}
+	if json.Unmarshal(trimmed, &p) != nil {
+		return ""
+	}
+	return strings.TrimSpace(p.Cursor)
+}
+
+func extractNextCursor(rawResult json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawResult)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var res struct {
+		NextCursor string `json:"nextCursor"`
+	}
+	if json.Unmarshal(trimmed, &res) != nil {
+		return ""
+	}
+	return strings.TrimSpace(res.NextCursor)
+}
+
+func mergePaginatedToolsResults(pages []json.RawMessage) (json.RawMessage, error) {
+	if len(pages) == 0 {
+		return nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "empty tools/list pages"}
+	}
+	if len(pages) == 1 {
+		return pages[0], nil
+	}
+	var firstObj map[string]json.RawMessage
+	if err := json.Unmarshal(pages[0], &firstObj); err != nil || firstObj == nil {
+		return nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "tools/list result must be a JSON object"}
+	}
+	delete(firstObj, "nextCursor")
+
+	var mergedTools []json.RawMessage
+	for _, page := range pages {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(page, &obj); err != nil || obj == nil {
+			return nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "tools/list page result must be a JSON object"}
+		}
+		if toolsRaw, ok := obj["tools"]; ok {
+			var arr []json.RawMessage
+			if err := json.Unmarshal(toolsRaw, &arr); err != nil || arr == nil {
+				return nil, &protocol.ProtocolError{Code: protocol.ErrInvalidRequest, Message: "tools/list page result.tools must be an array"}
+			}
+			mergedTools = append(mergedTools, arr...)
+		}
+	}
+	if mergedTools == nil {
+		mergedTools = []json.RawMessage{}
+	}
+	toolsBytes, err := encodeJSONCompact(mergedTools)
+	if err != nil {
+		return nil, err
+	}
+	firstObj["tools"] = toolsBytes
+	return encodeJSONCompact(firstObj)
 }
