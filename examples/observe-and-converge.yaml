@@ -4,18 +4,22 @@
 #
 # ==============================================================================
 # 四步平滑收敛路线（推荐在运行 1–3 天后完成收敛）：
-#   Step 1 [体检现状]：运行 `wardcage scan` 查看本机已有 MCP 客户端配置的风险点。
+#   Step 1 [体检现状]：运行 `wardcage scan` 与 `wardcage status` 查看本机已有 MCP 客户端配置的风险点。
 #   Step 2 [观察运行]：使用本模板（trust_on_first_use: true）启动，首次见到的工具会自动钉扎，
 #                      后续若上游篡改工具定义仍会被 JCS 钉扎立即阻断（-32010 DRIFT_BLOCKED）。
-#   Step 3 [复盘审计]：打开 `wardcage ui --open` 查看已钉扎工具列表，并运行
-#                      `wardcage audit verify --db ~/.wardcage/ledger.db` 核验调用记录。
+#   Step 3 [复盘审计]：运行 `wardcage logs --limit 20` 检索调用与拒绝原因明细，打开 `wardcage ui --open`
+#                      或 `wardcage hitl list` 查看审批记录，并运行 `wardcage audit verify --db ~/.wardcage/ledger.db` 验真。
 #   Step 4 [收紧到零信任]：
-#          a) 将下方所有 `trust_on_first_use: true` 改为 `false`（新增工具必须显式 `wardcage trust <server_id>`）；
-#          b) 从 `allow_tools` 中删除实际未用到的工具，最小化授权面；
-#          c) 为关键写工具补充 `cel_condition`，并对不可信黑盒 Server 启用 `sandbox.mode: "docker"`。
+#          a) 运行 `wardcage policy suggest` 与 `wardcage policy converge --apply`（或用 `wardcage policy allow` 增量增补规则），
+#             将 `trust_on_first_use: true` 改为 `false` 并收敛至最小白名单；
+#          b) 校验并查看合并后的生效策略：`wardcage policy validate` & `wardcage config show --effective`；
+#          c) 对不可信黑盒 Server 启用 `sandbox.mode: "docker"`（支持 `docker_options.user` 与 `auto_pull`），
+#             修改后执行 `wardcage daemon reload` 热刷新。
 # ==============================================================================
 
 version: 1
+# 可选：通过 extends 继承基础托管策略（相对路径按当前 YAML 所在目录解析，最多 4 层，strict 模式不降级）：
+# extends: "~/.wardcage/managed.yaml"
 
 daemon:
   listen: "127.0.0.1:8787"
@@ -63,6 +67,14 @@ servers:
       elicitation: "deny"
     sandbox:
       mode: "os"
+      # Windows 可选降权开关（默认 false 保持 Medium IL）与内存上限（Windows 默认 1024 MiB / Linux 默认 512 MiB）：
+      # low_integrity: false
+      # memory_limit_mb: 1024
+      # 若切换为 mode: "docker"，可配置宿主机 UID/GID 映射与按需自动拉取镜像：
+      # docker_options:
+      #   image: "node:22-alpine"
+      #   user: "10001:10001"
+      #   auto_pull: false
     # 环境变量默认自动剥离宿主机敏感变量（如 AWS/1Password Token）；
     # 若子进程确需特定凭据，请仅在此显式注入，网关会自动在出站流中脱敏防泄漏。
     # injected_secrets:

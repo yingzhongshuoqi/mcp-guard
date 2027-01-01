@@ -7,6 +7,8 @@
 # 使用提示：
 #   两个 Server 共用同一份配置文件与同一个本地 Daemon，在客户端配置中分别指定
 #   `--server-id filesystem` 与 `--server-id git` 即可复用统一审计账本与全局 Kill Switch。
+#   编辑策略后可先运行 `wardcage policy explain --server git --tool git_push --args '{"repo_path":"/path/to/workspace"}'`
+#   离线推演判定轨迹，再通过 `wardcage daemon reload` 热刷新生效。
 
 version: 1
 
@@ -26,6 +28,7 @@ security:
     - "/path/to/workspace"
   classifier_hook:
     enabled: false
+    # mode: "contextual"         # 含 CODE_OR_PATCH 角色，对 edit_file 的 old_text/new_text 等参数免误报
     timeout_ms: 150
   taint_policy:
     # 一旦会话被外部不可信数据污染，直接阻断外发网络与 Shell 标签工具（-32016）

@@ -8,21 +8,21 @@ WardCage protects AI coding agents at the transport layer (`wardcage wrap` / `wa
 
 ## 1. How Native Hook Mode Works
 
-`wardcage hook <claude-code|cursor>` is a zero-daemon, sub-10ms policy and redaction evaluator. It reads a single JSON hook payload from `stdin` (capped at 4 MiB) and writes a single-line JSON verdict to `stdout`.
+`wardcage hook <claude-code|cursor>` is a zero-daemon, sub-10ms policy and redaction evaluator. It reads a single JSON hook payload from `stdin` (capped at 4 MiB) and writes a single-line JSON verdict to `stdout` (supports global flags `--non-interactive`, `-q`/`--quiet`, `--no-color`, and `--lang zh|en` anywhere before `--`).
 
 ### Security Checks
 
 1. **Pre-execution (`PreToolUse` / `beforeMCPExecution`)**:
    - **Tool & Server Resolution**: Maps `mcp__<server>__<tool>`, `<server>__<tool>`, explicit `server_name`, or unique `allow_tools` matches to the configured server policy.
    - **Deterministic Policy Engine**: Enforces `security.default_action` (default `"deny"`), JSON Schema validation, `cel_condition`, `DestructiveHint` elevation, and undeclared risk-floor inference.
-   - **Secondary Classifier (`classifier_hook`)**: Runs the configured `HeuristicClassifier` or SSRF-hardened `WebhookClassifier` when enabled.
-   - **Layer 1 Path Traversal Gate**: Validates declared `path_arg_fields` (and common path keys like `path`, `file_path`, `dir`, `uri`, `repo_path` when `allowed_workspace_roots` or `path_prefixes` are configured) via `ValidateLocalPath`, `ValidateFileURI`, and `PreForwardCheck` — rejecting `..`, UNC paths, Windows ADS, double-encoded `file://` traversal, and symlinks with `"deny"`.
-   - **Inbound Secret Leak Check**: Scans `tool_input` using per-entry resolved `injected_secrets` (unset `env:VAR` entries are skipped without dropping literal secrets or other present `env:VAR` entries) plus standard token patterns (`AKIA...`, `ghp_...`, `github_pat_...`, `sk-...`, `ops_...`).
+   - **Secondary Classifier (`classifier_hook`)**: Runs the configured `HeuristicClassifier`, `ContextualClassifier` (including `CODE_OR_PATCH` role to prevent false positives on code/diff/patch arguments), or SSRF-hardened `WebhookClassifier` when enabled.
+   - **Layer 1 Path Traversal Gate**: Validates declared `path_arg_fields` (and common path keys like `path`, `file_path`, `dir`, `uri`, `repo_path` when `allowed_workspace_roots` or `path_prefixes` are configured) via `ValidateLocalPath`, `ValidateFileURI`, and `PreForwardCheck` — rejecting `..`, UNC paths, Windows ADS, double-encoded `file://` traversal, and escaping symlinks/hardlinks with `"deny"`.
+   - **Inbound Secret Leak Check**: Scans `tool_input` using per-entry resolved `injected_secrets` (unset `env:VAR` entries are skipped without dropping literal secrets or other present `env:VAR` entries) plus token patterns (`AKIA...`, `ASIA...`, `ghp_...`, `github_pat_...`, `glpat-...`, `hf_...`, `npm_...`, `pypi-AgE...`, `sk_live_...`, `rk_live_...`, `whsec_...`, `hvs....`, `SG....`, Slack webhooks, Azure SAS/connection strings, Kubeconfig keys, DB URIs, and `authorization: Bearer`).
    - **HITL Escalation (`ask`)**: Escalates to `"ask"` whenever `require_hitl: true` or `risk_level` is `"high"` or `"critical"` (regardless of `default_action`), after path and secret checks pass.
 2. **Post-execution (`PostToolUse` / `afterMCPExecution`)**:
    - **Secret Redaction**: Replaces matched managed secrets and standard token patterns in `tool_response` / `result_json` with `[REDACTED_BY_WARDCAGE]`.
-   - **Invisible / Bidi Unicode Stripping**: Strips zero-width characters, Bidi overrides (`U+202E`), Unicode Tag blocks (`U+E0001..U+E007F`), and variation selectors.
-   - **Poisoning & Prompt-Injection Check**: Detects sensitive-path + hidden-instruction cues, cross-server shadowing cues, split-field poisoning, and closing-fence escape attempts (`[/MCP_UNTRUSTED_DATA]`).
+   - **Invisible / Bidi & Control Sequence Stripping**: Strips zero-width characters, Bidi overrides (`U+202E`), Unicode Tag blocks (`U+E0001..U+E007F`), variation selectors, 8-bit C1 controls, and 7-bit ESC sequences (`ESC P`/`_`/`^`/`c`/OSC 8).
+   - **Poisoning & Prompt-Injection Check**: Detects multilingual sensitive-path + hidden-instruction cues, cross-server shadowing cues, Markdown reference/HTML exfiltration, `resource_link` payloads, split-field poisoning, and closing-fence escape attempts (`[/MCP_UNTRUSTED_DATA]`).
    - **Untrusted Data Fencing**: Wraps responses from `untrusted_source: true` servers, `untrusted_read` tools, or flagged alerts inside `[MCP_UNTRUSTED_DATA server="..." tool="..."]...[/MCP_UNTRUSTED_DATA]`.
 
 ### Config Discovery & Exit Codes
@@ -169,14 +169,16 @@ If `wardcage.yaml` is not in the workspace root or `~/.wardcage/wardcage.yaml`, 
 IDE hooks perform stateless pre/post checks inside the host editor, while `wardcage wrap-config` wraps the underlying MCP server process with stateful session taint tracking, RFC 8785 JCS tool pinning, OS/Docker sandboxing, and a hash-chained SQLite WAL audit ledger:
 
 ```bash
-# Preview wrapping detected AI coding clients
+# Preview wrapping detected AI coding clients (remote HTTP URLs left untouched by default)
 wardcage wrap-config --client cursor --dry-run
 
-# Apply atomically with timestamped backup (.wardcage.bak)
+# Apply atomically with timestamped backup (.wardcage.bak); pass --wrap-remote to proxy remote HTTP URLs
 wardcage wrap-config --client cursor --config ./wardcage.yaml
+wardcage wrap-config --client cursor --wrap-remote --port 8787
 
-# Revert cleanly anytime
+# Revert cleanly anytime (pass --wrap-remote to restore proxied remote URLs via backup/state)
 wardcage unwrap --client cursor
+wardcage unwrap --client cursor --wrap-remote
 ```
 
 ---
@@ -243,4 +245,4 @@ jobs:
 wardcage scan --workspace . --format sarif --fail-on high > wardcage.sarif
 ```
 
-Findings include `PLAINTEXT_SECRET`, `BROAD_ROOT_MOUNT`, `UNWRAPPED_SERVER`, and cross-server `LETHAL_TRIFECTA_RISK` (when unwrapped servers simultaneously expose private data, untrusted external content, and exfiltration/execution sinks).
+Findings include `PLAINTEXT_SECRET` (including embedded URL `user:pass@` and sensitive query credentials), `BROAD_ROOT_MOUNT`, `UNWRAPPED_SERVER`, and cross-server `LETHAL_TRIFECTA_RISK` (when unwrapped servers simultaneously expose private data, untrusted external content, and exfiltration/execution sinks) across the 8 supported client families.

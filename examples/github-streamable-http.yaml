@@ -8,15 +8,17 @@
 #      - 同步推进会话污点状态（TAINT_UNTRUSTED_EXTERNAL），阻断后续 Shell 工具（-32016），
 #        并将文件写入、Git 写入与外部外发转为受控单次 HITL 审批；
 #      - 自动失效并禁用多期 HITL 租约（scoped_leases）。
-#   2. allow_private_upstream: false —— 在 URL 预检与 Dialer Control 阶段阻断私网/环回/云元数据 SSRF（-32017）。
+#   2. allow_private_upstream: false —— 在 URL 预检与 Dialer Control 阶段阻断私网/环回/云元数据 SSRF（-32017）；
+#      如需对特定内网地址或主机精细放行，可配置 `allowed_upstream_cidrs` 与 `allowed_upstream_hosts`。
 #   3. forward_client_auth: true —— 默认透传客户端 Authorization 头并保留 OAuth 2.1 401 自动发现流；
 #      若需由网关托管 PAT，可取消下方 optional PAT 注释并导出宿主环境变量 GITHUB_TOKEN。
 #
 # 使用方式：
 #   1. 启动控制面或独立代理：`wardcage daemon --config ./examples/github-streamable-http.yaml`
 #      （或 `wardcage proxy --config ./examples/github-streamable-http.yaml --listen 127.0.0.1:8788`）。
-#   2. 将客户端 Streamable HTTP URL 指向 `http://127.0.0.1:8787/mcp/github`。
-#   3. （可选 PAT 模式）若不使用 OAuth 401，请取消下方注释并在终端导出 `GITHUB_TOKEN`。
+#   2. 如客户端原生配置了远程 URL，可在 `wardcage setup` / `wardcage wrap-config` 时显式传入 `--wrap-remote`
+#      自动改写为 `http://127.0.0.1:8787/mcp/github`（默认不改写远程地址，`unwrap` 时确定性还原）。
+#   3. 无头/SSH 环境下可使用 `wardcage hitl watch` 审批，并结合 Webhook `"HITL_REQUIRED"` 事件接收通知。
 
 version: 1
 
@@ -44,11 +46,19 @@ security:
       - "git_write"
       - "network_egress"
       - "external_write"
+    # 仅携带外源污点（未触发 TAINT_SENSITIVE_READ）且未命中 block_tags_when_tainted 时，
+    # 可配置 hitl_instead_of_block_tags 将对应标签降级为强制单次 HITL 审批
+    hitl_instead_of_block_tags: []
 
 observability:
   sqlite_path: "~/.wardcage/ledger.db"
   sqlite_synchronous: "NORMAL"
   audit_low_risk_flush_ms: 10
+  # Webhook 告警现已支持 HITL_REQUIRED 事件，便于无头环境及时感知人工审批请求：
+  # webhook_alerts:
+  #   enabled: false
+  #   endpoint: "https://alerts.example.com/wardcage"
+  #   events: ["KILL_SWITCH", "DRIFT_BLOCKED", "HITL_REQUIRED"]
 
 servers:
   github:
@@ -56,11 +66,16 @@ servers:
     upstream_url: "https://api.githubcopilot.com/mcp/"
     # 强制禁止解析到私网/环回/链路本地/169.254.169.254 等 SSRF 目标
     allow_private_upstream: false
+    # 可选细粒度 SSRF 白名单（精确前缀或主机名；云元数据网段仍默认拒绝）：
+    # allowed_upstream_cidrs: ["10.20.0.0/16"]
+    # allowed_upstream_hosts: ["api.githubcopilot.com"]
     # 严禁静默信任远端工具变更（防范远端 MCP Rug Pull）
     trust_on_first_use: false
     # 标记为不可信外部数据源：触发出站围栏封装与两阶段同步污点传播
     untrusted_source: true
     timeout_ms: 10000
+    # SSE 响应头超时（ms）；0 时自动取 max(timeout_ms, 30000)
+    stream_timeout_ms: 60000
     reverse_requests:
       sampling: "deny"
       elicitation: "deny"

@@ -46,39 +46,63 @@
 
 原生 IDE Hook 与 GitHub Actions SARIF CI 集成见 [`docs/hooks-and-ci.md`](hooks-and-ci.md)。
 
-验证安装（当前版本 `0.5.0`；CLI 语言按 `--lang zh|en` → `WARDCAGE_LANG` → 系统语言自动解析）：
+验证安装（当前版本 `0.5.0`；全局标志 `--lang zh|en`、`--no-color`、`-q`/`--quiet`、`--non-interactive` 可置于 `--` 前任意位置；CLI 语言按 `--lang` → `WARDCAGE_LANG` → 系统语言自动解析）：
 
 ```bash
 wardcage version
 wardcage --lang zh --help
+wardcage completion zsh > _wardcage   # 支持 bash / zsh / fish / powershell
 ```
+
+未知顶层子命令（拼写错误距离 `<= 2`）会自动给出 `Did you mean "..."?` 提示。
 
 ### 第二步：接入本地 MCP 客户端（`wardcage setup`）
 
 `wardcage setup`（别名 `onboard`、`enable`）无需手写 YAML，会依次完成以下操作：
-1. 只读扫描本机 9 个客户端（Claude Desktop、Claude Code、Cursor、VS Code / Copilot、Windsurf / Devin、OpenAI Codex CLI、OpenCode、Antigravity、Hermes）及工作区配置；
-2. 生成 `~/.wardcage/managed.yaml`（默认 `profile: guarded`；不覆盖已有的 `wardcage.yaml`；配置发现顺序：`WARDCAGE_CONFIG` → `./wardcage.yaml` → `./.wardcage.yaml` → `<state-dir>/wardcage.yaml` → `<state-dir>/managed.yaml` → 内置默认）；
-3. 改写 JSON / JSONC / TOML 配置（将裸 STDIO Server 包装为 `wardcage wrap`，并按需为 Claude Code / Cursor 合并原生 Hook），同时生成 SHA-256 事务快照（返回 `tx_id`）；
+1. 只读扫描本机 8 大 MCP 客户端家族（`claude` [Claude Desktop & Claude Code]、`cursor`、`vscode` [VS Code / Copilot]、`windsurf` [Windsurf / Devin]、`codex`、`opencode`、`antigravity`、`hermes`）及工作区配置；
+2. 生成或**增量合并** `~/.wardcage/managed.yaml`（默认 `profile: guarded`；不覆盖已有的手写 `wardcage.yaml`）：
+   - 重跑 `wardcage setup` 时默认执行**增量合并**，保留已有 server 的 `allow_tools`、`cel_condition`、`injected_secrets`、`sandbox` 等手工定制与 YAML 注释，仅补充新发现的 `servers`、`allowed_workspace_roots` 与环境变量白名单；
+   - 仅当显式传入 `--force-reset` 时，才从零覆写重置 `managed.yaml`；
+   - 配置发现顺序：`WARDCAGE_CONFIG` → `./wardcage.yaml` → `./.wardcage.yaml` → `<state-dir>/wardcage.yaml` → `<state-dir>/managed.yaml` → 内置默认；
+3. 改写 JSON / JSONC / TOML 配置（将裸 STDIO Server 包装为 `wardcage wrap`，并按需为 Claude Code / Cursor 合并保留注释与缩进的原生 Hook），同时生成 SHA-256 事务快照（返回 `tx_id`）：
+   - 对远程 `streamable-http` Server **默认提示但不改写**原 `url`/`serverUrl`；
+   - 显式传入 `--wrap-remote` 时改写为 `http://127.0.0.1:<port>/mcp/<server_id>`（默认端口 `8787`，遵循 `daemon.listen`），并在 `managed.yaml` 中记录原 `upstream_url`；执行 `wardcage disable` 或 `wardcage unwrap` 时确定性还原为原 `upstream_url`；
 4. 启动或复用本地控制面 Daemon（自适应端口 `8787..8807`/`:0` + `runtime.json`，引用计数空闲 `15m` 自动回收）；
-5. 执行有界 5 秒实时 MCP `initialize` + `tools/list` 探活与投毒检测。
+5. 执行有界实时 MCP `initialize` + `tools/list` 探活与投毒检测（`npx`/`uvx`/`bunx`/`pnpx` 等动态包启动器默认 `15s` 超时，其他命令 `5s`，可通过 `--probe-timeout <duration>` 覆盖）。
 
 ```bash
 # 预览将要修改的客户端配置与 Diff（不落盘）
 wardcage setup --dry-run --include-diff
 
-# 启用 Balanced Guarded 防护（可加 --client cursor 限定单一客户端）
+# 启用 Balanced Guarded 防护（重跑自动增量合并；可加 --client cursor 限定单一客户端）
 wardcage setup
+
+# 同时将远程 streamable-http URL 代理至本地控制面网关（或传 --force-reset 重置策略）
+wardcage setup --wrap-remote
 ```
 
 ### 第三步：自检、Web UI 与回滚
 
 ```bash
-# 运行 7 项系统自检（binary_path / daemon_health / policy_config / client_configs / windows_compat / live_probe / audit_ledger）
-wardcage doctor
-wardcage doctor --fix --probe   # --fix 修复过期包装路径与目录权限；--probe 执行 5s 实时握手探活
+# 汇总 Daemon、生效配置、8 客户端保护度、待审批 HITL、污点会话与钉扎状态
+wardcage status
 
-# 打开 Web UI（状态总览与 HITL 审批台）
+# 运行 8 项系统自检（binary_path / daemon_health / policy_config / client_configs / windows_compat / live_probe / audit_ledger / env_reachability）
+wardcage doctor
+wardcage doctor --fix --probe   # --fix 修复过期包装路径与目录权限；--probe 执行实时握手探活
+
+# 打开 Web UI，或在无头/SSH 终端直接监听并审批 HITL 请求
 wardcage ui --open
+wardcage hitl list
+wardcage hitl watch             # 交互键：[y] 单次放行 / [l] 租约 / [n] 拒绝 / [k] 熔断
+wardcage hitl approve <approval_id> [--max-calls 5 --ttl-sec 300]
+
+# 查询或实时跟踪审计日志及拒绝原因（audit query 别名）
+wardcage logs --limit 20
+wardcage logs -f --decision DENY
+
+# 热重载配置（同时触发已订阅的 wrap / proxy 刷新）
+wardcage daemon reload
 
 # 按事务原子回滚，或临时解除包装（保留 managed.yaml 与 ledger.db）
 wardcage rollback --list
@@ -88,8 +112,9 @@ wardcage disable
 
 - **Daemon 生命周期与紧急熔断**：
   - 正常停机：`wardcage daemon stop`（退出并清理 `runtime.json` 与 IPC）；
+  - 热加载配置：`wardcage daemon reload`（也支持 `POST /api/v1/reload` 或 Unix `SIGHUP`），校验新策略与 `extends` 链后原子切换，失败则保持原配置不变；
   - 紧急熔断与恢复：`wardcage kill` 触发全局熔断并终止受管进程树；排查确认安全后运行 `wardcage daemon resume` 解除 `KILLED` 状态。
-- **自适应端口与零订阅者 HITL**：默认绑定 `127.0.0.1:8787`，占用时自动探测 `8788..8807` 或回退 `:0`（`--strict-port` 可禁用），并写入无 token 的 `0600` `runtime.json`；无 Web UI 订阅者连接时，`daemon.hitl_no_sub_fail_fast_ms`（默认 `1s`）快速返回，且 `auto_open_ui_on_hitl` 支持 5 分钟防抖自动拉起浏览器（CI/SSH/无头环境自动跳过）。
+- **自适应端口、无头 HITL 与 `HITL_REQUIRED` 告警**：默认绑定 `127.0.0.1:8787`，占用时自动探测 `8788..8807` 或回退 `:0`（`--strict-port` 可禁用），并写入无 token 的 `0600` `runtime.json`；无 Web UI 订阅者时可通过 `wardcage hitl watch` / `approve` / `deny` 或 `WARDCAGE_HITL_WAIT` 在 SSH/无头终端完成审批，`observability.webhook_alerts.events` 支持订阅 `"HITL_REQUIRED"` 事件。
 
 ---
 
@@ -98,9 +123,9 @@ wardcage disable
 可将以下 3 条指令发送给 AI Agent（Claude Code、Cursor、Codex、Antigravity、Hermes 等），通过非交互式 JSON 契约完成接入与检查：
 
 ```text
-1. Run `wardcage scan --non-interactive --json` to audit local MCP clients and risk findings without modifying disk.
-2. Run `wardcage setup --non-interactive --profile guarded --json` to enable Guarded protection transactionally and record the `tx_id` / `rollback_command`.
-3. Run `wardcage doctor --json` to verify all 7 health checks (never hand-edit client configs, never run `--force` trust, and never print `#token=` URLs — tell me `wardcage ui --open` if HITL or `KILLED` needs human review).
+1. Run `wardcage scan --non-interactive --json` and `wardcage status --non-interactive --json` to audit local MCP clients and protection status without modifying disk.
+2. Run `wardcage setup --non-interactive --profile guarded --json` to enable Guarded protection transactionally (incremental merge by default; leave remote HTTP URLs untouched unless `--wrap-remote` is requested) and record the `tx_id` / `rollback_command`.
+3. Run `wardcage doctor --json` and `wardcage policy validate --json` to verify all 8 health checks and policy compilation (never hand-edit client configs, never run `--force` trust or `taint clear --confirm`, and never print `#token=` URLs — tell me `wardcage ui --open` or `wardcage hitl watch` if HITL or `KILLED` needs human review).
 ```
 
 - **Agent Skill 规范**：详见 [`skills/wardcage-setup/SKILL.md`](../skills/wardcage-setup/SKILL.md)，约束 Agent 禁止手动编辑 `.json`/`.jsonc`/`.toml` 配置、禁止擅自执行 `wardcage trust --force` 或清污、禁止泄露 `#token=` 控制面 URL。
@@ -121,7 +146,7 @@ wardcage disable
 | 自动信任（TOFU） | 默认 `true` | 默认 `true` | 默认 `false`（需 `wardcage trust`） |
 | 命名空间前缀 | `"auto"`（单 Server 原生名，多 Server 自动加前缀） | `"auto"` | `"auto"` / `true` |
 | 工作区内符号链接 | 允许（跨工作区仍 `-32015`） | 允许 | 禁止 |
-| 上下文分类器 | 默认开启 `ContextualClassifier`（`PROSE_OR_DOC`/`SQL_QUERY`/`SHELL_OR_EXEC`/`NETWORK_URL`） | 默认开启 `ContextualClassifier` | 默认关闭 |
+| 上下文分类器 | 默认开启 `ContextualClassifier`（`PROSE_OR_DOC`/`CODE_OR_PATCH`/`SQL_QUERY`/`SHELL_OR_EXEC`/`NETWORK_URL`） | 默认开启 `ContextualClassifier` | 默认关闭 |
 | JCS 工具漂移治理 | Level 0 自动刷新 / Level 1 单工具隔离 / Level 2 熔断 | Level 0 自动刷新 / Level 1 单工具隔离 / Level 2 熔断 | 任意漂移立即 `DRIFT_BLOCKED` |
 
 显式配置了 `security.default_action: "deny"` 或 `security.profile: "strict"` 的文件不会被降级为 `guarded`。
@@ -140,10 +165,21 @@ wardcage init --preset filesystem,git --mode observe --output ./wardcage.yaml
 
 | 阶段 | 命令 | 作用 |
 | :--- | :--- | :--- |
-| **Step 1：体检现状** | `wardcage scan --format terminal`<br/>`wardcage scan --workspace . --format sarif --fail-on high` | 只读扫描 9 个客户端（含 Antigravity、Hermes）与工作区配置，检出明文密钥、过宽挂载与 Lethal Trifecta 风险 |
+| **Step 1：体检现状** | `wardcage scan --format terminal`<br/>`wardcage status`<br/>`wardcage scan --workspace . --format sarif --fail-on high` | 只读扫描 8 大客户端家族与工作区配置，检出明文密钥（含 URL 嵌入式凭据）、过宽挂载与 Lethal Trifecta 风险 |
 | **Step 2：Guarded / Observe 接入** | `wardcage setup`（或 `wardcage init --mode observe` + `wrap-config`） | 启用 8 条红线、污点晶格（保留 `structuredContent`）、环境变量剥离与审计账本 |
-| **Step 3：生成最小权限建议** | `wardcage policy suggest`<br/>`wardcage audit verify --db ~/.wardcage/ledger.db` | 从 `observations` 提取实际用过的 `allow_tools`、风险等级、标签与 `path_prefixes` YAML 建议，并验真审计链 |
-| **Step 4：事务化收敛至 `strict`** | `wardcage policy converge`（预览 Diff）<br/>`wardcage policy converge --apply` | 原子写入最小白名单并将配置锁定为 `profile: strict` + `default_action: deny`（附带 `tx_id`，可随时 `wardcage rollback`） |
+| **Step 3：离线校验与排障** | `wardcage policy validate`<br/>`wardcage policy explain --server fs --tool write_file --args '{"path":"/path/to/workspace/a.txt"}'`<br/>`wardcage config show --effective`<br/>`wardcage logs --limit 20` | 离线校验 YAML/CEL/Schema 与目录存在性，推演逐层判定轨迹，并查看带脱敏的生效配置与审计拒绝原因 |
+| **Step 4：生成建议与收敛** | `wardcage policy suggest`<br/>`wardcage policy allow --server fs --tool read_file --apply`<br/>`wardcage policy converge`（预览 Diff）<br/>`wardcage policy converge --apply`<br/>`wardcage audit verify --db ~/.wardcage/ledger.db` | 从 `observations` 提取最小权限建议或保留注释增量追加单条工具规则，原子收敛至 `strict`，并验真审计链 |
+
+### 3.3 常用配置新字段说明
+
+- **`extends`**：顶层继承基准 YAML 文件（支持 `~/`，相对路径严格按当前 YAML 所在目录解析，最多 4 层，检测循环引用，严格模式 `strict`/`deny` 合并后永不降级）；配合 `wardcage config path` 与 `wardcage config show --effective` 排查最终生效结果。
+- **远程 HTTP 白名单与流超时（`servers.<id>`）**：`allowed_upstream_cidrs` 与 `allowed_upstream_hosts` 细粒度放行特定内网地址或主机（默认仍拒绝云元数据网段）；`stream_timeout_ms` 控制 SSE `ResponseHeaderTimeout`。
+- **污点温和升级（`security.taint_policy.hitl_instead_of_block_tags`）**：当会话仅被 `TAINT_UNTRUSTED_EXTERNAL` 污染（未命中 `TAINT_SENSITIVE_READ`）且工具标签不在 `block_tags_when_tainted` 中时，将其升级为强制单次 HITL 而非硬阻断。
+- **沙箱与 Docker 调优（`servers.<id>.sandbox`）**：
+  - `low_integrity`（Windows 专用 `*bool`）：默认不降级至 Low IL（维持 Medium IL + `DISABLE_MAX_PRIVILEGE`），显式设 `true` 时启用 Low IL；
+  - `memory_limit_mb`：Job / Cgroup 内存上限（Windows 默认 `1024 MiB`，Linux Cgroup 默认 `512 MiB`）；
+  - `docker_options.user`（Linux 非 root 宿主机默认当前 `uid:gid`）与 `docker_options.auto_pull`（镜像缺失时按需自动拉取）。
+- **Webhook 事件**：`observability.webhook_alerts.events` 新增 `"HITL_REQUIRED"`，便于无头环境通过 Webhook 及时感知待审批请求。
 
 `wardcage init` 常用参数（与 `cmd/wardcage/main.go` 一致）：
 
@@ -175,10 +211,10 @@ wardcage init --preset filesystem,git --mode observe --output ./wardcage.yaml
 | 错误码 | 常见标识 / 场景 | 触发原因 | 处理方式 |
 | :--- | :--- | :--- | :--- |
 | **`-32012`** | `PENDING_TRUST` / `DENY` | 1. 工具尚未通过首次信任（`trust_on_first_use: false`）；<br/>2. 工具未写入 `servers.<id>.allow_tools`（Default-Deny）；<br/>3. 参数未通过 JSON Schema 或 `cel_condition` 校验；<br/>4. 触发了被禁止的反向请求（`sampling`/`elicitation`）。 | 1. 若是合法首次工具：执行 `wardcage trust <server_id>`（或指定 `--tool <name>`）；<br/>2. 若不在白名单：按需将其加入 `allow_tools` 并重载；<br/>3. 若为 CEL/Schema 拦截：检查报错信息中的字段约束（如禁止写入 `.env` 或 `force=true`）。 |
-| **`-32010`** | `DRIFT_BLOCKED` | 上游 MCP Server 的工具定义（名称、描述、Schema 等 9 字段 JCS 指纹）发生变更，疑似 Rug Pull 投毒或上游版本升级。 | 先执行 `wardcage trust --diff <server_id> --tool <name>`（或在 Web 控制台 Tool Pins 面板）查看语义差异报告，确认无隐藏指令后执行 `wardcage trust <server_id> --tool <name> --force` 刷新钉扎指纹。 |
-| **`-32015`** | `PATH` 越界 / 符号链接拦截 | 工具路径参数超出 `allowed_workspace_roots` / `path_prefixes`，包含 `..`、双百分号编码、UNC/Win32 设备前缀（`\\.\`），或命中符号链接/NTFS Junction 指向工作区外部。 | 确认目标文件位于授权工作区内；若是新增合法项目目录，将其加入 `security.allowed_workspace_roots` 与对应工具的 `path_prefixes`。 |
-| **`-32016`** | `TAINT` 动态污点流阻断 | 当前会话已读取标记为 `untrusted_source: true`（如 GitHub Issue/PR）或 `taint_on_read` 的不可信内容，随后 Agent 试图调用携带 `block_tags_when_tainted` 标签的高危工具（如 `shell`、`network_egress`）。 | 先检查上下文是否遭遇间接提示词注入；确认安全并需恢复高危操作时，通过控制面接口 `POST /api/v1/sessions/{session_id}/clear-taint`（需提供 `confirm: true` 与 `reason`）人工清污，或开启新会话。 |
-| **`-32013`** | `HITL` 人工审批拒绝或超时 | 触发 `require_hitl: true`（或污点态强制单次审批）的高危调用在控制台被点击 **Deny**，或超过 `daemon.hitl_timeout_sec`（默认 `60` 秒）无人审批。 | 运行 `wardcage ui --open` 保持本地审批台打开并在超时前点击 **Approve Once**（未污染时可选 **Approve Lease**）；若需更长决策窗口，调大 `daemon.hitl_timeout_sec`。 |
+| **`-32010`** | `DRIFT_BLOCKED` | 上游 MCP Server 的工具定义（名称、描述、Schema 等 9 字段 JCS 指纹）发生变更，疑似 Rug Pull 投毒或上游版本升级。 | 先执行 `wardcage trust --diff <server_id> --tool <name>`（或在 Web 控制台 Tool Pins 面板）查看语义差异报告，确认无隐藏指令后执行 `wardcage trust <server_id> --tool <name> --force` 刷新钉扎指纹并支持在线热恢复。 |
+| **`-32015`** | `PATH` 越界 / 符号链接拦截 | 工具路径参数超出 `allowed_workspace_roots` / `path_prefixes`，包含 `..`、双百分号编码、UNC/Win32 设备前缀（`\\.\`），或命中符号链接/硬链接指向工作区外部。 | 确认目标文件位于授权工作区内；若是新增合法项目目录，将其加入 `security.allowed_workspace_roots` 与对应工具的 `path_prefixes`（`guarded`/`observe` 下支持工作区内只读硬链接）。 |
+| **`-32016`** | `TAINT` 动态污点流阻断 | 当前会话已读取标记为 `untrusted_source: true`（如 GitHub Issue/PR）或 `taint_on_read` 的不可信内容，随后 Agent 试图调用携带 `block_tags_when_tainted` 标签的高危工具（如 `shell`、`network_egress`）。 | 先检查上下文是否遭遇间接提示词注入；可通过 `wardcage taint list` 查看污染原因，确认安全并需恢复高危操作时执行 `wardcage taint clear --session-id <id> --reason "<原因>" --confirm` 人工清污，或开启新会话。 |
+| **`-32013`** | `HITL` 人工审批拒绝或超时 | 触发 `require_hitl: true`（或污点态强制单次审批）的高危调用在控制台/终端被拒绝，或超过 `daemon.hitl_timeout_sec`（默认 `60` 秒）无人审批。 | 运行 `wardcage ui --open` 或在终端执行 `wardcage hitl watch` / `wardcage hitl approve <approval_id>` 完成审批；无头 SSH 环境可通过 `WARDCAGE_HITL_WAIT` 或 `daemon.hitl_timeout_sec` 调整决策窗口。 |
 | **`-32020`** | 控制面不可用 | 开启了 `daemon.strict_daemon: true`（默认），但本地 `wardcage daemon` 尚未启动或 `--state-dir` 与 `wrap`/`proxy` 不一致。 | 先执行 `wardcage daemon --config ./wardcage.yaml` 启动控制面，或核对两端 `--state-dir` 一致；离线临时调试可在 `wrap`/`proxy` 使用 `--standalone`。 |
 
 完整协议错误码、HTTP 控制面 API 与安全边界说明见 [`README.md`](../README.md)（英文版 [`README_EN.md`](../README_EN.md)）。

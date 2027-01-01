@@ -8,11 +8,11 @@ WardCage 是一个本地零信任 MCP（Model Context Protocol）安全网关与
 
 ## 核心能力
 
-- **9 客户端只读体检与 SARIF**：扫描 Claude Desktop、Claude Code、Cursor、VS Code / Copilot、Windsurf / Devin、Codex CLI、OpenCode、Antigravity 与 Hermes 的 MCP 配置，识别明文密钥、过宽根目录、未包装服务与 Lethal Trifecta 组合风险，支持脱敏评分卡（`--card`）与 OASIS SARIF 2.1.0（[`action.yml`](action.yml)）。
-- **可逆事务化接入（`setup` / `rollback`）**：自动生成 `~/.wardcage/managed.yaml`（不覆盖手写 `wardcage.yaml`），以 SHA-256 事务快照包装客户端配置并支持单命令原子回滚或解除（`disable`）。
+- **8 大客户端家族只读体检与 SARIF**：覆盖 `claude`（Claude Desktop / Claude Code）、`cursor`、`vscode`（VS Code / Copilot）、`windsurf`（Windsurf / Devin）、`codex`、`opencode`、`antigravity` 与 `hermes`，识别明文密钥（含配置 URL 嵌入式凭据与主流云/AI Token）、过宽根目录、未包装服务与 Lethal Trifecta 组合风险，支持脱敏评分卡（`--card`）与 OASIS SARIF 2.1.0（[`action.yml`](action.yml)）。
+- **可逆增量接入（`setup` / `rollback` / `unwrap`）**：默认增量合并 `~/.wardcage/managed.yaml` 保留手工定制与注释（`--force-reset` 可从零覆写），不覆盖手写 `wardcage.yaml`；对远程 `streamable-http` 默认仅提示不改写，传 `--wrap-remote` 后代理并支持 `unwrap`/`disable` 确定性还原 `upstream_url`。
 - **RFC 8785 UTF-16 JCS 工具钉扎**：对工具名称、描述与 Schema 计算规范化 SHA-256 指纹，阻断静默篡改（Rug Pull，`DRIFT_BLOCKED`）；`guarded` / `observe` 模式下支持 Level 0 自动刷新、Level 1 单工具隔离与 `trust --diff` 语义比对。
 - **三级污点晶格与中立围栏**：对不可信外部数据源输出附加 `[MCP_UNTRUSTED_DATA ...]` / `[/MCP_UNTRUSTED_DATA]` 围栏并转义伪造闭合标签，在保持 `structuredContent` 原始结构的同时阻断高危外泄路径（`-32016`）；公共文档态 `TAINT_PUBLIC_DOCS` 不误阻断常规开发工具。
-- **本地防 ASI09 审批台**：高危工具调用路由至 `127.0.0.1` 本地 Web 控制台（URL `#token=` 仅存内存），剥离工具描述与安抚文本，展示参数字节数与 SHA-256 摘要，支持单次放行、限次租约与全局熔断（`wardcage kill`）。
+- **本地与无头终端 HITL 审批**：高危工具调用路由至 `127.0.0.1` 本地 Web 控制台（URL `#token=` 仅存内存）或终端 `wardcage hitl watch`（支持 `y`/`l`/`n`/`k` 单键与 `approve`/`deny`），剥离工具描述与安抚文本，支持 `HITL_REQUIRED` Webhook 告警与全局熔断（`wardcage kill`）。
 - **纯 Go 静态单二进制**：`CGO_ENABLED=0`，精确锁定 5 个直接外部依赖，支持 OS 原生隔离（Linux `openat2` / Landlock、`Setpgid`；Windows `JobObject` / 重解析点核验）与可选 Layer 3 Docker 容器沙箱。
 
 ---
@@ -63,10 +63,14 @@ Claude Code Plugin Marketplace（清单位于 [`.claude-plugin/marketplace.json`
 ### 一键接入与常用操作
 
 ```bash
-wardcage setup --dry-run --include-diff   # 预览配置变更
-wardcage setup                            # 启用 guarded 防护并运行 5s 实时探活
-wardcage doctor --fix --probe             # 7 项健康检查与自愈
+wardcage setup --dry-run --include-diff   # 预览增量配置与客户端变更
+wardcage setup                            # 启用 guarded 防护并探活（npx/uvx 默认 15s）
+wardcage setup --wrap-remote              # 同时将远程 streamable-http URL 改写为本地代理
+wardcage status                           # 汇总 Daemon、8 大客户端、HITL、污点与钉扎状态
+wardcage doctor --fix --probe             # 8 项健康检查（含 env:VAR 可达性）与自愈
 wardcage ui --open                        # 打开本地审批台（#token 仅存内存）
+wardcage hitl watch                       # 无头/SSH 终端交互式审批待处理 HITL 请求
+wardcage logs --limit 20                  # 查询审计账本与拒绝原因（支持 -f 实时跟踪）
 wardcage top                              # 终端实时监控面板
 wardcage rollback --list                  # 查看快照并回滚
 wardcage disable                          # 解除客户端包装（保留策略与审计账本）
@@ -108,6 +112,7 @@ GitHub Actions 示例（完整工作流与 Hook 配置见 [`docs/hooks-and-ci.md
 
 ```yaml
 version: 1
+# extends: "~/.wardcage/managed.yaml" # 可选：继承基准 YAML（相对路径基于当前文件目录，最多 4 层）
 daemon:
   listen: "127.0.0.1:8787"
   strict_daemon: true
@@ -118,14 +123,21 @@ security:
   allowed_workspace_roots: ["/path/to/workspace"]
   classifier_hook:
     enabled: true
-    mode: "contextual"
+    mode: "contextual"             # 含 CODE_OR_PATCH 角色，降低编辑/补丁参数误报
     timeout_ms: 150
+  taint_policy:
+    block_tags_when_tainted: ["shell", "network_egress"]
+    hitl_instead_of_block_tags: [] # 仅外源污点且非敏感读时，可降级为强制单次 HITL
 observability:
   sqlite_path: "~/.wardcage/ledger.db"
+  # webhook_alerts: { enabled: false, events: ["KILL_SWITCH", "DRIFT_BLOCKED", "HITL_REQUIRED"] }
 servers:
   fs:
     transport: "stdio"
-    sandbox: { mode: "os" }
+    sandbox:
+      mode: "os"
+      # low_integrity: false       # Windows 默认 Medium IL；仅显式 true 启用 Low IL
+      # memory_limit_mb: 1024      # Windows Job 默认 1024 MiB（Linux cgroup 默认 512 MiB）
     allow_tools:
       - name: "read_file"
         risk_level: "low"
@@ -137,30 +149,42 @@ servers:
         cel_condition: "!args.path.contains('..') && !args.path.endsWith('.env')"
 ```
 
+常用配置扩展（详见 [`examples/`](examples/) 与 [`docs/getting-started.md`](docs/getting-started.md)）：
+- 远程 HTTP SSRF 细粒度放行：`allowed_upstream_cidrs`、`allowed_upstream_hosts`、`stream_timeout_ms`
+- Docker 容器沙箱控制：`docker_options.user`（非 root 宿主机默认当前 `uid:gid`）、`docker_options.auto_pull`
+
 ### 3. CLI 子命令速查（对齐 `cmd/wardcage/main.go`）
+
+全局标志可在 `--` 前任意位置传入：`--lang zh|en`、`--no-color`（受 `NO_COLOR` 控制）、`-q` / `--quiet`、`--non-interactive`；拼写错误会触发 `Did you mean?` 提示。
 
 | 子命令 | 用途 |
 | :--- | :--- |
-| `setup` | 扫描并接入本机 9 大 MCP 客户端与 Hook（别名 `onboard`、`enable`） |
-| `doctor` | 运行 7 项系统自检（`--fix` 修复包装路径与权限，`--probe` 5s 实时握手探活） |
+| `setup` | 扫描并接入本机 8 大客户端家族与 Hook（`--wrap-remote`、`--force-reset`、`--probe-timeout`；别名 `onboard`、`enable`） |
+| `status` | 汇总 Daemon、生效配置、8 客户端保护度、待审批 HITL、污点会话与钉扎计数（支持 `--json`） |
+| `doctor` | 运行 8 项系统自检（含 `env_reachability`；`--fix` 修复包装路径与权限，`--probe` 实时握手探活） |
 | `rollback` | 按 SHA-256 事务快照原子回滚配置变更（`--list`、`--tx`、`--dry-run`、`--force`） |
-| `disable` | 解除客户端包装与托管 Hook（保留策略与审计账本） |
-| `policy` | 策略收敛与 Ed25519 签名包（`suggest` / `converge` / `keygen` / `bundle` / `verify` / `pins`） |
+| `disable` | 解除客户端包装与托管 Hook（保留策略与审计账本；支持还原 `--wrap-remote` 改写的 URL） |
+| `policy` | 策略全生命周期（`suggest` / `converge` / `validate` / `explain` / `allow` / `keygen` / `bundle` / `verify` / `pins`） |
+| `config` | 查看或校验配置（`show [--effective]`、`path`、`validate`；自动掩码明文凭据） |
 | `demo` | 离线 3 幕攻防交互演示（不触碰真实配置） |
 | `top` | 连接 Daemon `/api/v1/top` 的实时终端运行监控 |
 | `init` | 生成 `wardcage.yaml` 与客户端接入片段 |
 | `version` | 输出版本号（`0.5.0`）与构建平台信息 |
-| `daemon` | 启动或管理控制面守护进程（支持 `stop` / `resume`、`--strict-port`、`--idle-timeout`） |
-| `wrap` | 包装本地 STDIO MCP Server（`--server-id`、`--pass-env`、`--strict-daemon`、`--standalone`） |
-| `proxy` | 启动 Streamable HTTP 代理（`/mcp/{server_id}`） |
-| `trust` | 晋升 `PENDING_TRUST` 工具指纹；`--diff` 预览语义差异，`--force` 确认漂移放行 |
-| `scan` | 只读审计 9 客户端与工作区配置（`--card`、`--summary`、`--format sarif`、`--fail-on`） |
-| `wrap-config` | 原子包装裸 STDIO 配置（生成 `.wardcage.bak` 备份，支持 `--dry-run`） |
-| `unwrap` | 还原被 `wrap-config` 包装的客户端配置（支持 `--from-backup`） |
+| `daemon` | 启动或管理控制面守护进程（`stop` / `resume` / `reload`、`--strict-port`、`--idle-timeout`） |
+| `wrap` | 包装本地 STDIO MCP Server（支持热加载订阅、`--server-id`、`--pass-env`、`--strict-daemon`、`--standalone`） |
+| `proxy` | 启动 Streamable HTTP 代理（`/mcp/{server_id}`，支持会话隔离透传与配置热加载） |
+| `trust` | 晋升 `PENDING_TRUST` 工具指纹；`--diff` 预览语义差异，`--force` 确认漂移放行并在线恢复，`--json` 输出信封 |
+| `scan` | 只读审计 8 大客户端与工作区配置（`--card`、`--summary`、`--format sarif`、`--fail-on`） |
+| `wrap-config` | 原子包装裸 STDIO 配置（`--wrap-remote` 代理远程 HTTP、`--port`、`.wardcage.bak`、`--dry-run`） |
+| `unwrap` | 还原被 `wrap-config` 包装的客户端配置（`--from-backup`、`--wrap-remote`） |
 | `hook` | 原生 IDE 生命周期 Hook 评估模式（`claude-code` / `cursor`，纯 JSON 输出） |
-| `audit` | 导出或验真防篡改 SQLite WAL SHA-256 哈希链审计账本（`export` / `verify`） |
+| `audit` | 审计账本查询、导出与验真（`query` / `export` / `verify`，均支持 `--json`） |
+| `logs` | 终端查询与 `-f` 实时跟踪审计日志及拒绝原因明细（`audit query` 顶层别名） |
+| `hitl` | 无头/SSH 终端 HITL 审批（`list` / `watch` / `approve [--max-calls N --ttl-sec S]` / `deny`） |
+| `taint` | 会话污点管理（`list` / `clear --session-id <id> --reason <text> --confirm`） |
+| `completion` | 输出 Shell 自动补全脚本（`bash` / `zsh` / `fish` / `powershell`） |
 | `ui` | 打印或打开带内存态 `#token=` 的本地控制面 URL |
-| `kill` | 触发全局 Kill Switch 熔断并终止全部受管进程树 |
+| `kill` | 触发全局 Kill Switch 熔断并终止全部受管进程树（支持 `--json`） |
 | `help` | 查看子命令详细参数（全局 `--lang zh\|en`） |
 
 ---

@@ -8,11 +8,11 @@ WardCage is a local zero-trust MCP (Model Context Protocol) security gateway and
 
 ## Capabilities
 
-- **9-Client Audit & SARIF**: Scans Claude Desktop, Claude Code, Cursor, VS Code / Copilot, Windsurf / Devin, Codex CLI, OpenCode, Antigravity, and Hermes configs for plaintext secrets, broad workspace mounts, unwrapped servers, and Lethal Trifecta risks, emitting redacted scorecards (`--card`) or OASIS SARIF 2.1.0 ([`action.yml`](action.yml)).
-- **Reversible Setup (`setup` / `rollback`)**: Writes managed policy to `~/.wardcage/managed.yaml` without overwriting hand-written `wardcage.yaml` files, wraps client configs with SHA-256 transaction snapshots, and reverts atomically via `rollback` or `disable`.
+- **8-Client Family Audit & SARIF**: Scans `claude` (Claude Desktop & Claude Code), `cursor`, `vscode` (VS Code / Copilot), `windsurf` (Windsurf / Devin), `codex`, `opencode`, `antigravity`, and `hermes` configs for plaintext secrets (including URL userinfo/query credentials and cloud/AI tokens), broad workspace mounts, unwrapped servers, and Lethal Trifecta risks, emitting redacted scorecards (`--card`) or OASIS SARIF 2.1.0 ([`action.yml`](action.yml)).
+- **Reversible Incremental Setup (`setup` / `rollback` / `unwrap`)**: Incrementally merges `~/.wardcage/managed.yaml` on rerun while preserving manual edits and YAML comments (`--force-reset` resets from scratch), never overwrites hand-written `wardcage.yaml` files, leaves remote `streamable-http` URLs unchanged unless `--wrap-remote` is passed, and restores `upstream_url` deterministically on `unwrap` / `disable`.
 - **RFC 8785 UTF-16 JCS Pinning**: Computes canonical SHA-256 fingerprints across tool definitions to block silent rug-pulls (`DRIFT_BLOCKED`), with Level 0 metadata auto-refresh, Level 1 per-tool isolation, and `trust --diff` inspection under `guarded` / `observe`.
 - **3-Tier Taint Lattice & Neutral Fencing**: Wraps untrusted outputs in `[MCP_UNTRUSTED_DATA ...]` / `[/MCP_UNTRUSTED_DATA]` fences, escapes forged closing tags, preserves `structuredContent` intact, and blocks high-risk exfiltration sinks (`-32016`) while keeping `TAINT_PUBLIC_DOCS` non-blocking for routine tools.
-- **Anti-ASI09 Local Approval Console**: Routes high-risk calls to a `127.0.0.1` Web UI (`#token=` kept in memory only) that strips persuasive tool descriptions, shows argument byte sizes and SHA-256 digests, and enforces scoped leases or global `wardcage kill`.
+- **Local & Headless HITL Approval**: Routes high-risk calls to a `127.0.0.1` Web UI (`#token=` kept in memory only) or terminal `wardcage hitl watch` (`[y]`/`[l]`/`[n]`/`[k]` keys, plus `approve`/`deny`), strips persuasive tool descriptions, emits `HITL_REQUIRED` webhook alerts, and enforces scoped leases or global `wardcage kill`.
 - **Static Pure-Go Binary**: Built with `CGO_ENABLED=0` and exactly 5 direct external dependencies, using OS-native isolation (Linux `openat2` / Landlock, `Setpgid`; Windows `JobObject` / reparse-point checks) and optional Layer 3 Docker sandboxing.
 
 ---
@@ -63,10 +63,14 @@ Claude Code Plugin Marketplace ([`.claude-plugin/marketplace.json`](.claude-plug
 ### Setup & Daily Commands
 
 ```bash
-wardcage setup --dry-run --include-diff   # Preview config & hook changes
-wardcage setup                            # Enable guarded protection + 5s live probe
-wardcage doctor --fix --probe             # Run 7 health checks and repair stale paths
+wardcage setup --dry-run --include-diff   # Preview incremental config & client changes
+wardcage setup                            # Enable guarded protection + live probe (15s default for npx/uvx)
+wardcage setup --wrap-remote              # Also rewrite remote streamable-http URLs to local proxy
+wardcage status                           # Summarize daemon, 8 clients, HITL, taints, and pins
+wardcage doctor --fix --probe             # Run 8 health checks (incl. env:VAR reachability) and repair paths
 wardcage ui --open                        # Open local HITL console (#token in memory)
+wardcage hitl watch                       # Approve/deny pending HITL requests from headless/SSH terminals
+wardcage logs --limit 20                  # Query audit ledger & denial reasons (supports -f tail)
 wardcage top                              # Live terminal runtime monitor
 wardcage rollback --list                  # List snapshots and roll back atomically
 wardcage disable                          # Unwrap clients while keeping policy & ledger
@@ -108,6 +112,7 @@ Starter templates live in [`examples/`](examples/) ([`filesystem-quickstart.yaml
 
 ```yaml
 version: 1
+# extends: "~/.wardcage/managed.yaml" # Optional base YAML inheritance (resolved relative to this file, max depth 4)
 daemon:
   listen: "127.0.0.1:8787"
   strict_daemon: true
@@ -118,14 +123,21 @@ security:
   allowed_workspace_roots: ["/path/to/workspace"]
   classifier_hook:
     enabled: true
-    mode: "contextual"
+    mode: "contextual"             # Includes CODE_OR_PATCH role to avoid false positives on code/patch args
     timeout_ms: 150
+  taint_policy:
+    block_tags_when_tainted: ["shell", "network_egress"]
+    hitl_instead_of_block_tags: [] # Escalate external-tainted tags to fresh HITL when not sensitive-tainted
 observability:
   sqlite_path: "~/.wardcage/ledger.db"
+  # webhook_alerts: { enabled: false, events: ["KILL_SWITCH", "DRIFT_BLOCKED", "HITL_REQUIRED"] }
 servers:
   fs:
     transport: "stdio"
-    sandbox: { mode: "os" }
+    sandbox:
+      mode: "os"
+      # low_integrity: false       # Windows defaults to Medium IL; set true to opt into Low IL
+      # memory_limit_mb: 1024      # Windows Job defaults to 1024 MiB (Linux cgroup defaults to 512 MiB)
     allow_tools:
       - name: "read_file"
         risk_level: "low"
@@ -137,30 +149,42 @@ servers:
         cel_condition: "!args.path.contains('..') && !args.path.endsWith('.env')"
 ```
 
+Additional policy options (see [`examples/`](examples/) and [`docs/getting-started.md`](docs/getting-started.md)):
+- Granular remote HTTP SSRF allowlists & SSE streaming: `allowed_upstream_cidrs`, `allowed_upstream_hosts`, `stream_timeout_ms`
+- Docker sandbox controls: `docker_options.user` (defaults to host `uid:gid` when non-root), `docker_options.auto_pull`
+
 ### 3. CLI Subcommands (Aligned with `cmd/wardcage/main.go`)
+
+Global flags can appear anywhere before `--`: `--lang zh|en`, `--no-color` (also via `NO_COLOR`), `-q` / `--quiet`, `--non-interactive`; unknown top-level commands trigger `Did you mean?` suggestions.
 
 | Subcommand | Description |
 | :--- | :--- |
-| `setup` | Audit and protect 9 local MCP clients and hooks (aliases: `onboard`, `enable`) |
-| `doctor` | Run 7 health checks (`--fix` repairs wrapper paths/perms, `--probe` runs 5s live probes) |
+| `setup` | Audit and protect 8 MCP client families and hooks (`--wrap-remote`, `--force-reset`, `--probe-timeout`; aliases: `onboard`, `enable`) |
+| `status` | Unified summary of daemon, active config, 8 clients, pending HITL, active taints, and pins (`--json` supported) |
+| `doctor` | Run 8 health checks (incl. `env_reachability`; `--fix` repairs wrapper paths/perms, `--probe` runs live probes) |
 | `rollback` | Atomically restore a SHA-256 snapshot (`--list`, `--tx`, `--dry-run`, `--force`) |
-| `disable` | Reversibly unwrap client configs and remove managed hooks (keeps policy & ledger) |
-| `policy` | Policy convergence & Ed25519 bundles (`suggest` / `converge` / `keygen` / `bundle` / `verify` / `pins`) |
+| `disable` | Reversibly unwrap client configs and remove managed hooks (keeps policy & ledger; restores `--wrap-remote` URLs) |
+| `policy` | Policy operations & Ed25519 bundles (`suggest` / `converge` / `validate` / `explain` / `allow` / `keygen` / `bundle` / `verify` / `pins`) |
+| `config` | Inspect or validate config (`show [--effective]`, `path`, `validate`; automatically masks secrets) |
 | `demo` | Zero-config offline 3-act interactive security walkthrough |
 | `top` | Live terminal runtime monitor reading Daemon `/api/v1/top` |
 | `init` | Generate starter `wardcage.yaml` and client integration snippets |
 | `version` | Print version (`0.5.0`) and runtime platform |
-| `daemon` | Start or manage the control-plane daemon (`stop` / `resume`, `--strict-port`, `--idle-timeout`) |
-| `wrap` | Wrap a local STDIO MCP server (`--server-id`, `--pass-env`, `--strict-daemon`, `--standalone`) |
-| `proxy` | Run the Streamable HTTP proxy (`/mcp/{server_id}`) |
-| `trust` | Promote `PENDING_TRUST` pins; `--diff` previews semantic diff, `--force` approves drift |
-| `scan` | Read-only audit across 9 clients & workspaces (`--card`, `--summary`, `--format sarif`, `--fail-on`) |
-| `wrap-config` | Atomically wrap bare STDIO client configs with `.wardcage.bak` backups (`--dry-run` supported) |
-| `unwrap` | Deterministically restore wrapped client configs (`--from-backup` supported) |
+| `daemon` | Start or manage the control-plane daemon (`stop` / `resume` / `reload`, `--strict-port`, `--idle-timeout`) |
+| `wrap` | Wrap a local STDIO MCP server (supports live reload subscription, `--server-id`, `--pass-env`, `--strict-daemon`, `--standalone`) |
+| `proxy` | Run the Streamable HTTP proxy (`/mcp/{server_id}`, session-scoped auth forwarding & hot reload) |
+| `trust` | Promote `PENDING_TRUST` pins; `--diff` previews semantic diff, `--force` approves drift & recovers online, `--json` supported |
+| `scan` | Read-only audit across 8 client families & workspaces (`--card`, `--summary`, `--format sarif`, `--fail-on`) |
+| `wrap-config` | Atomically wrap bare STDIO client configs (`--wrap-remote`, `--port`, `.wardcage.bak` backups, `--dry-run`) |
+| `unwrap` | Deterministically restore wrapped client configs (`--from-backup`, `--wrap-remote`) |
 | `hook` | Native IDE lifecycle hook evaluator (`claude-code` / `cursor`, single-line JSON stdout) |
-| `audit` | Export or verify the tamper-evident SQLite WAL SHA-256 hash-chain ledger (`export` / `verify`) |
+| `audit` | Query, export, or verify the tamper-evident SQLite WAL SHA-256 ledger (`query` / `export` / `verify`, all with `--json`) |
+| `logs` | Query or `-f` tail audit records and denial details (top-level alias for `audit query`) |
+| `hitl` | Manage pending HITL approvals from terminal/SSH (`list` / `watch` / `approve [--max-calls N --ttl-sec S]` / `deny`) |
+| `taint` | Inspect or clear session taint states (`list` / `clear --session-id <id> --reason <text> --confirm`) |
+| `completion` | Generate shell completion scripts (`bash` / `zsh` / `fish` / `powershell`) |
 | `ui` | Print or open the local control-plane URL (`#token=` kept in memory) |
-| `kill` | Trigger global Kill Switch and terminate all managed process trees |
+| `kill` | Trigger global Kill Switch and terminate all managed process trees (`--json` supported) |
 | `help` | Show subcommand usage (global `--lang zh\|en`) |
 
 ---

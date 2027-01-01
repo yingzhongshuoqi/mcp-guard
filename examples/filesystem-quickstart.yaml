@@ -4,9 +4,11 @@
 #
 # 使用步骤：
 #   1. 将下方所有 "/path/to/workspace" 替换为你的实际项目目录（Windows 可用 "D:/workspace/my-app"）。
-#   2. 启动控制面守护进程：wardcage daemon --config ./examples/filesystem-quickstart.yaml
-#   3. 在 Claude Code / Cursor / Codex 中通过 `wardcage wrap --server-id filesystem --config ... -- npx -y @modelcontextprotocol/server-filesystem <目录>` 接入。
-#   4. 首次调用前执行 `wardcage trust filesystem` 锁定工具指纹（防 Rug Pull 漂移）。
+#   2. 离线校验配置与 CEL 编译：`wardcage policy validate --config ./examples/filesystem-quickstart.yaml`
+#   3. 启动控制面守护进程：`wardcage daemon --config ./examples/filesystem-quickstart.yaml`
+#   4. 在 Claude Code / Cursor / Codex 中通过 `wardcage wrap --server-id filesystem --config ... -- npx -y @modelcontextprotocol/server-filesystem <目录>` 接入。
+#   5. 首次调用前执行 `wardcage trust filesystem` 锁定工具指纹（防 Rug Pull 漂移）；
+#      可用 `wardcage hitl watch` 在终端审批写入，或 `wardcage logs -f` 跟踪审计记录。
 
 version: 1
 
@@ -55,8 +57,11 @@ servers:
       sampling: "deny"
       elicitation: "deny"
     # Layer 2 跨平台 OS 隔离（Linux Setpgid/Landlock，Windows JobObject，macOS Setpgid）
+    # Windows 默认保持 Medium IL（仅显式 low_integrity: true 降级）；默认内存上限 1024 MiB（Linux Cgroup 为 512 MiB）
     sandbox:
       mode: "os"
+      # low_integrity: false
+      # memory_limit_mb: 1024
     allow_tools:
       - name: "read_file"
         risk_level: "low"
