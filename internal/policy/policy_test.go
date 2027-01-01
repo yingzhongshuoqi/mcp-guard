@@ -646,3 +646,183 @@ func TestExtractPathFieldsWithOptional(t *testing.T) {
 		t.Fatalf("expected -32012 for invalid optional path type, got %v", err)
 	}
 }
+
+func TestM1C_Redactor_ExtendedSecretRulesAndSRIExemptions(t *testing.T) {
+	var events []SecretLeakEvent
+	redactor := NewRedactor(nil, func(ev SecretLeakEvent) {
+		events = append(events, ev)
+	})
+
+	// 全部测试令牌通过字符串拼接构造，避免误触 Secret Scanning。
+	stripeLive := "sk_" + "live_" + "9aBcDeFgHiJkLmNoPqRsTuVw"
+	stripeRestricted := "rk_" + "live_" + "1xYzAbCdEfGhIjKlMnOpQrSt"
+	stripeWebhook := "wh" + "sec_" + "7mNpQrStUvWxYz1234567890"
+	awsSTS := "ASI" + "A7X9K2M4N6P8Q1R3S"
+	awsAKIA := "AKI" + "A47CR9X2M8Q5ZLPNW"
+	gitlabTok := "gl" + "pat-" + "9aBcDeFgHiJkLmNoPqRsTu"
+	hfTok := "h" + "f_" + "9aBcDeFgHiJkLmNoPqRsTuVw"
+	npmTok := "np" + "m_" + "9aBcDeFgHiJkLmNoPqRsTuVw"
+	pypiTok := "py" + "pi-AgE" + "9aBcDeFgHiJkLmNoPqRsTuVwXyZ"
+	vaultTok := "hv" + "s." + "9aBcDeFgHiJkLmNoPqRsTuVw"
+	sendgridTok := "S" + "G." + "aBcDeFgHiJkLmNoPq" + "." + "1234567890AbCdEfGhIjKlMn"
+	slackWebhook := "https://hooks." + "slack.com/services/" + "T01ABCD2345/B06EFGH6789/x9y8z7w6v5u4t3s2r1q0p9o8"
+	azureConn := "DefaultEndpointsProtocol=https;AccountName=devstore;Account" + "Key=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/=="
+	azureSAS := "https://acct.blob.core.windows.net/c?s" + "ig=AbCdEfGhIjKlMnOpQrStUvWx%2B123%3D"
+	kubeKey := "client-key-" + "data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQ=="
+	amqpsURI := "amq" + "ps://mqUser:MqS3cr3tP4ss99@mq.example.com:5671/prod"
+	sqlsrvURI := "sql" + "server://sa:SqlS3cr3tP4ss99@db.example.com:1433"
+	jdbcURI := "jd" + "bc:postgresql://db.example.com:5432/app?user=app&password=JdbcS3cr3tP4ss99"
+	authBearer := "Authorization: Bear" + "er Xk9mNp2Qr5St8Uv1Wx4Yz7Ab0Cd3Ef6Gh"
+
+	cases := []struct {
+		name     string
+		secret   string
+		wantRule string
+	}{
+		{"stripe_sk_live", stripeLive, "SECRET_PATTERN_STRIPE_KEY"},
+		{"stripe_rk_live", stripeRestricted, "SECRET_PATTERN_STRIPE_KEY"},
+		{"stripe_whsec", stripeWebhook, "SECRET_PATTERN_STRIPE_KEY"},
+		{"aws_sts", awsSTS, "SECRET_PATTERN_AWS_STS"},
+		{"aws_akia_no_conflict", awsAKIA, "SECRET_PATTERN_AWS_AKIA"},
+		{"gitlab", gitlabTok, "SECRET_PATTERN_GITLAB_TOKEN"},
+		{"huggingface", hfTok, "SECRET_PATTERN_HF_TOKEN"},
+		{"npm", npmTok, "SECRET_PATTERN_NPM_TOKEN"},
+		{"pypi", pypiTok, "SECRET_PATTERN_PYPI_TOKEN"},
+		{"vault", vaultTok, "SECRET_PATTERN_VAULT_TOKEN"},
+		{"sendgrid", sendgridTok, "SECRET_PATTERN_SENDGRID_KEY"},
+		{"slack_webhook", slackWebhook, "SECRET_PATTERN_SLACK_WEBHOOK"},
+		{"azure_account_key", azureConn, "SECRET_PATTERN_AZURE_SAS_OR_CONN"},
+		{"azure_sas_sig", azureSAS, "SECRET_PATTERN_AZURE_SAS_OR_CONN"},
+		{"kubeconfig_key", kubeKey, "SECRET_PATTERN_KUBECONFIG_KEY"},
+		{"amqps_uri", amqpsURI, "SECRET_PATTERN_DB_URI"},
+		{"sqlserver_uri", sqlsrvURI, "SECRET_PATTERN_DB_URI"},
+		{"jdbc_uri", jdbcURI, "SECRET_PATTERN_DB_URI"},
+		{"auth_bearer", authBearer, "SECRET_PATTERN_HIGH_ENTROPY_SECRET"},
+	}
+
+	for _, tc := range cases {
+		t.Run("detect_"+tc.name, func(t *testing.T) {
+			events = nil
+			out, changed := redactor.RedactString("srv", "sess", "tools/call", "$.text", "val="+tc.secret)
+			if !changed || !strings.Contains(out, RedactedPlaceholder) {
+				t.Fatalf("%s: expected secret to be redacted, got out=%q changed=%v", tc.name, out, changed)
+			}
+			matchedRule := false
+			for _, ev := range events {
+				if ev.RuleID == tc.wantRule {
+					matchedRule = true
+					break
+				}
+			}
+			if !matchedRule {
+				t.Fatalf("%s: expected RuleID %q, got events %+v", tc.name, tc.wantRule, events)
+			}
+		})
+	}
+
+	// JSON 与 >4096B 长文本下的 authorization/bearer 检测。
+	bearerToken := "Zm9vYmFyQmF6UXV4MTIzNDU2Nzg5MEFiQ2RFZkdoSWpLbE0="
+	jsonPayload := json.RawMessage(fmt.Sprintf(`{"headers":{"authorization":"Bear`+`er %s"}}`, bearerToken))
+	redJSON, changedJSON, err := redactor.RedactJSON("srv", "sess", "tools/call", jsonPayload)
+	if err != nil || !changedJSON || strings.Contains(string(redJSON), bearerToken) {
+		t.Fatalf("expected JSON authorization bearer token redacted, got out=%s changed=%v err=%v", redJSON, changedJSON, err)
+	}
+	largePayload := strings.Repeat("safe_padding_text ", 300) + `authorization="Bear` + `er ` + bearerToken + `"`
+	redLarge, changedLarge := redactor.RedactString("srv", "sess", "tools/call", "$.text", largePayload)
+	if !changedLarge || strings.Contains(redLarge, bearerToken) {
+		t.Fatalf("expected >4096B authorization bearer token redacted, changed=%v", changedLarge)
+	}
+
+	// 良性场景：test Stripe 密钥、AWS STS EXAMPLE 占位符、无密码 DB URL、SRI 与 go.sum 哈希均不能误杀。
+	benign := []string{
+		"stripe_test=" + "sk_" + "test_" + "9aBcDeFgHiJkLmNoPqRsTuVw",
+		"stripe_rk_test=" + "rk_" + "test_" + "1xYzAbCdEfGhIjKlMnOpQrSt",
+		"stripe_example=" + "sk_" + "live_" + "example000000000000",
+		"aws_sts_doc=" + "ASI" + "AIOSFODNN7EXAMPLE",
+		"jdbc_no_pw=jd" + "bc:postgresql://db.example.com:5432/app?user=app&sslmode=require",
+		"jdbc_placeholder=jd" + "bc:mysql://db.example.com:3306/app?user=root&password=${DB_PASS}",
+		`token="sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="`,
+		`authorization="sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC"`,
+		`secret="sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="`,
+		`{"token":"h1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/=="}`,
+	}
+	for _, in := range benign {
+		out, changed := redactor.RedactString("srv", "sess", "tools/call", "$.text", in)
+		if changed || out != in {
+			t.Fatalf("expected benign input %q NOT to be redacted, got %q", in, out)
+		}
+		if strings.HasPrefix(in, "{") {
+			outJ, changedJ, err := redactor.RedactJSON("srv", "sess", "tools/call", json.RawMessage(in))
+			if err != nil || changedJ || string(outJ) != in {
+				t.Fatalf("expected benign JSON %q NOT to be redacted, got %s (changed=%v, err=%v)", in, outJ, changedJ, err)
+			}
+		}
+	}
+}
+
+func TestM1C_Env_ResolveIsolatedHomeAndWindowsKeys(t *testing.T) {
+	tmpRoot := t.TempDir()
+	t.Setenv("TMPDIR", tmpRoot)
+	t.Setenv("TMP", tmpRoot)
+	t.Setenv("TEMP", tmpRoot)
+
+	stateDir := filepath.Join(tmpRoot, "state-dir")
+	opts := EnvOptions{
+		ServerID: "my/srv:1",
+		StateDir: stateDir,
+		Config:   config.DefaultConfig(),
+	}
+
+	gotHome := ResolveIsolatedHome(opts)
+	expectedBase := filepath.Join(os.TempDir(), "wardcage-homes")
+	if !strings.HasPrefix(gotHome, expectedBase+string(filepath.Separator)) {
+		t.Fatalf("ResolveIsolatedHome = %q, want under %q", gotHome, expectedBase)
+	}
+	if strings.HasPrefix(gotHome, stateDir) {
+		t.Fatalf("ResolveIsolatedHome %q must be physically separated from stateDir %q", gotHome, stateDir)
+	}
+	if runtime.GOOS != "windows" {
+		wantPrefix := fmt.Sprintf("%d-", os.Getuid())
+		if !strings.HasPrefix(filepath.Base(gotHome), wantPrefix) {
+			t.Fatalf("Unix isolated home %q must include uid prefix %q", gotHome, wantPrefix)
+		}
+	} else {
+		if strings.Contains(filepath.Base(gotHome), fmt.Sprintf("%d-", os.Getuid())) {
+			t.Fatalf("Windows isolated home %q must not include uid prefix", gotHome)
+		}
+	}
+
+	// BuildChildEnv 自动创建隔离 HOME 目录并收敛 Unix 权限为 0700。
+	env, _, err := BuildChildEnv(opts)
+	if err != nil {
+		t.Fatalf("BuildChildEnv: %v", err)
+	}
+	info, err := os.Stat(gotHome)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected isolated HOME %q to be pre-created as dir, err=%v", gotHome, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected isolated HOME mode 0700, got %o", info.Mode().Perm())
+	}
+	if envSliceToMap(env)["HOME"] != gotHome {
+		t.Fatalf("HOME env = %q, want %q", envSliceToMap(env)["HOME"], gotHome)
+	}
+
+	// 核验 windowsEssentialEnvKeys 补齐全部关键系统环境变量。
+	wantWinKeys := map[string]bool{
+		"SystemDrive":        false,
+		"ProgramFiles":       false,
+		"ProgramFiles(x86)":  false,
+		"CommonProgramFiles": false,
+	}
+	for _, k := range windowsEssentialEnvKeys {
+		if _, ok := wantWinKeys[k]; ok {
+			wantWinKeys[k] = true
+		}
+	}
+	for k, found := range wantWinKeys {
+		if !found {
+			t.Fatalf("windowsEssentialEnvKeys missing required key %q", k)
+		}
+	}
+}

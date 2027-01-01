@@ -34,6 +34,10 @@ var windowsEssentialEnvKeys = []string{
 	"PATHEXT",
 	"TEMP",
 	"TMP",
+	"SystemDrive",
+	"ProgramFiles",
+	"ProgramFiles(x86)",
+	"CommonProgramFiles",
 }
 
 var windowsAppDataAndCAKeys = []string{
@@ -207,7 +211,10 @@ func BuildChildEnv(opts EnvOptions) (env []string, secretValues []string, err er
 		setEnvVar(envMap, "PATH", pathVal)
 	}
 
-	isolatedHome := resolveIsolatedHome(opts)
+	isolatedHome := ResolveIsolatedHome(opts)
+	if err := ensureIsolatedHomeDir(isolatedHome); err != nil {
+		return nil, nil, fmt.Errorf("prepare isolated home %q: %w", isolatedHome, err)
+	}
 	setEnvVar(envMap, "HOME", isolatedHome)
 	if runtime.GOOS == "windows" {
 		setEnvVar(envMap, "USERPROFILE", isolatedHome)
@@ -348,7 +355,9 @@ func lookupInEnvMap(m map[string]string, key string) (string, bool) {
 	return "", false
 }
 
-func resolveIsolatedHome(opts EnvOptions) string {
+// ResolveIsolatedHome 返回与受保护 StateDir 物理分离的隔离 HOME 目录路径。
+// 默认落位于 os.TempDir()/wardcage-homes/<uid>-<safeServerID>（Windows 无 uid 前缀）。
+func ResolveIsolatedHome(opts EnvOptions) string {
 	if trimmed := strings.TrimSpace(opts.IsolatedHome); trimmed != "" {
 		return filepath.Clean(trimmed)
 	}
@@ -356,10 +365,27 @@ func resolveIsolatedHome(opts EnvOptions) string {
 	if safeServerID == "" {
 		safeServerID = "default"
 	}
-	if trimmedState := strings.TrimSpace(opts.StateDir); trimmedState != "" {
-		return filepath.Join(filepath.Clean(trimmedState), "sandbox", safeServerID)
+	baseDir := filepath.Join(os.TempDir(), "wardcage-homes")
+	if runtime.GOOS == "windows" {
+		return filepath.Join(baseDir, safeServerID)
 	}
-	return filepath.Join(os.TempDir(), "wardcage-sandbox", safeServerID)
+	return filepath.Join(baseDir, fmt.Sprintf("%d-%s", os.Getuid(), safeServerID))
+}
+
+func resolveIsolatedHome(opts EnvOptions) string {
+	return ResolveIsolatedHome(opts)
+}
+
+func ensureIsolatedHomeDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sanitizePathToken(s string) string {

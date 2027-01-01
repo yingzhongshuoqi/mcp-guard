@@ -33,6 +33,7 @@ const (
 	RoleSQLQuery    = "SQL_QUERY"
 	RoleShellOrExec = "SHELL_OR_EXEC"
 	RoleNetworkURL  = "NETWORK_URL"
+	RoleCodeOrPatch = "CODE_OR_PATCH"
 	RoleGeneric     = "GENERIC"
 )
 
@@ -209,6 +210,7 @@ type sharedShellPatterns struct {
 	pwshEnc      *lazyRegexp
 	downloadPipe *lazyRegexp
 	dynamicExec  *lazyRegexp
+	decodeExec   *lazyRegexp
 }
 
 var (
@@ -226,6 +228,7 @@ func getShellPatterns() sharedShellPatterns {
 			pwshEnc:      &lazyRegexp{expr: `(?:^|[^a-z0-9_])powershell(?:\.exe)?\s+[^\r\n]*?-enc(?:odedcommand)?(?:\s|$)|invoke-expression|(?:^|[^a-z0-9_])iex\s*\(`},
 			downloadPipe: &lazyRegexp{expr: `(?:^|[^a-z0-9_])(?:curl|wget)\b[^\r\n]*\|`},
 			dynamicExec:  &lazyRegexp{expr: `(?:^|[^a-z0-9_])(?:eval|exec)\s*\(|__import__|child_process`},
+			decodeExec:   &lazyRegexp{expr: `(?:^|[^a-z0-9_])(?:base64\s+(?:[^\r\n]*\s)?(?:-d|--decode)(?:\s|$|[;|&"'])|xxd\s+(?:[^\r\n]*\s)?-[a-z0-9]*r[a-z0-9]*(?:\s|$|[;|&"'])|(?:bytes\.|bytearray\.)?fromhex\s*\()`},
 		}
 	})
 	return shellPatternsVal
@@ -289,6 +292,13 @@ func matchShellDynamicExec(s string) bool {
 		strings.Contains(s, "__import__") ||
 		strings.Contains(s, "child_process")) &&
 		getShellPatterns().dynamicExec.get().MatchString(s)
+}
+
+func matchShellDecodeExec(s string) bool {
+	if !strings.Contains(s, "base64") && !strings.Contains(s, "xxd") && !strings.Contains(s, "fromhex") {
+		return false
+	}
+	return getShellPatterns().decodeExec.get().MatchString(s)
 }
 
 func matchCredSSHPath(s string) bool {
@@ -968,7 +978,14 @@ func inferFieldRole(toolName, fieldName string, overrides map[string]string, val
 		t == "query" || strings.HasSuffix(t, "_sql") || strings.HasPrefix(t, "sql_") || strings.Contains(t, "sql")
 	isWebOrDocSearchTool := containsAnyToken(t, "search", "brave", "tavily", "docs", "library", "context7", "grep", "find") ||
 		hasToolToken(t, "web", "doc") || strings.HasPrefix(t, "doc_") || strings.HasSuffix(t, "_doc")
-	isShellTool := containsAnyToken(t, "exec", "shell", "bash", "sh", "zsh", "pwsh", "powershell", "cmd", "command", "terminal", "eval", "run_script", "script")
+	// 注意：短 token "sh" 必须走精确分词匹配，避免误伤 refresh/push/dashboard 等写入编辑工具。
+	isShellTool := hasToolToken(t, "exec", "execute", "shell", "bash", "sh", "zsh", "pwsh", "powershell", "cmd", "command", "terminal", "eval", "run_script", "script") ||
+		strings.Contains(t, "shell") || strings.Contains(t, "exec")
+	isWriteEditOrSearchTool := !isShellTool && (t == "write_fs" || t == "filesystem_write" ||
+		strings.HasPrefix(t, "edit_") || strings.HasPrefix(t, "patch_") || strings.HasPrefix(t, "replace_") ||
+		strings.HasPrefix(t, "grep_") || strings.HasPrefix(t, "search_") || strings.HasPrefix(t, "write_") ||
+		strings.HasPrefix(t, "create_") ||
+		hasToolToken(t, "edit", "editor", "patch", "replace", "grep", "ripgrep", "search", "write", "create", "diff", "apply", "insert", "update", "modify", "filesystem", "refactor"))
 
 	switch f {
 	case "url", "target_url", "href", "endpoint":
@@ -1006,12 +1023,24 @@ func inferFieldRole(toolName, fieldName string, overrides map[string]string, val
 	}
 
 	switch f {
+	case "old_string", "new_string", "old_text", "new_text", "replacement", "diff", "patch", "hunk", "snippet", "pattern", "regex":
+		if isWriteEditOrSearchTool {
+			return RoleCodeOrPatch
+		}
+	}
+
+	switch f {
 	case "command", "cmd":
 		return RoleShellOrExec
-	case "script", "code", "function":
+	case "script", "function":
 		if isShellTool || strings.Contains(t, "evaluate") {
 			return RoleShellOrExec
 		}
+	case "code":
+		if isShellTool || strings.Contains(t, "evaluate") {
+			return RoleShellOrExec
+		}
+		return RoleCodeOrPatch
 	}
 
 	switch f {
@@ -1032,6 +1061,8 @@ func normalizeFieldRole(role string) string {
 		return RoleShellOrExec
 	case RoleNetworkURL:
 		return RoleNetworkURL
+	case RoleCodeOrPatch:
+		return RoleCodeOrPatch
 	case RoleGeneric:
 		return RoleGeneric
 	default:
@@ -1149,8 +1180,8 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 	}
 
 	switch role {
-	case RoleProseOrDoc:
-		// Prose/doc fields exempt inline backticks and code/doc discussion tokens.
+	case RoleProseOrDoc, RoleCodeOrPatch:
+		// 文本与代码/补丁字段仅保留 Unicode 偷渡与围栏逃逸检测，避免源码及正文中的反引号/subshell/DDL 误报。
 		return
 
 	case RoleSQLQuery:
@@ -1326,6 +1357,15 @@ func (c *ContextualClassifier) evalFieldString(ctx context.Context, role, field,
 					Role:   role,
 					Score:  75,
 					Reason: "contextual classifier (SHELL_OR_EXEC): dynamic code execution payload detected",
+				})
+			}
+			if matchShellDecodeExec(norm) {
+				*out = append(*out, RuleMatch{
+					RuleID: "CTX_SHELL_DECODE_EXEC",
+					Field:  field,
+					Role:   role,
+					Score:  80,
+					Reason: "contextual classifier (SHELL_OR_EXEC): encoded decode-and-execute primitive detected",
 				})
 			}
 			if matchContextualPrivEsc(norm) {

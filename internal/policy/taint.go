@@ -174,6 +174,13 @@ func EvaluateTaintForToolAt(taint TaintState, taintPolicy config.TaintPolicyConf
 				return false, &protocol.ProtocolError{
 					Code:    protocol.ErrTaintFlowBlocked,
 					Message: fmt.Sprintf("taint flow blocked: tool %q carries blocked tag %q while session has TAINT_SENSITIVE_READ", evalRes.ToolName, blocked),
+					Data: &protocol.ProtocolErrorData{
+						RuleID:      "RULE_TAINT_BLOCKED",
+						ServerID:    evalRes.ServerID,
+						ToolName:    evalRes.ToolName,
+						TaintReason: sanitizeTaintReason(taint.TaintReason),
+						Remediation: "Session carries TAINT_SENSITIVE_READ; inspect with `wardcage taint list` or clear after review",
+					},
 				}
 			}
 		}
@@ -193,6 +200,28 @@ func EvaluateTaintForToolAt(taint TaintState, taintPolicy config.TaintPolicyConf
 			return false, &protocol.ProtocolError{
 				Code:    protocol.ErrTaintFlowBlocked,
 				Message: fmt.Sprintf("taint flow blocked: tool %q carries blocked tag %q while session is tainted", evalRes.ToolName, trimmed),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_TAINT_BLOCKED",
+					ServerID:    evalRes.ServerID,
+					ToolName:    evalRes.ToolName,
+					TaintReason: sanitizeTaintReason(taint.TaintReason),
+					Remediation: fmt.Sprintf("Tool tag %q is blocked while session is tainted; clear taint or review policy", trimmed),
+				},
+			}
+		}
+	}
+
+	// 仅当会话携带 TAINT_UNTRUSTED_EXTERNAL 且不含 TAINT_SENSITIVE_READ 时，
+	// 命中 hitl_instead_of_block_tags 且未命中 block_tags_when_tainted 的标签升级为强制单次 HITL。
+	if (flags&TaintUntrustedExternal != 0) && (flags&TaintSensitiveRead == 0) && len(taintPolicy.HitlInsteadOfBlockTags) > 0 {
+		for _, hitlTag := range taintPolicy.HitlInsteadOfBlockTags {
+			norm := canonicalRiskTag(hitlTag)
+			if norm == "" {
+				continue
+			}
+			if _, ok := tagSet[norm]; ok {
+				requireFreshHITL = true
+				break
 			}
 		}
 	}
@@ -218,4 +247,15 @@ func EvaluateTaintForToolAt(taint TaintState, taintPolicy config.TaintPolicyConf
 	}
 
 	return requireFreshHITL, nil
+}
+
+func sanitizeTaintReason(reason string) string {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(reason, "\r", " "), "\n", " "))
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > 160 {
+		return trimmed[:160] + "..."
+	}
+	return trimmed
 }

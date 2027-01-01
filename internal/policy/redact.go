@@ -59,6 +59,10 @@ func getStandardSecretPatterns() []*secretPatternRule {
 				expr:   `AKIA[0-9A-Z]{16}`,
 			},
 			{
+				ruleID: "SECRET_PATTERN_AWS_STS",
+				expr:   `ASIA[0-9A-Z]{16}`,
+			},
+			{
 				ruleID: "SECRET_PATTERN_GITHUB_TOKEN",
 				expr:   `gh[pousr]_[A-Za-z0-9_]{8,}`,
 			},
@@ -69,6 +73,46 @@ func getStandardSecretPatterns() []*secretPatternRule {
 			{
 				ruleID: "SECRET_PATTERN_API_SK",
 				expr:   `sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{12,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_STRIPE_KEY",
+				expr:   `(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|whsec_[0-9A-Za-z]{16,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_GITLAB_TOKEN",
+				expr:   `glpat-[A-Za-z0-9_-]{20,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_HF_TOKEN",
+				expr:   `hf_[A-Za-z0-9]{20,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_NPM_TOKEN",
+				expr:   `npm_[A-Za-z0-9]{20,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_PYPI_TOKEN",
+				expr:   `pypi-AgE[A-Za-z0-9_-]{20,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_VAULT_TOKEN",
+				expr:   `hvs\.[A-Za-z0-9_-]{20,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_SENDGRID_KEY",
+				expr:   `SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_SLACK_WEBHOOK",
+				expr:   `https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]+`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_AZURE_SAS_OR_CONN",
+				expr:   `(?:AccountKey|SharedAccessSignature|sig)=[A-Za-z0-9%+/=]{24,}`,
+			},
+			{
+				ruleID: "SECRET_PATTERN_KUBECONFIG_KEY",
+				expr:   `client-key-data:\s*[A-Za-z0-9+/=]{32,}`,
 			},
 			{
 				ruleID: "SECRET_PATTERN_ONEPASSWORD_SA",
@@ -92,12 +136,17 @@ func getStandardSecretPatterns() []*secretPatternRule {
 			},
 			{
 				ruleID:       "SECRET_PATTERN_DB_URI",
-				expr:         `(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^/\s:@]+:([^@\s]{6,})@[^\s/"']+`,
+				expr:         `(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqps?|sqlserver|jdbc:(?:postgresql|mysql|mariadb|sqlserver))://[^/\s:@]+:([^@\s]{6,})@[^\s/"']+`,
+				captureGroup: 1,
+			},
+			{
+				ruleID:       "SECRET_PATTERN_DB_URI",
+				expr:         `(?:sqlserver|jdbc:(?:postgresql|mysql|mariadb|sqlserver))://[^\s"']*[;?&](?:password|pwd)=([^;&\s"']{6,})`,
 				captureGroup: 1,
 			},
 			{
 				ruleID:       "SECRET_PATTERN_HIGH_ENTROPY_SECRET",
-				expr:         `(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_-]{32,})["']?`,
+				expr:         `(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password|authorization|bearer)["']?\s*[:=]\s*["']?(?:bearer\s+)?([A-Za-z0-9+/=_-]{32,})["']?`,
 				captureGroup: 1,
 			},
 		}
@@ -132,7 +181,7 @@ func getPEMHelpers() pemHelperRegexes {
 
 func getHighEntropyKeyRe() *regexp.Regexp {
 	highEntropyKeyOnce.Do(func() {
-		highEntropyKeyVal = regexp.MustCompile(`(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password)$`)
+		highEntropyKeyVal = regexp.MustCompile(`(?i)(?:secret|token|api_?key|access_?key|private_?key|auth_?token|client_?secret|password|authorization|bearer)$`)
 	})
 	return highEntropyKeyVal
 }
@@ -160,6 +209,17 @@ func isBenignSecretMatch(ruleID, matched string) bool {
 		if upper == "AKIAIOSFODNN7EXAMPLE" ||
 			upper == "AKIAI44QH8DHBEXAMPLE" ||
 			(strings.HasPrefix(upper, "AKIA") && strings.HasSuffix(upper, "EXAMPLE")) {
+			return true
+		}
+	case "SECRET_PATTERN_AWS_STS":
+		upper := strings.ToUpper(matched)
+		if upper == "ASIAIOSFODNN7EXAMPLE" ||
+			(strings.HasPrefix(upper, "ASIA") && strings.HasSuffix(upper, "EXAMPLE")) {
+			return true
+		}
+	case "SECRET_PATTERN_STRIPE_KEY":
+		// 排除测试环境 Stripe 密钥（sk_test_ / rk_test_），避免测试夹具误报。
+		if strings.HasPrefix(matched, "sk_test_") || strings.HasPrefix(matched, "rk_test_") {
 			return true
 		}
 	case "SECRET_PATTERN_PEM_PRIVATE_KEY":
@@ -285,6 +345,16 @@ func isBenignDBURIPassword(pw string) bool {
 
 func isValidHighEntropySecretValue(val string) bool {
 	if len(val) < 32 {
+		return false
+	}
+	// 跳过 SRI 完整性摘要、go.sum 哈希校验前缀与 Stripe 测试密钥前缀。
+	lowerVal := strings.ToLower(val)
+	if strings.HasPrefix(lowerVal, "sha256-") ||
+		strings.HasPrefix(lowerVal, "sha384-") ||
+		strings.HasPrefix(lowerVal, "sha512-") ||
+		strings.HasPrefix(lowerVal, "h1:") ||
+		strings.HasPrefix(val, "sk_test_") ||
+		strings.HasPrefix(val, "rk_test_") {
 		return false
 	}
 	for i := 0; i < len(val); i++ {
@@ -505,12 +575,40 @@ func shouldScanSecretRule(ruleID, input string) bool {
 	switch ruleID {
 	case "SECRET_PATTERN_AWS_AKIA":
 		return strings.Contains(input, "AKIA")
+	case "SECRET_PATTERN_AWS_STS":
+		return strings.Contains(input, "ASIA")
 	case "SECRET_PATTERN_GITHUB_TOKEN":
 		return strings.Contains(input, "gh") && strings.Contains(input, "_")
 	case "SECRET_PATTERN_GITHUB_PAT":
 		return strings.Contains(input, "github_pat_")
 	case "SECRET_PATTERN_API_SK":
 		return strings.Contains(input, "sk-")
+	case "SECRET_PATTERN_STRIPE_KEY":
+		return strings.Contains(input, "sk_live_") ||
+			strings.Contains(input, "rk_live_") ||
+			strings.Contains(input, "sk_test_") ||
+			strings.Contains(input, "rk_test_") ||
+			strings.Contains(input, "whsec_")
+	case "SECRET_PATTERN_GITLAB_TOKEN":
+		return strings.Contains(input, "glpat-")
+	case "SECRET_PATTERN_HF_TOKEN":
+		return strings.Contains(input, "hf_")
+	case "SECRET_PATTERN_NPM_TOKEN":
+		return strings.Contains(input, "npm_")
+	case "SECRET_PATTERN_PYPI_TOKEN":
+		return strings.Contains(input, "pypi-AgE")
+	case "SECRET_PATTERN_VAULT_TOKEN":
+		return strings.Contains(input, "hvs.")
+	case "SECRET_PATTERN_SENDGRID_KEY":
+		return strings.Contains(input, "SG.")
+	case "SECRET_PATTERN_SLACK_WEBHOOK":
+		return strings.Contains(input, "hooks.slack.com/services/")
+	case "SECRET_PATTERN_AZURE_SAS_OR_CONN":
+		return strings.Contains(input, "AccountKey=") ||
+			strings.Contains(input, "SharedAccessSignature=") ||
+			strings.Contains(input, "sig=")
+	case "SECRET_PATTERN_KUBECONFIG_KEY":
+		return strings.Contains(input, "client-key-data:")
 	case "SECRET_PATTERN_ONEPASSWORD_SA":
 		return strings.Contains(input, "ops_eyJ")
 	case "SECRET_PATTERN_SLACK_TOKEN":
@@ -526,11 +624,13 @@ func shouldScanSecretRule(ruleID, input string) bool {
 			return false
 		}
 		return strings.Contains(input, "postgres") ||
-			strings.Contains(input, "mysql://") ||
-			strings.Contains(input, "mariadb://") ||
+			strings.Contains(input, "mysql") ||
+			strings.Contains(input, "mariadb") ||
 			strings.Contains(input, "mongodb") ||
 			strings.Contains(input, "redis") ||
-			strings.Contains(input, "amqp://")
+			strings.Contains(input, "amqp") ||
+			strings.Contains(input, "sqlserver://") ||
+			strings.Contains(input, "jdbc:")
 	case "SECRET_PATTERN_HIGH_ENTROPY_SECRET":
 		return strings.ContainsAny(input, ":=")
 	default:
@@ -550,7 +650,9 @@ func hasSecretKeySuffixBefore(input string, sepIdx int) bool {
 	return hasSuffixFold(head, "key") ||
 		hasSuffixFold(head, "token") ||
 		hasSuffixFold(head, "secret") ||
-		hasSuffixFold(head, "password")
+		hasSuffixFold(head, "password") ||
+		hasSuffixFold(head, "authorization") ||
+		hasSuffixFold(head, "bearer")
 }
 
 func scanHighEntropyValueAfter(input string, afterSep int) (int, int, bool) {
@@ -561,6 +663,12 @@ func scanHighEntropyValueAfter(input string, afterSep int) (int, int, bool) {
 	}
 	if p < n && (input[p] == '"' || input[p] == '\'') {
 		p++
+	}
+	if p+7 <= n && strings.EqualFold(input[p:p+6], "bearer") && isASCIIWhitespace(input[p+6]) {
+		p += 7
+		for p < n && isASCIIWhitespace(input[p]) {
+			p++
+		}
 	}
 	valStart := p
 	var hasLower, hasUpper, hasDigit, hasPlusSlashEq, hasUnderscoreDash bool
@@ -657,6 +765,8 @@ func extractSecretBody(ruleID, matched string) string {
 	switch ruleID {
 	case "SECRET_PATTERN_AWS_AKIA":
 		return strings.TrimPrefix(matched, "AKIA")
+	case "SECRET_PATTERN_AWS_STS":
+		return strings.TrimPrefix(matched, "ASIA")
 	case "SECRET_PATTERN_GITHUB_TOKEN":
 		if idx := strings.IndexByte(matched, '_'); idx >= 0 {
 			return matched[idx+1:]
@@ -676,6 +786,41 @@ func extractSecretBody(ruleID, matched string) string {
 			return rest
 		}
 		return strings.TrimPrefix(matched, "sk-")
+	case "SECRET_PATTERN_STRIPE_KEY":
+		if strings.HasPrefix(matched, "whsec_") {
+			return strings.TrimPrefix(matched, "whsec_")
+		}
+		if len(matched) > 8 {
+			return matched[8:]
+		}
+		return matched
+	case "SECRET_PATTERN_GITLAB_TOKEN":
+		return strings.TrimPrefix(matched, "glpat-")
+	case "SECRET_PATTERN_HF_TOKEN":
+		return strings.TrimPrefix(matched, "hf_")
+	case "SECRET_PATTERN_NPM_TOKEN":
+		return strings.TrimPrefix(matched, "npm_")
+	case "SECRET_PATTERN_PYPI_TOKEN":
+		return strings.TrimPrefix(matched, "pypi-AgE")
+	case "SECRET_PATTERN_VAULT_TOKEN":
+		return strings.TrimPrefix(matched, "hvs.")
+	case "SECRET_PATTERN_SENDGRID_KEY":
+		return strings.TrimPrefix(matched, "SG.")
+	case "SECRET_PATTERN_SLACK_WEBHOOK":
+		if idx := strings.LastIndexByte(matched, '/'); idx >= 0 && idx+1 < len(matched) {
+			return matched[idx+1:]
+		}
+		return matched
+	case "SECRET_PATTERN_AZURE_SAS_OR_CONN":
+		if idx := strings.IndexByte(matched, '='); idx >= 0 && idx+1 < len(matched) {
+			return matched[idx+1:]
+		}
+		return matched
+	case "SECRET_PATTERN_KUBECONFIG_KEY":
+		if idx := strings.IndexByte(matched, ':'); idx >= 0 && idx+1 < len(matched) {
+			return strings.TrimSpace(matched[idx+1:])
+		}
+		return matched
 	case "SECRET_PATTERN_ONEPASSWORD_SA":
 		return strings.TrimPrefix(matched, "ops_")
 	case "SECRET_PATTERN_SLACK_TOKEN":
@@ -956,20 +1101,34 @@ func (r *Redactor) RedactJSONAtPath(serverID, sessionID, method, basePath string
 }
 
 var (
-	secretCueAKIA       = []byte("AKIA")
-	secretCueGHP        = []byte("ghp_")
-	secretCueGHO        = []byte("gho_")
-	secretCueGHU        = []byte("ghu_")
-	secretCueGHS        = []byte("ghs_")
-	secretCueGHR        = []byte("ghr_")
-	secretCueGitHubPAT  = []byte("github_pat_")
-	secretCueSK         = []byte("sk-")
-	secretCueOps        = []byte("ops_eyJ")
-	secretCueXox        = []byte("xox")
-	secretCueAIza       = []byte("AIza")
-	secretCuePrivateKey = []byte("PRIVATE KEY")
-	secretCueEyJ        = []byte("eyJ")
-	secretCueSchemeSep  = []byte("://")
+	secretCueAKIA          = []byte("AKIA")
+	secretCueASIA          = []byte("ASIA")
+	secretCueGHP           = []byte("ghp_")
+	secretCueGHO           = []byte("gho_")
+	secretCueGHU           = []byte("ghu_")
+	secretCueGHS           = []byte("ghs_")
+	secretCueGHR           = []byte("ghr_")
+	secretCueGitHubPAT     = []byte("github_pat_")
+	secretCueSK            = []byte("sk-")
+	secretCueStripeLiveSK  = []byte("sk_live_")
+	secretCueStripeLiveRK  = []byte("rk_live_")
+	secretCueStripeWhsec   = []byte("whsec_")
+	secretCueGitLab        = []byte("glpat-")
+	secretCueHF            = []byte("hf_")
+	secretCueNPM           = []byte("npm_")
+	secretCuePyPI          = []byte("pypi-AgE")
+	secretCueVault         = []byte("hvs.")
+	secretCueSendGrid      = []byte("SG.")
+	secretCueAzureKey      = []byte("AccountKey=")
+	secretCueAzureSAS      = []byte("SharedAccessSignature=")
+	secretCueAzureSig      = []byte("sig=")
+	secretCueKubeKey       = []byte("client-key-data:")
+	secretCueOps           = []byte("ops_eyJ")
+	secretCueXox           = []byte("xox")
+	secretCueAIza          = []byte("AIza")
+	secretCuePrivateKey    = []byte("PRIVATE KEY")
+	secretCueEyJ           = []byte("eyJ")
+	secretCueSchemeSep     = []byte("://")
 )
 
 func containsFoldASCII(haystack []byte, lowerNeedle string) bool {
@@ -1011,6 +1170,7 @@ func mightContainSecretRaw(raw []byte) bool {
 		return true
 	}
 	if bytes.Contains(raw, secretCueAKIA) ||
+		bytes.Contains(raw, secretCueASIA) ||
 		bytes.Contains(raw, secretCueGHP) ||
 		bytes.Contains(raw, secretCueGHO) ||
 		bytes.Contains(raw, secretCueGHU) ||
@@ -1018,6 +1178,19 @@ func mightContainSecretRaw(raw []byte) bool {
 		bytes.Contains(raw, secretCueGHR) ||
 		bytes.Contains(raw, secretCueGitHubPAT) ||
 		bytes.Contains(raw, secretCueSK) ||
+		bytes.Contains(raw, secretCueStripeLiveSK) ||
+		bytes.Contains(raw, secretCueStripeLiveRK) ||
+		bytes.Contains(raw, secretCueStripeWhsec) ||
+		bytes.Contains(raw, secretCueGitLab) ||
+		bytes.Contains(raw, secretCueHF) ||
+		bytes.Contains(raw, secretCueNPM) ||
+		bytes.Contains(raw, secretCuePyPI) ||
+		bytes.Contains(raw, secretCueVault) ||
+		bytes.Contains(raw, secretCueSendGrid) ||
+		bytes.Contains(raw, secretCueAzureKey) ||
+		bytes.Contains(raw, secretCueAzureSAS) ||
+		bytes.Contains(raw, secretCueAzureSig) ||
+		bytes.Contains(raw, secretCueKubeKey) ||
 		bytes.Contains(raw, secretCueOps) ||
 		bytes.Contains(raw, secretCueXox) ||
 		bytes.Contains(raw, secretCueAIza) ||
@@ -1029,7 +1202,9 @@ func mightContainSecretRaw(raw []byte) bool {
 	return containsFoldASCII(raw, "secret") ||
 		containsFoldASCII(raw, "token") ||
 		containsFoldASCII(raw, "key") ||
-		containsFoldASCII(raw, "password")
+		containsFoldASCII(raw, "password") ||
+		containsFoldASCII(raw, "authorization") ||
+		containsFoldASCII(raw, "bearer")
 }
 
 // RedactEnvelope scans and redacts Params, Result, Error, and Extra fields in env.
@@ -1129,18 +1304,32 @@ func (r *Redactor) redactValue(serverID, sessionID, method, path string, val any
 			newK, kChanged := r.RedactString(serverID, sessionID, method, fieldPath+"#key", k)
 			newV, vChanged := r.redactValue(serverID, sessionID, method, fieldPath, v[k])
 			if !vChanged {
-				if strVal, ok := newV.(string); ok && isHighEntropySecretKey(k) && isValidHighEntropySecretValue(strVal) {
-					if r.onLeak != nil {
-						r.onLeak(SecretLeakEvent{
-							ServerID:  serverID,
-							SessionID: sessionID,
-							Method:    method,
-							RuleID:    "SECRET_PATTERN_HIGH_ENTROPY_SECRET",
-							JSONPath:  fieldPath,
-						})
+				if strVal, ok := newV.(string); ok && isHighEntropySecretKey(k) {
+					if candidate, prefix, hasBearer := stripBearerPrefix(strVal); hasBearer && isValidHighEntropySecretValue(candidate) {
+						if r.onLeak != nil {
+							r.onLeak(SecretLeakEvent{
+								ServerID:  serverID,
+								SessionID: sessionID,
+								Method:    method,
+								RuleID:    "SECRET_PATTERN_HIGH_ENTROPY_SECRET",
+								JSONPath:  fieldPath,
+							})
+						}
+						newV = prefix + RedactedPlaceholder
+						vChanged = true
+					} else if isValidHighEntropySecretValue(strVal) {
+						if r.onLeak != nil {
+							r.onLeak(SecretLeakEvent{
+								ServerID:  serverID,
+								SessionID: sessionID,
+								Method:    method,
+								RuleID:    "SECRET_PATTERN_HIGH_ENTROPY_SECRET",
+								JSONPath:  fieldPath,
+							})
+						}
+						newV = RedactedPlaceholder
+						vChanged = true
 					}
-					newV = RedactedPlaceholder
-					vChanged = true
 				}
 			}
 			if kChanged || vChanged {
@@ -1186,6 +1375,19 @@ func (r *Redactor) redactValue(serverID, sessionID, method, path string, val any
 		// json.Number, bool, nil remain completely untouched.
 		return val, false
 	}
+}
+
+func stripBearerPrefix(s string) (token string, prefix string, ok bool) {
+	if len(s) > 7 && strings.EqualFold(s[:6], "bearer") && isASCIIWhitespace(s[6]) {
+		i := 7
+		for i < len(s) && isASCIIWhitespace(s[i]) {
+			i++
+		}
+		if i < len(s) {
+			return s[i:], s[:i], true
+		}
+	}
+	return "", "", false
 }
 
 func appendJSONPathField(base, key string) string {

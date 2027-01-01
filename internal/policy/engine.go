@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -41,6 +43,8 @@ type EvalResult struct {
 	FieldRoles            map[string]string
 	SuppressRules         []string
 	ObservedCandidate     bool
+	OpenWorld             bool
+	ReasonCode            string
 }
 
 // ToolAnnotations captures MCP tool hint annotations used to preserve or elevate risk.
@@ -268,7 +272,15 @@ func (e *Engine) RegisterToolAnnotations(serverID, rawToolName string, rawAnnota
 // and bounded-timeout (5 ms) CEL evaluation for a single tools/call request.
 func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName string, arguments json.RawMessage) (*EvalResult, error) {
 	if e == nil {
-		return nil, &protocol.ProtocolError{Code: protocol.ErrPolicyDenied, Message: "policy denied: engine unavailable"}
+		return nil, &protocol.ProtocolError{
+			Code:    protocol.ErrPolicyDenied,
+			Message: "policy denied: engine unavailable",
+			Data: &protocol.ProtocolErrorData{
+				RuleID:   "RULE_POLICY_ENGINE_UNAVAILABLE",
+				ServerID: serverID,
+				ToolName: rawToolName,
+			},
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -277,6 +289,11 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 		return nil, &protocol.ProtocolError{
 			Code:    protocol.ErrPolicyDenied,
 			Message: fmt.Sprintf("policy denied: context error: %v", err),
+			Data: &protocol.ProtocolErrorData{
+				RuleID:   "RULE_CONTEXT_CANCELED",
+				ServerID: serverID,
+				ToolName: rawToolName,
+			},
 		}
 	}
 
@@ -295,6 +312,12 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 		return nil, &protocol.ProtocolError{
 			Code:    protocol.ErrPolicyDenied,
 			Message: fmt.Sprintf("policy denied: tool %q on server %q is not in allow_tools", rawToolName, serverID),
+			Data: &protocol.ProtocolErrorData{
+				RuleID:      "RULE_UNMAPPED_TOOL",
+				ServerID:    serverID,
+				ToolName:    rawToolName,
+				Remediation: fmt.Sprintf("Declare tool %q under servers.%s.allow_tools or run `wardcage policy allow --server %s --tool %s`", rawToolName, serverID, serverID, rawToolName),
+			},
 		}
 	}
 
@@ -303,6 +326,12 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 		return nil, &protocol.ProtocolError{
 			Code:    protocol.ErrPolicyDenied,
 			Message: fmt.Sprintf("policy denied: invalid arguments for tool %q: %v", rawToolName, err),
+			Data: &protocol.ProtocolErrorData{
+				RuleID:      "RULE_INVALID_ARGUMENTS",
+				ServerID:    serverID,
+				ToolName:    rawToolName,
+				Remediation: "Provide valid JSON object arguments matching the tool inputSchema",
+			},
 		}
 	}
 
@@ -316,19 +345,34 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 
 	if schema != nil {
 		if err := schema.Validate(schemaVal); err != nil {
+			field := extractSchemaErrorField(err)
 			return nil, &protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: argument schema validation failed for tool %q: %v", rawToolName, err),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_SCHEMA_INVALID",
+					ServerID:    serverID,
+					ToolName:    rawToolName,
+					Field:       field,
+					Remediation: "Ensure tool arguments satisfy the declared schema constraints",
+				},
 			}
 		}
 	}
 
 	if cp != nil && cp.celProg != nil {
+		celFieldHint := extractCELFieldContext(cp.allowTool.CelCondition)
 		celVal, normErr := normalizeValuesForCEL(schemaVal)
 		if normErr != nil {
 			return nil, &protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: invalid arguments for tool %q: %v", rawToolName, normErr),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_INVALID_ARGUMENTS",
+					ServerID:    serverID,
+					ToolName:    rawToolName,
+					Remediation: "Provide valid JSON object arguments without duplicate normalized keys",
+				},
 			}
 		}
 		celArgs, ok := celVal.(map[string]any)
@@ -336,6 +380,12 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 			return nil, &protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: arguments for tool %q must be a JSON object", rawToolName),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_INVALID_ARGUMENTS",
+					ServerID:    serverID,
+					ToolName:    rawToolName,
+					Remediation: "Tool arguments must be a JSON object",
+				},
 			}
 		}
 
@@ -359,12 +409,26 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 			return nil, &protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: cel_condition evaluation error for tool %q: %v", rawToolName, evalErr),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_CEL_FAILED",
+					ServerID:    serverID,
+					ToolName:    rawToolName,
+					Field:       celFieldHint,
+					Remediation: "Adjust tool arguments to satisfy the configured cel_condition policy",
+				},
 			}
 		}
 		if out == nil {
 			return nil, &protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: cel_condition returned nil for tool %q", rawToolName),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_CEL_FAILED",
+					ServerID:    serverID,
+					ToolName:    rawToolName,
+					Field:       celFieldHint,
+					Remediation: "Adjust tool arguments to satisfy the configured cel_condition policy",
+				},
 			}
 		}
 		passed, ok := out.Value().(bool)
@@ -372,6 +436,13 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 			return nil, &protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
 				Message: fmt.Sprintf("policy denied: cel_condition evaluated to false for tool %q", rawToolName),
+				Data: &protocol.ProtocolErrorData{
+					RuleID:      "RULE_CEL_FAILED",
+					ServerID:    serverID,
+					ToolName:    rawToolName,
+					Field:       celFieldHint,
+					Remediation: "Adjust tool arguments to satisfy the configured cel_condition policy",
+				},
 			}
 		}
 	}
@@ -382,6 +453,7 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 		ToolName: rawToolName,
 	}
 	if cp != nil {
+		res.ReasonCode = "RULE_ALLOW_DECLARED"
 		res.RiskLevel = cp.allowTool.RiskLevel
 		if len(cp.allowTool.Tags) > 0 {
 			res.Tags = append([]string(nil), cp.allowTool.Tags...)
@@ -406,6 +478,7 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 			res.SuppressRules = append([]string(nil), cp.allowTool.SuppressRules...)
 		}
 	} else {
+		res.ReasonCode = "RULE_ALLOW_UNDECLARED"
 		riskFloor, inferredTags := inferUndeclaredToolRisk(rawToolName)
 		res.RiskLevel = riskFloor
 		if len(inferredTags) > 0 {
@@ -413,6 +486,19 @@ func (e *Engine) EvaluateToolCall(ctx context.Context, serverID, rawToolName str
 		}
 		if effectiveProfile == "guarded" || effectiveProfile == "observe" {
 			res.ObservedCandidate = true
+		}
+	}
+
+	// openWorldHint: true 的未声明工具附加外部不可信与外泄风险语义提示（保留 readOnlyHint: true 不降级）。
+	if hasAnn && ann.OpenWorldHint {
+		res.OpenWorld = true
+		if cp == nil {
+			res.Tags = appendUniqueTagFold(res.Tags, "network_egress")
+			res.Tags = appendUniqueTagFold(res.Tags, "untrusted_read")
+			switch strings.ToLower(strings.TrimSpace(res.RiskLevel)) {
+			case "", "low":
+				res.RiskLevel = "medium"
+			}
 		}
 	}
 
@@ -885,4 +971,79 @@ func tokenizeToolName(rawToolName string) []string {
 	}
 	flush()
 	return tokens
+}
+
+var (
+	celArgsFieldOnce sync.Once
+	celArgsFieldRe   *regexp.Regexp
+)
+
+func getCELArgsFieldRe() *regexp.Regexp {
+	celArgsFieldOnce.Do(func() {
+		celArgsFieldRe = regexp.MustCompile(`\bargs(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[["']([A-Za-z0-9_.-]+)["']\])`)
+	})
+	return celArgsFieldRe
+}
+
+// extractCELFieldContext 从 CEL 表达式中安全提取涉及的参数字段名，避免暴露任何参数值或敏感路径。
+func extractCELFieldContext(expr string) string {
+	if strings.TrimSpace(expr) == "" || !strings.Contains(expr, "args") {
+		return ""
+	}
+	matches := getCELArgsFieldRe().FindAllStringSubmatch(expr, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(matches))
+	fields := make([]string, 0, len(matches))
+	for _, m := range matches {
+		field := m[1]
+		if field == "" {
+			field = m[2]
+		}
+		if field == "" {
+			continue
+		}
+		if _, ok := seen[field]; !ok {
+			seen[field] = struct{}{}
+			fields = append(fields, field)
+		}
+	}
+	return strings.Join(fields, ", ")
+}
+
+// extractSchemaErrorField 从 jsonschema.ValidationError 安全提取实例字段路径（不含输入值）。
+func extractSchemaErrorField(err error) string {
+	var ve *jsonschema.ValidationError
+	if !errors.As(err, &ve) || ve == nil {
+		return ""
+	}
+	if loc := firstSchemaInstanceLoc(ve); len(loc) > 0 {
+		return strings.Join(loc, ".")
+	}
+	return ""
+}
+
+func firstSchemaInstanceLoc(ve *jsonschema.ValidationError) []string {
+	if ve == nil {
+		return nil
+	}
+	if len(ve.InstanceLocation) > 0 {
+		return ve.InstanceLocation
+	}
+	for _, cause := range ve.Causes {
+		if loc := firstSchemaInstanceLoc(cause); len(loc) > 0 {
+			return loc
+		}
+	}
+	return nil
+}
+
+func appendUniqueTagFold(tags []string, tag string) []string {
+	for _, existing := range tags {
+		if strings.EqualFold(strings.TrimSpace(existing), tag) {
+			return tags
+		}
+	}
+	return append(tags, tag)
 }
