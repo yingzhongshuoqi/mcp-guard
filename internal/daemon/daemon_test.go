@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2202,12 +2203,54 @@ func TestDaemonStaticHTMLAntiASI09Invariants(t *testing.T) {
 }
 
 func TestDaemonAdaptivePortAndStrictPort(t *testing.T) {
-	// 1. Occupy default port 127.0.0.1:8787 (if free) and confirm adaptive fallback binds != 8787
-	//    and derives allowedOrigins from the actual bound port.
-	blocker, err := net.Listen("tcp", config.DefaultListen)
-	if err == nil {
-		defer func() { _ = blocker.Close() }()
+	// 1. Deterministic StrictPort=true on an ephemeral occupied port always fails fast.
+	strictLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen ephemeral for StrictPort: %v", err)
 	}
+	defer func() { _ = strictLn.Close() }()
+
+	dEphemeralStrict, err := New(Options{
+		StateDir:   t.TempDir(),
+		ListenAddr: strictLn.Addr().String(),
+		StrictPort: true,
+	})
+	if err != nil {
+		t.Fatalf("New ephemeral strict: %v", err)
+	}
+	if err := dEphemeralStrict.Start(context.Background()); err == nil {
+		_ = dEphemeralStrict.Close()
+		t.Fatal("expected StrictPort=true on occupied ephemeral port to fail fast")
+	}
+
+	// 2. Explicit non-default occupied port fails fast even when StrictPort=false.
+	dExplicit, err := New(Options{
+		StateDir:   t.TempDir(),
+		ListenAddr: strictLn.Addr().String(),
+	})
+	if err != nil {
+		t.Fatalf("New explicit: %v", err)
+	}
+	if err := dExplicit.Start(context.Background()); err == nil {
+		_ = dExplicit.Close()
+		t.Fatal("expected explicit occupied non-default port to fail fast")
+	}
+
+	// 3. Occupy default port 127.0.0.1:8787 exclusively with brief backoff if another
+	//    parallel package test holds it transiently, then verify adaptive fallback + StrictPort.
+	var blocker net.Listener
+	for attempt := 0; attempt < 40; attempt++ {
+		ln, lerr := net.Listen("tcp", config.DefaultListen)
+		if lerr == nil {
+			blocker = ln
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if blocker == nil {
+		t.Skip("skipping DefaultListen 8787 contention assertions: port held externally")
+	}
+	defer func() { _ = blocker.Close() }()
 
 	d := startTestDaemon(t, Options{
 		StateDir:   t.TempDir(),
@@ -2259,7 +2302,7 @@ func TestDaemonAdaptivePortAndStrictPort(t *testing.T) {
 		t.Fatalf("expected 403 for stale 8787 origin, got %d", respStale.StatusCode)
 	}
 
-	// 2. StrictPort=true on default occupied port fails fast.
+	// 4. StrictPort=true on our exclusively occupied 8787 fails fast.
 	dStrict, err := New(Options{
 		StateDir:   t.TempDir(),
 		ListenAddr: config.DefaultListen,
@@ -2271,25 +2314,6 @@ func TestDaemonAdaptivePortAndStrictPort(t *testing.T) {
 	if err := dStrict.Start(context.Background()); err == nil {
 		_ = dStrict.Close()
 		t.Fatal("expected StrictPort=true on occupied 8787 to fail fast")
-	}
-
-	// 3. Explicit non-default occupied port fails fast even when StrictPort=false.
-	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen ephemeral: %v", err)
-	}
-	defer func() { _ = occupiedLn.Close() }()
-
-	dExplicit, err := New(Options{
-		StateDir:   t.TempDir(),
-		ListenAddr: occupiedLn.Addr().String(),
-	})
-	if err != nil {
-		t.Fatalf("New explicit: %v", err)
-	}
-	if err := dExplicit.Start(context.Background()); err == nil {
-		_ = dExplicit.Close()
-		t.Fatal("expected explicit occupied non-default port to fail fast")
 	}
 }
 
@@ -2655,5 +2679,827 @@ func TestDaemonHITLZeroSubscriberAwarenessAndDebounce(t *testing.T) {
 	got := <-doneCh
 	if got == nil || !got.Approved || got.Decision != "approve_once" {
 		t.Fatalf("expected late SSE subscriber to allow approval, got %+v", got)
+	}
+}
+
+func TestDaemonM2C_IPCHITLTaintAndPinTrusted(t *testing.T) {
+	wsRoot := filepath.Join(t.TempDir(), "ws")
+	targetFile := filepath.Join(wsRoot, "a.txt")
+	dbPath := filepath.Join(t.TempDir(), "m2c_ipc.db")
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Daemon.Listen = "127.0.0.1:0"
+	cfg.Security.AllowedWorkspaceRoots = []string{wsRoot}
+
+	stateDir := t.TempDir()
+	d := startTestDaemon(t, Options{
+		Config:   cfg,
+		StateDir: stateDir,
+		Store:    st,
+	})
+	token := extractTokenFromLaunchURL(t, d.LaunchURL())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. 订阅 IPC 事件流（需保留订阅者以避免 no_subscriber，同时测试 EventPinTrusted 广播）。
+	subCli, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial sub: %v", err)
+	}
+	defer func() { _ = subCli.Close() }()
+	eventsCh, errCh, err := subCli.Subscribe(ctx)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// 保持一个 SSE 订阅连接以维持 HITL 在线等待。
+	sseCtx, sseCancel := context.WithCancel(ctx)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, d.BaseURL()+"/api/v1/hitl/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+token)
+	sseResp, err := (&http.Client{}).Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect SSE: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	sseReader := bufio.NewReader(sseResp.Body)
+
+	rpcCli, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial rpc: %v", err)
+	}
+	defer func() { _ = rpcCli.Close() }()
+
+	// 2. OpListPendingHITL & OpResolveHITL (approve_lease + 消费租约 + approve_once + deny + 污点钳位)。
+	card1 := ipc.HITLCard{
+		ApprovalID:          "hitl_ipc_lease_1",
+		SessionID:           "sess-ipc-hitl",
+		ServerID:            "fs",
+		ToolName:            "write_file",
+		RiskLevel:           "high",
+		ActiveTaints:        []string{},
+		AllowMultiCallLease: true,
+		NormalizedArgs: ipc.HITLNormalizedArgs{
+			ResolvedPaths: map[string][]string{"path": {targetFile}},
+			ContentSHA256: strings.Repeat("a", 64),
+		},
+		SuggestedLeaseScope: map[string][]string{"path": {wsRoot}},
+	}
+	waitCh1 := make(chan *ipc.Response, 1)
+	go func() {
+		r, _ := d.RequestHITL(ctx, card1, 15)
+		waitCh1 <- r
+	}()
+	_, _ = readSSEEvent(t, sseReader, 2*time.Second)
+
+	pending, err := rpcCli.ListPendingHITL(ctx)
+	if err != nil {
+		t.Fatalf("ListPendingHITL: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ApprovalID != card1.ApprovalID {
+		t.Fatalf("unexpected pending HITL list: %+v", pending)
+	}
+
+	res1, err := rpcCli.ResolveHITL(ctx, card1.ApprovalID, "approve_lease", 2, 120)
+	if err != nil {
+		t.Fatalf("ResolveHITL approve_lease: %v", err)
+	}
+	if !res1.Approved || res1.Decision != "approve_lease" || res1.EffectiveMaxCalls != 2 || res1.LeaseID == "" || res1.RemainingCalls != 1 {
+		t.Fatalf("unexpected ResolveHITL lease resp: %+v", res1)
+	}
+	if w1 := <-waitCh1; w1 == nil || !w1.Approved || w1.LeaseID != res1.LeaseID {
+		t.Fatalf("unexpected waiter1: %+v", w1)
+	}
+	_, _ = readSSEEvent(t, sseReader, 2*time.Second)
+
+	consumed, lid, rem, err := rpcCli.ConsumeScopedLease(ctx, "sess-ipc-hitl", "fs", "write_file", "", map[string][]string{"path": {targetFile}}, 0)
+	if err != nil || !consumed || lid != res1.LeaseID || rem != 0 {
+		t.Fatalf("ConsumeScopedLease after IPC approve_lease: consumed=%v lid=%q rem=%d err=%v", consumed, lid, rem, err)
+	}
+
+	// 受污点会话强钳位为单次批准且 OpListTaintedSessions 可查。
+	if _, err := rpcCli.SetSessionTaint(ctx, "sess-tainted-1", policy.TaintUntrustedExternal, nil, "external web page", false); err != nil {
+		t.Fatalf("SetSessionTaint 1: %v", err)
+	}
+	select {
+	case <-eventsCh:
+	case e := <-errCh:
+		t.Fatalf("subscribe err: %v", e)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for taint event")
+	}
+
+	taintedList, err := rpcCli.ListTaintedSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListTaintedSessions: %v", err)
+	}
+	if len(taintedList) != 1 || taintedList[0].SessionID != "sess-tainted-1" || taintedList[0].TaintFlags != policy.TaintUntrustedExternal {
+		t.Fatalf("unexpected ListTaintedSessions: %+v", taintedList)
+	}
+
+	cardTainted := ipc.HITLCard{
+		ApprovalID:   "hitl_ipc_tainted",
+		SessionID:    "sess-tainted-1",
+		ServerID:     "fs",
+		ToolName:     "write_file",
+		RiskLevel:    "high",
+		ActiveTaints: []string{"TAINT_UNTRUSTED_EXTERNAL"},
+		TaintEpoch:   1,
+	}
+	waitChT := make(chan *ipc.Response, 1)
+	go func() {
+		r, _ := d.RequestHITL(ctx, cardTainted, 15)
+		waitChT <- r
+	}()
+	_, _ = readSSEEvent(t, sseReader, 2*time.Second)
+	resT, err := rpcCli.ResolveHITL(ctx, cardTainted.ApprovalID, "approve_lease", 5, 60)
+	if err != nil || !resT.Approved || resT.Decision != "approve_once" || resT.EffectiveMaxCalls != 1 || resT.LeaseID != "" {
+		t.Fatalf("expected tainted HITL clamped to approve_once, got resp=%+v err=%v", resT, err)
+	}
+	_ = <-waitChT
+	_, _ = readSSEEvent(t, sseReader, 2*time.Second)
+
+	// deny 决策与审计落盘验证。
+	cardDeny := ipc.HITLCard{
+		ApprovalID: "hitl_ipc_deny",
+		SessionID:  "sess-ipc-deny",
+		ServerID:   "fs",
+		ToolName:   "delete_file",
+		RiskLevel:  "critical",
+	}
+	waitChD := make(chan *ipc.Response, 1)
+	go func() {
+		r, _ := d.RequestHITL(ctx, cardDeny, 15)
+		waitChD <- r
+	}()
+	_, _ = readSSEEvent(t, sseReader, 2*time.Second)
+	resD, err := rpcCli.ResolveHITL(ctx, cardDeny.ApprovalID, "deny", 0, 0)
+	if err != nil || resD.Approved || resD.Decision != "deny" {
+		t.Fatalf("expected deny result, got resp=%+v err=%v", resD, err)
+	}
+	_ = <-waitChD
+	_, _ = readSSEEvent(t, sseReader, 2*time.Second)
+
+	// ResolveHITL 不存在的 ID 返回错误。
+	if _, err := rpcCli.ResolveHITL(ctx, "hitl_missing", "approve_once", 0, 0); err == nil {
+		t.Fatal("expected error resolving non-existent HITL ID")
+	}
+
+	// 审计中应包含上面产生的所有 HITL 决策。
+	auditResp, err := rpcCli.QueryAudit(ctx, ipc.AuditQueryFilter{Limit: 10})
+	if err != nil || len(auditResp.AuditRecords) < 3 {
+		t.Fatalf("QueryAudit after HITL: resp=%+v err=%v", auditResp, err)
+	}
+
+	// 3. TrustToolPin 触发 ipc.EventPinTrusted 广播（IPC 与 HTTP 两条路径）。
+	if _, err := VerifyToolPinsWithMode(ctx, st, "fs", false, "guarded", []ipc.PinVerifyInput{
+		{ToolName: "read_file", PinHash: "hash-1", SchemaSnapshot: `{"name":"read_file"}`},
+		{ToolName: "write_file", PinHash: "hash-2", SchemaSnapshot: `{"name":"write_file"}`},
+	}); err != nil {
+		t.Fatalf("seed pins: %v", err)
+	}
+
+	updated, err := rpcCli.TrustToolPin(ctx, "fs", "read_file", false)
+	if err != nil || updated != 1 {
+		t.Fatalf("TrustToolPin IPC: updated=%d err=%v", updated, err)
+	}
+	select {
+	case ev := <-eventsCh:
+		if ev.Event != ipc.EventPinTrusted || ev.ServerID != "fs" || ev.ToolName != "read_file" {
+			t.Fatalf("unexpected IPC pin_trusted event: %+v", ev)
+		}
+	case e := <-errCh:
+		t.Fatalf("subscribe err: %v", e)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventPinTrusted from IPC TrustToolPin")
+	}
+
+	// HTTP trust 同样触发 EventPinTrusted。
+	httpReq, _ := http.NewRequest(http.MethodPost, d.BaseURL()+"/api/v1/pins/fs/write_file/trust", strings.NewReader(`{"force":false}`))
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpResp, err := (&http.Client{Timeout: 3 * time.Second}).Do(httpReq)
+	if err != nil {
+		t.Fatalf("POST HTTP trust: %v", err)
+	}
+	_ = httpResp.Body.Close()
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST HTTP trust status = %d", httpResp.StatusCode)
+	}
+	select {
+	case ev := <-eventsCh:
+		if ev.Event != ipc.EventPinTrusted || ev.ServerID != "fs" || ev.ToolName != "write_file" {
+			t.Fatalf("unexpected HTTP pin_trusted event: %+v", ev)
+		}
+	case e := <-errCh:
+		t.Fatalf("subscribe err: %v", e)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventPinTrusted from HTTP trust")
+	}
+}
+
+func TestDaemonM2C_ReloadConfigHTTPAndSIGHUPAndIPv6Host(t *testing.T) {
+	dir := t.TempDir()
+	wsRoot := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(wsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "wardcage.yaml")
+	writeCfg := func(token string, serverTool string, badYAML bool) {
+		t.Helper()
+		var body string
+		if badYAML {
+			body = "version: [\n  invalid_yaml"
+		} else {
+			body = fmt.Sprintf(`version: 1
+daemon:
+  listen: "127.0.0.1:0"
+  mcp_auth_token: %q
+security:
+  profile: "strict"
+  default_action: "deny"
+  allowed_workspace_roots:
+    - %q
+servers:
+  fs:
+    transport: "stdio"
+    allow_tools:
+      - name: %q
+        risk_level: "low"
+`, token, wsRoot, serverTool)
+		}
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+	}
+
+	writeCfg("tok-v1", "read_file", false)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load initial: %v", err)
+	}
+
+	var reloadCallbackMu sync.Mutex
+	var reloadCallbackErr error
+	var observedTools []string
+
+	stateDir := t.TempDir()
+	d := startTestDaemon(t, Options{
+		Config:     cfg,
+		ConfigPath: cfgPath,
+		StateDir:   stateDir,
+		OnConfigReload: func(c *config.Config) error {
+			reloadCallbackMu.Lock()
+			defer reloadCallbackMu.Unlock()
+			if reloadCallbackErr != nil {
+				return reloadCallbackErr
+			}
+			observedTools = append(observedTools, c.Servers["fs"].AllowTools[0].Name)
+			return nil
+		},
+	})
+
+	token := extractTokenFromLaunchURL(t, d.LaunchURL())
+	origAddr := d.HTTPAddr()
+	_, port, err := net.SplitHostPort(origAddr)
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	// 1. [::1] Host 与 http://[::1]:<port> Origin 放行；错误端口拒绝。
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	ipv6Req, _ := http.NewRequest(http.MethodGet, d.BaseURL()+"/api/v1/health", nil)
+	ipv6Req.Host = "[::1]:" + port
+	ipv6Req.Header.Set("Origin", "http://[::1]:"+port)
+	ipv6Req.Header.Set("Authorization", "Bearer "+token)
+	ipv6Resp, err := httpClient.Do(ipv6Req)
+	if err != nil {
+		t.Fatalf("GET with [::1] Host/Origin: %v", err)
+	}
+	_ = ipv6Resp.Body.Close()
+	if ipv6Resp.StatusCode != http.StatusOK {
+		t.Fatalf("[::1] Host/Origin status = %d, want 200", ipv6Resp.StatusCode)
+	}
+
+	badIPv6Req, _ := http.NewRequest(http.MethodGet, d.BaseURL()+"/api/v1/health", nil)
+	badIPv6Req.Host = "[::1]:9999"
+	badIPv6Req.Header.Set("Authorization", "Bearer "+token)
+	badIPv6Resp, err := httpClient.Do(badIPv6Req)
+	if err != nil {
+		t.Fatalf("GET with wrong [::1] port: %v", err)
+	}
+	_ = badIPv6Resp.Body.Close()
+	if badIPv6Resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong [::1] port status = %d, want 403", badIPv6Resp.StatusCode)
+	}
+
+	// 2. Anti-CSRF 拦截 POST /api/v1/reload。
+	for _, tc := range []struct {
+		name    string
+		method  string
+		url     string
+		headers map[string]string
+		want    int
+	}{
+		{"wrong method GET", http.MethodGet, d.BaseURL() + "/api/v1/reload", map[string]string{"Authorization": "Bearer " + token}, http.StatusMethodNotAllowed},
+		{"bad origin", http.MethodPost, d.BaseURL() + "/api/v1/reload", map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json", "Origin": "https://evil.example"}, http.StatusForbidden},
+		{"non-json ct", http.MethodPost, d.BaseURL() + "/api/v1/reload", map[string]string{"Authorization": "Bearer " + token, "Content-Type": "text/plain"}, http.StatusUnsupportedMediaType},
+		{"missing bearer", http.MethodPost, d.BaseURL() + "/api/v1/reload", map[string]string{"Content-Type": "application/json"}, http.StatusUnauthorized},
+		{"query token", http.MethodPost, d.BaseURL() + "/api/v1/reload?token=" + token, map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json"}, http.StatusUnauthorized},
+	} {
+		req, _ := http.NewRequest(tc.method, tc.url, strings.NewReader(`{}`))
+		for k, v := range tc.headers {
+			req.Header.Set(k, v)
+		}
+		r, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != tc.want {
+			t.Fatalf("%s: status = %d, want %d", tc.name, r.StatusCode, tc.want)
+		}
+	}
+
+	// 3. 订阅 IPC 事件以验证 EventConfigReloaded 广播。
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	subCli, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial sub: %v", err)
+	}
+	defer func() { _ = subCli.Close() }()
+	eventsCh, errCh, err := subCli.Subscribe(ctx)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// 4. 更新配置后通过 POST /api/v1/reload 成功重载。
+	writeCfg("tok-v2", "list_dir", false)
+	reloadReq, _ := http.NewRequest(http.MethodPost, d.BaseURL()+"/api/v1/reload", strings.NewReader(`{}`))
+	reloadReq.Header.Set("Authorization", "Bearer "+token)
+	reloadReq.Header.Set("Content-Type", "application/json")
+	reloadReq.Header.Set("Origin", "http://[::1]:"+port)
+	reloadResp, err := httpClient.Do(reloadReq)
+	if err != nil {
+		t.Fatalf("POST /api/v1/reload: %v", err)
+	}
+	reloadBody, _ := io.ReadAll(reloadResp.Body)
+	_ = reloadResp.Body.Close()
+	if reloadResp.StatusCode != http.StatusOK || !strings.Contains(string(reloadBody), `"reloaded":true`) {
+		t.Fatalf("POST /api/v1/reload status=%d body=%s", reloadResp.StatusCode, string(reloadBody))
+	}
+	select {
+	case ev := <-eventsCh:
+		if ev.Event != ipc.EventConfigReloaded {
+			t.Fatalf("expected config_reloaded event, got %+v", ev)
+		}
+	case e := <-errCh:
+		t.Fatalf("subscribe err: %v", e)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventConfigReloaded after HTTP reload")
+	}
+	if d.HTTPAddr() != origAddr {
+		t.Fatalf("HTTPAddr changed after reload: got %q, want %q", d.HTTPAddr(), origAddr)
+	}
+	if gotTok := d.getMCPAuthToken(); gotTok != "tok-v2" {
+		t.Fatalf("expected updated mcpAuthToken tok-v2, got %q", gotTok)
+	}
+
+	// 5. 写入非法 YAML 触发 POST /api/v1/reload 失败并回滚保留原配置。
+	writeCfg("", "", true)
+	badReloadReq, _ := http.NewRequest(http.MethodPost, d.BaseURL()+"/api/v1/reload", nil)
+	badReloadReq.Header.Set("Authorization", "Bearer "+token)
+	badReloadReq.Header.Set("Content-Type", "application/json")
+	badReloadResp, err := httpClient.Do(badReloadReq)
+	if err != nil {
+		t.Fatalf("POST /api/v1/reload bad yaml: %v", err)
+	}
+	_ = badReloadResp.Body.Close()
+	if badReloadResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid config reload, got %d", badReloadResp.StatusCode)
+	}
+	if gotTok := d.getMCPAuthToken(); gotTok != "tok-v2" {
+		t.Fatalf("expected rollback preserving tok-v2, got %q", gotTok)
+	}
+
+	// 6. OnConfigReload 回调返回错误时保持原配置不变。
+	writeCfg("tok-v3", "search_files", false)
+	reloadCallbackMu.Lock()
+	reloadCallbackErr = errors.New("proxy reload rejected")
+	reloadCallbackMu.Unlock()
+
+	rpcCli, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial rpc: %v", err)
+	}
+	defer func() { _ = rpcCli.Close() }()
+	if _, err := rpcCli.ReloadConfig(ctx); err == nil || !strings.Contains(err.Error(), "proxy reload rejected") {
+		t.Fatalf("expected OnConfigReload error over IPC, got %v", err)
+	}
+	if gotTok := d.getMCPAuthToken(); gotTok != "tok-v2" {
+		t.Fatalf("expected rollback preserving tok-v2 after callback err, got %q", gotTok)
+	}
+
+	// 7. 恢复回调并通过 IPC OpReloadConfig 成功重载。
+	reloadCallbackMu.Lock()
+	reloadCallbackErr = nil
+	reloadCallbackMu.Unlock()
+
+	ipcReloadResp, err := rpcCli.ReloadConfig(ctx)
+	if err != nil || !ipcReloadResp.OK || !ipcReloadResp.Reloaded {
+		t.Fatalf("IPC ReloadConfig: resp=%+v err=%v", ipcReloadResp, err)
+	}
+	select {
+	case ev := <-eventsCh:
+		if ev.Event != ipc.EventConfigReloaded {
+			t.Fatalf("expected config_reloaded event after IPC reload, got %+v", ev)
+		}
+	case e := <-errCh:
+		t.Fatalf("subscribe err: %v", e)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventConfigReloaded after IPC reload")
+	}
+	if gotTok := d.getMCPAuthToken(); gotTok != "tok-v3" {
+		t.Fatalf("expected updated tok-v3 after IPC reload, got %q", gotTok)
+	}
+
+	// 8. Unix 下验证 SIGHUP 触发热加载。
+	if runtime.GOOS != "windows" {
+		writeCfg("tok-v4", "stat_file", false)
+		proc, ferr := os.FindProcess(os.Getpid())
+		if ferr != nil {
+			t.Fatalf("FindProcess: %v", ferr)
+		}
+		if serr := proc.Signal(syscall.SIGHUP); serr != nil {
+			t.Fatalf("Signal SIGHUP: %v", serr)
+		}
+		select {
+		case ev := <-eventsCh:
+			if ev.Event != ipc.EventConfigReloaded {
+				t.Fatalf("expected config_reloaded after SIGHUP, got %+v", ev)
+			}
+		case e := <-errCh:
+			t.Fatalf("subscribe err: %v", e)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for EventConfigReloaded after SIGHUP")
+		}
+		if gotTok := d.getMCPAuthToken(); gotTok != "tok-v4" {
+			t.Fatalf("expected updated tok-v4 after SIGHUP, got %q", gotTok)
+		}
+	}
+
+	reloadCallbackMu.Lock()
+	gotToolCount := len(observedTools)
+	reloadCallbackMu.Unlock()
+	if gotToolCount < 2 {
+		t.Fatalf("expected OnConfigReload invoked at least twice, got %v", observedTools)
+	}
+}
+
+func TestDaemonM2C_HeadlessHITLWaitEnvAndCLIGuidance(t *testing.T) {
+	// 1. 非 CI 且在 SSH 会话下配置 WARDCAGE_HITL_WAIT（duration 字符串）应被尊重，超时后提示含 hitl approve 与 hitl watch。
+	t.Setenv("CI", "")
+	t.Setenv("SSH_CONNECTION", "10.0.0.2 50000 10.0.0.1 22")
+	t.Setenv("SSH_TTY", "/dev/pts/1")
+	t.Setenv("WARDCAGE_HITL_WAIT", "250ms")
+
+	dSSH := startTestDaemon(t, Options{
+		StateDir: t.TempDir(),
+	})
+
+	start := time.Now()
+	resp, err := dSSH.RequestHITL(context.Background(), ipc.HITLCard{
+		ApprovalID: "hitl_ssh_wait",
+		SessionID:  "sess-ssh",
+		ServerID:   "fs",
+		ToolName:   "delete_file",
+		RiskLevel:  "critical",
+	}, 10)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RequestHITL SSH: %v", err)
+	}
+	if resp.Decision != "no_subscriber" || elapsed < 180*time.Millisecond {
+		t.Fatalf("expected WARDCAGE_HITL_WAIT >= 250ms no_subscriber, got decision=%q elapsed=%s", resp.Decision, elapsed)
+	}
+	for _, want := range []string{
+		"wardcage hitl approve hitl_ssh_wait",
+		"wardcage hitl watch",
+		"wardcage ui --open",
+	} {
+		if !strings.Contains(resp.Error, want) {
+			t.Fatalf("expected no_subscriber error to contain %q, got %q", want, resp.Error)
+		}
+	}
+
+	// 2. WARDCAGE_HITL_WAIT 为正整数秒时也能正确解析并在窗口内通过 CLI/IPC 批准。
+	t.Setenv("WARDCAGE_HITL_WAIT", "2")
+	stateDirForWait := t.TempDir()
+	dWaitApprove := startTestDaemon(t, Options{
+		StateDir: stateDirForWait,
+	})
+	waitResCh := make(chan *ipc.Response, 1)
+	go func() {
+		r, _ := dWaitApprove.RequestHITL(context.Background(), ipc.HITLCard{
+			ApprovalID: "hitl_wait_cli_approve",
+			SessionID:  "sess-ssh-ok",
+			ServerID:   "fs",
+			ToolName:   "write_file",
+			RiskLevel:  "high",
+		}, 10)
+		waitResCh <- r
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cli, err := ipc.Dial(ctx, stateDirForWait)
+	if err != nil {
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	approved := false
+	for time.Now().Before(deadline) {
+		cards, _ := cli.ListPendingHITL(ctx)
+		if len(cards) == 1 && cards[0].ApprovalID == "hitl_wait_cli_approve" {
+			ares, aerr := cli.ResolveHITL(ctx, "hitl_wait_cli_approve", "approve_once", 0, 0)
+			if aerr != nil || !ares.Approved {
+				t.Fatalf("ResolveHITL during WARDCAGE_HITL_WAIT failed: resp=%+v err=%v", ares, aerr)
+			}
+			approved = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !approved {
+		t.Fatal("failed to see and approve pending HITL during WARDCAGE_HITL_WAIT=2 window")
+	}
+	if got := <-waitResCh; got == nil || !got.Approved || got.Decision != "approve_once" {
+		t.Fatalf("expected approved waiter under WARDCAGE_HITL_WAIT, got %+v", got)
+	}
+
+	// 3. CI=1 时即使设置 WARDCAGE_HITL_WAIT=10s 也不等待长时间（使用默认快速失败）。
+	t.Setenv("CI", "1")
+	t.Setenv("WARDCAGE_HITL_WAIT", "10s")
+	dCI := startTestDaemon(t, Options{
+		StateDir: t.TempDir(),
+	})
+	ciStart := time.Now()
+	ciResp, err := dCI.RequestHITL(context.Background(), ipc.HITLCard{
+		ApprovalID: "hitl_ci_fast",
+		SessionID:  "sess-ci",
+		ServerID:   "fs",
+		ToolName:   "delete_file",
+		RiskLevel:  "critical",
+	}, 10)
+	if err != nil || ciResp.Decision != "no_subscriber" || time.Since(ciStart) > 3*time.Second {
+		t.Fatalf("expected CI=1 to ignore WARDCAGE_HITL_WAIT=10s, got resp=%+v elapsed=%s err=%v", ciResp, time.Since(ciStart), err)
+	}
+}
+
+func TestDaemonM2C_ConvergeYAMLNodePreservesComments(t *testing.T) {
+	origYAML := `# WardCage managed policy header comment
+version: 1
+
+# Security section comment
+security:
+  profile: guarded # keep inline profile comment
+  default_action: allow # keep default action comment
+  allowed_workspace_roots:
+    - /tmp/ws # workspace comment
+
+# Servers section comment
+servers:
+  # Filesystem server comment
+  filesystem:
+    transport: stdio # stdio inline comment
+    trust_on_first_use: true # tofu inline comment
+    allow_tools:
+      - name: read_file # existing read_file comment
+        risk_level: low
+`
+	cfg, err := config.Load(func() string {
+		p := filepath.Join(t.TempDir(), "managed.yaml")
+		if werr := os.WriteFile(p, []byte(origYAML), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		return p
+	}())
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	convergeConfigWithSuggestions(cfg, []store.SuggestedServerPolicy{
+		{
+			ServerID:   "filesystem",
+			ServerKind: store.ServerKindLocalResource,
+			Tools: []store.SuggestedToolPolicy{
+				{
+					Name:          "read_file",
+					RiskLevel:     "low",
+					PathArgFields: []string{"path"},
+					PathPrefixes:  []string{"/tmp/ws"},
+				},
+				{
+					Name:        "write_file",
+					RiskLevel:   "high",
+					RequireHitl: true,
+				},
+			},
+		},
+	}, "")
+
+	updatedBytes, err := marshalConfigWithLeadingComments([]byte(origYAML), cfg)
+	if err != nil {
+		t.Fatalf("marshalConfigWithLeadingComments: %v", err)
+	}
+	updatedStr := string(updatedBytes)
+	for _, wantComment := range []string{
+		"# WardCage managed policy header comment",
+		"# Security section comment",
+		"# keep inline profile comment",
+		"# keep default action comment",
+		"# workspace comment",
+		"# Servers section comment",
+		"# Filesystem server comment",
+		"# stdio inline comment",
+		"# tofu inline comment",
+		"# existing read_file comment",
+	} {
+		if !strings.Contains(updatedStr, wantComment) {
+			t.Fatalf("lost YAML comment %q in converged output:\n%s", wantComment, updatedStr)
+		}
+	}
+
+	// 验证更新后的 YAML 可被 config.Load 正确解析且收敛字段已生效。
+	outPath := filepath.Join(t.TempDir(), "out.yaml")
+	if err := os.WriteFile(outPath, updatedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := config.Load(outPath)
+	if err != nil {
+		t.Fatalf("config.Load converged YAML: %v\n%s", err, updatedStr)
+	}
+	if reloaded.EffectiveProfile() != "strict" || reloaded.Servers["filesystem"].TrustOnFirstUse {
+		t.Fatalf("unexpected converged settings: profile=%q tofu=%v", reloaded.EffectiveProfile(), reloaded.Servers["filesystem"].TrustOnFirstUse)
+	}
+	if len(reloaded.Servers["filesystem"].AllowTools) != 2 {
+		t.Fatalf("expected 2 allow_tools, got %+v", reloaded.Servers["filesystem"].AllowTools)
+	}
+}
+
+func TestDaemonM2C_ConcurrentReloadOriginAndAutoOpenRace(t *testing.T) {
+	dir := t.TempDir()
+	wsRoot := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(wsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "wardcage.yaml")
+	writeVariant := func(i int) {
+		autoOpen := i%2 == 0
+		origin := fmt.Sprintf("http://127.0.0.1:%d", 19000+(i%3))
+		body := fmt.Sprintf(`version: 1
+daemon:
+  listen: "127.0.0.1:0"
+  auto_open_ui_on_hitl: %t
+  hitl_no_sub_fail_fast_ms: %d
+  allowed_origins:
+    - %q
+security:
+  profile: "strict"
+  default_action: "deny"
+  allowed_workspace_roots:
+    - %q
+servers:
+  fs:
+    transport: "stdio"
+    allow_tools:
+      - name: "read_file"
+        risk_level: "low"
+`, autoOpen, 100+(i%5)*10, origin, wsRoot)
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeVariant(0)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	d := startTestDaemon(t, Options{
+		Config:     cfg,
+		ConfigPath: cfgPath,
+		StateDir:   t.TempDir(),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+
+	// 并发读者：isAllowedOrigin + shouldAutoOpenUIOnHITL + effectiveNoSubWaitTimeout + LaunchURL/BaseURL
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					_ = d.isAllowedOrigin(fmt.Sprintf("http://127.0.0.1:%d", 19000+(id%3)))
+					_ = d.shouldAutoOpenUIOnHITL()
+					_ = d.effectiveNoSubWaitTimeout(10)
+					_ = d.getConfig()
+					_ = d.BaseURL()
+					_ = d.LaunchURL()
+				}
+			}
+		}(g)
+	}
+
+	// 并发 ReloadConfig 写者
+	for i := 1; i <= 15; i++ {
+		writeVariant(i)
+		if err := d.ReloadConfig(ctx); err != nil {
+			close(stopCh)
+			wg.Wait()
+			t.Fatalf("ReloadConfig iter %d: %v", i, err)
+		}
+	}
+
+	close(stopCh)
+	wg.Wait()
+}
+
+func TestDaemonM2C_IPv6LaunchURLAndBaseURL(t *testing.T) {
+	probeLn, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback [::1] unavailable in this environment: %v", err)
+	}
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		if c, aerr := probeLn.Accept(); aerr == nil {
+			_ = c.Close()
+		}
+	}()
+	probeConn, dialErr := net.DialTimeout("tcp", probeLn.Addr().String(), time.Second)
+	ipv6Dialable := dialErr == nil
+	if probeConn != nil {
+		_ = probeConn.Close()
+	}
+	_ = probeLn.Close()
+	<-acceptDone
+
+	cfg := config.DefaultConfig()
+	cfg.Daemon.Listen = "[::1]:0"
+	d := startTestDaemon(t, Options{
+		Config:     cfg,
+		StateDir:   t.TempDir(),
+		ListenAddr: "[::1]:0",
+	})
+
+	_, port, err := net.SplitHostPort(d.HTTPAddr())
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", d.HTTPAddr(), err)
+	}
+
+	wantBase := "http://[::1]:" + port
+	if got := d.BaseURL(); got != wantBase {
+		t.Fatalf("BaseURL() = %q, want %q", got, wantBase)
+	}
+	launch := d.LaunchURL()
+	if !strings.HasPrefix(launch, wantBase+"/#token=") {
+		t.Fatalf("LaunchURL() = %q, want prefix %q", launch, wantBase+"/#token=")
+	}
+	token := extractTokenFromLaunchURL(t, launch)
+
+	if !ipv6Dialable {
+		t.Logf("skipping HTTP client request to [::1] (outbound loopback dial blocked by host policy: %v)", dialErr)
+		return
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, d.BaseURL()+"/api/v1/health", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Origin", wantBase)
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("GET %s/api/v1/health: %v", d.BaseURL(), err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET health over [::1] status = %d, want 200", resp.StatusCode)
 	}
 }

@@ -687,3 +687,99 @@ func TestDaemonStaticHTMLSessionTaintControls(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonM2C_RecordAuditReasonCodeDetailAndIPCQueryAudit(t *testing.T) {
+	stateDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "m2c_audit.db")
+	st, err := store.Open(dbPath, "NORMAL")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfg := config.DefaultConfig()
+	cfg.Daemon.Listen = "127.0.0.1:0"
+	cfg.Daemon.MCPAuthToken = "super-secret-daemon-mcp-token"
+	cfg.Observability.AuditLowRiskFlushMs = 5
+
+	startTestDaemon(t, Options{
+		Config:   cfg,
+		StateDir: stateDir,
+		Store:    st,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, err := ipc.Dial(ctx, stateDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// 1. 写入两条带 ReasonCode 与 Detail 的审计记录。
+	if _, err := client.RecordAudit(ctx, ipc.AuditRecord{
+		SessionID:  "sess-q-1",
+		ServerID:   "fs",
+		ToolName:   "delete_file",
+		ArgsSHA256: strings.Repeat("1", 64),
+		Decision:   store.DecisionDeny,
+		ErrorCode:  protocol.ErrPolicyDenied,
+		RiskLevel:  "critical",
+		LatencyUs:  120,
+		ReasonCode: "RULE_PATH_BOUNDARY",
+		Detail:     "path escapes allowed_workspace_roots",
+	}, true); err != nil {
+		t.Fatalf("RecordAudit 1: %v", err)
+	}
+	if _, err := client.RecordAudit(ctx, ipc.AuditRecord{
+		SessionID:  "sess-q-1",
+		ServerID:   "git",
+		ToolName:   "git_status",
+		ArgsSHA256: strings.Repeat("2", 64),
+		Decision:   store.DecisionAllow,
+		RiskLevel:  "low",
+		LatencyUs:  35,
+		ReasonCode: "RULE_ALLOW_TOOL",
+		Detail:     "matched allow_tools entry",
+	}, true); err != nil {
+		t.Fatalf("RecordAudit 2: %v", err)
+	}
+
+	// 2. 通过 OpQueryAudit 全量与分页/过滤查询。
+	allResp, err := client.QueryAudit(ctx, ipc.AuditQueryFilter{Limit: 1, Offset: 0})
+	if err != nil {
+		t.Fatalf("QueryAudit page 1: %v", err)
+	}
+	if allResp.AuditTotal != 2 || !allResp.AuditHasMore || len(allResp.AuditRecords) != 1 {
+		t.Fatalf("unexpected QueryAudit page 1: %+v", allResp)
+	}
+	if allResp.AuditRecords[0].ReasonCode != "RULE_PATH_BOUNDARY" || allResp.AuditRecords[0].Detail != "path escapes allowed_workspace_roots" {
+		t.Fatalf("ReasonCode/Detail not propagated in page 1: %+v", allResp.AuditRecords[0])
+	}
+
+	filteredResp, err := client.QueryAudit(ctx, ipc.AuditQueryFilter{
+		ServerID: "git",
+		Decision: store.DecisionAllow,
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("QueryAudit filtered: %v", err)
+	}
+	if filteredResp.AuditTotal != 1 || filteredResp.AuditHasMore || len(filteredResp.AuditRecords) != 1 {
+		t.Fatalf("unexpected filtered QueryAudit: %+v", filteredResp)
+	}
+	if filteredResp.AuditRecords[0].ReasonCode != "RULE_ALLOW_TOOL" {
+		t.Fatalf("unexpected filtered record: %+v", filteredResp.AuditRecords[0])
+	}
+	rawJSON, _ := json.Marshal(filteredResp)
+	if strings.Contains(string(rawJSON), "super-secret-daemon-mcp-token") {
+		t.Fatal("OpQueryAudit response leaked daemon secret")
+	}
+
+	// 3. 验证 SQLite 哈希链完整通过。
+	verifyRes, err := store.VerifyAuditDB(ctx, st)
+	if err != nil || !verifyRes.Valid || verifyRes.Count != 2 {
+		t.Fatalf("VerifyAuditDB failed after ReasonCode/Detail writes: res=%+v err=%v", verifyRes, err)
+	}
+}

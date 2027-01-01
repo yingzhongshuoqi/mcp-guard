@@ -18,6 +18,7 @@ import (
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
 	"github.com/yingzhongshuoqi/wardcage/internal/dockersandbox"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
+	"github.com/yingzhongshuoqi/wardcage/internal/observability"
 	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 	"github.com/yingzhongshuoqi/wardcage/internal/store"
@@ -219,6 +220,32 @@ func (t *taintTracker) ActiveTaintedCount(nowMs int64) int {
 		}
 	}
 	return count
+}
+
+// ListTainted 返回当前所有仍存在非零污点状态的会话列表（按 session_id 排序）。
+func (t *taintTracker) ListTainted(nowMs int64) []ipc.TaintState {
+	if t == nil {
+		return []ipc.TaintState{}
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]ipc.TaintState, 0)
+	for sid, st := range t.sessions {
+		if normalized, expired := t.normalizeExpiredLocked(st, nowMs); expired {
+			t.sessions[sid] = normalized
+			st = normalized
+		}
+		if st.TaintFlags != 0 || len(st.ActiveTaints) > 0 {
+			out = append(out, cloneTaintState(st))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].SessionID < out[j].SessionID
+	})
+	return out
 }
 
 type sseEvent struct {
@@ -683,8 +710,8 @@ func (d *Daemon) RequestHITL(ctx context.Context, card ipc.HITLCard, timeoutSec 
 		return nil, errors.New("daemon: hitl card requires session_id, server_id, and tool_name")
 	}
 	if timeoutSec <= 0 {
-		if d.cfg != nil && d.cfg.Daemon.HitlTimeoutSec > 0 {
-			timeoutSec = d.cfg.Daemon.HitlTimeoutSec
+		if cfg := d.getConfig(); cfg != nil && cfg.Daemon.HitlTimeoutSec > 0 {
+			timeoutSec = cfg.Daemon.HitlTimeoutSec
 		} else {
 			timeoutSec = defaultHITLTTLSec
 		}
@@ -701,6 +728,23 @@ func (d *Daemon) RequestHITL(ctx context.Context, card ipc.HITLCard, timeoutSec 
 			ApprovalID:        card.ApprovalID,
 			EffectiveMaxCalls: 0,
 		}, nil
+	}
+
+	if ad := d.getAlertDispatcher(); ad != nil {
+		sev := strings.TrimSpace(card.RiskLevel)
+		if sev == "" {
+			sev = "high"
+		}
+		ad.Enqueue(observability.SecurityAlert{
+			EventType: observability.AlertEventHITLRequired,
+			Severity:  sev,
+			ServerID:  card.ServerID,
+			SessionID: card.SessionID,
+			ToolName:  card.ToolName,
+			Decision:  observability.AlertEventHITLRequired,
+			ErrorCode: protocol.ErrHITLTimeoutOrRejected,
+			Reason:    card.TaintReason,
+		})
 	}
 
 	var noSubWait time.Duration
@@ -722,10 +766,207 @@ func (d *Daemon) RequestHITL(ctx context.Context, card ipc.HITLCard, timeoutSec 
 		LeaseID:           res.LeaseID,
 		RemainingCalls:    res.RemainingCalls,
 	}
-	if res.Decision == "no_subscriber" {
-		resp.Error = fmt.Sprintf("HITL requires human approval (no console subscriber connected): run 'wardcage ui --open' and retry (approval_id=%s)", card.ApprovalID)
+	switch res.Decision {
+	case "no_subscriber":
+		resp.Error = fmt.Sprintf(
+			"HITL requires human approval (no console subscriber connected): run 'wardcage hitl approve %s' or 'wardcage hitl watch' (or 'wardcage ui --open') and retry (approval_id=%s)",
+			card.ApprovalID, card.ApprovalID,
+		)
+	case "timeout":
+		resp.Error = fmt.Sprintf(
+			"HITL approval timed out (approval_id=%s): run 'wardcage hitl approve %s' or 'wardcage hitl watch' and retry",
+			card.ApprovalID, card.ApprovalID,
+		)
 	}
 	return resp, nil
+}
+
+type hitlDecisionResult struct {
+	ApprovalID         string
+	Decision           string
+	EffectiveDecision  string
+	EffectiveMaxCalls  int
+	LeaseCreated       bool
+	LeaseID            string
+	RemainingCalls     int
+	HasRemainingCalls  bool
+	ExpiresAt          int64
+	ClampedToSingleUse bool
+}
+
+// resolveHITL 执行审批决策校验、污点降级钳位、作用域租约签发与审计落盘（供 HTTP 与 IPC 共用）。
+func (d *Daemon) resolveHITL(ctx context.Context, approvalID, decision string, maxCalls, ttlSec int, parsedScope map[string][]string) (*hitlDecisionResult, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	approvalID = strings.TrimSpace(approvalID)
+	if approvalID == "" {
+		return nil, 400, errors.New("approval_id is required")
+	}
+
+	switch decision {
+	case "approve_once", "approve_lease", "deny":
+	default:
+		return nil, 400, fmt.Errorf("invalid decision %q: must be approve_once, approve_lease, or deny", decision)
+	}
+
+	if decision == "approve_lease" {
+		if maxCalls <= 0 {
+			return nil, 400, errors.New("max_calls must be > 0 for approve_lease")
+		}
+		if ttlSec < 0 {
+			return nil, 400, errors.New("ttl_sec must be >= 0 for approve_lease")
+		}
+		if ttlSec == 0 {
+			ttlSec = defaultLeaseTTLSec
+		}
+	}
+
+	card, pendingEntry, found := d.hitl.beginResolve(approvalID)
+	if !found {
+		return nil, 404, fmt.Errorf("hitl approval %q not found or already resolved", approvalID)
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			d.hitl.abortResolve(pendingEntry)
+		}
+	}()
+
+	if decision == "deny" {
+		res := hitlWaitResult{
+			Approved:          false,
+			Decision:          "deny",
+			EffectiveMaxCalls: 0,
+		}
+		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
+			return nil, 404, fmt.Errorf("hitl approval %q already resolved", approvalID)
+		}
+		committed = true
+		d.recordHITLAudit(card, store.DecisionHITLDeny, protocol.ErrHITLTimeoutOrRejected)
+		return &hitlDecisionResult{
+			ApprovalID:        approvalID,
+			Decision:          "deny",
+			EffectiveDecision: "deny",
+			EffectiveMaxCalls: 0,
+			LeaseCreated:      false,
+		}, 200, nil
+	}
+
+	// 受污点会话强降级：仅允许单次批准，禁止生成多调用租约。
+	liveTaint := d.taint.Get(card.SessionID)
+	isTainted := !card.AllowMultiCallLease || len(card.ActiveTaints) > 0 ||
+		liveTaint.TaintFlags != 0 || len(liveTaint.ActiveTaints) > 0 || liveTaint.TaintEpoch > card.TaintEpoch
+	if isTainted && (decision == "approve_lease" || maxCalls > 1) {
+		res := hitlWaitResult{
+			Approved:          true,
+			Decision:          "approve_once",
+			EffectiveMaxCalls: 1,
+		}
+		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
+			return nil, 404, fmt.Errorf("hitl approval %q already resolved", approvalID)
+		}
+		committed = true
+		d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
+		return &hitlDecisionResult{
+			ApprovalID:         approvalID,
+			Decision:           "approve_once",
+			EffectiveDecision:  "approve_once",
+			EffectiveMaxCalls:  1,
+			LeaseCreated:       false,
+			ClampedToSingleUse: true,
+		}, 200, nil
+	}
+
+	if decision == "approve_once" || (decision == "approve_lease" && maxCalls == 1) {
+		res := hitlWaitResult{
+			Approved:          true,
+			Decision:          decision,
+			EffectiveMaxCalls: 1,
+		}
+		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
+			return nil, 404, fmt.Errorf("hitl approval %q already resolved", approvalID)
+		}
+		committed = true
+		d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
+		return &hitlDecisionResult{
+			ApprovalID:        approvalID,
+			Decision:          decision,
+			EffectiveDecision: decision,
+			EffectiveMaxCalls: 1,
+			LeaseCreated:      false,
+			HasRemainingCalls: decision == "approve_lease",
+		}, 200, nil
+	}
+
+	scopeMap := parsedScope
+	if len(scopeMap) == 0 {
+		if len(card.SuggestedLeaseScope) > 0 {
+			scopeMap = cloneScopeMap(card.SuggestedLeaseScope)
+		} else if len(card.NormalizedArgs.ResolvedPaths) > 0 {
+			scopeMap = cloneScopeMap(card.NormalizedArgs.ResolvedPaths)
+		} else {
+			scopeMap = map[string][]string{}
+		}
+	}
+
+	if err := d.validateLeaseScope(card, scopeMap); err != nil {
+		return nil, 403, err
+	}
+
+	scopeDescJSON, argScopeHash, err := policy.CanonicalScopeDescriptor(scopeMap)
+	if err != nil {
+		return nil, 400, err
+	}
+
+	st := d.getStore()
+	if st == nil {
+		return nil, 500, errors.New("lease store unavailable")
+	}
+
+	nowMs := time.Now().UnixMilli()
+	expiresAt := nowMs + int64(ttlSec)*1000
+	createdLease, err := st.CreateScopedLease(ctx, store.ScopedLease{
+		SessionID:         card.SessionID,
+		ServerID:          card.ServerID,
+		ToolName:          card.ToolName,
+		ArgScopeHash:      argScopeHash,
+		ScopeDescJSON:     scopeDescJSON,
+		TaintEpochAtIssue: card.TaintEpoch,
+		RemainingCalls:    maxCalls - 1,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         nowMs,
+	})
+	if err != nil {
+		return nil, 500, fmt.Errorf("create scoped lease: %w", err)
+	}
+
+	res := hitlWaitResult{
+		Approved:          true,
+		Decision:          "approve_lease",
+		EffectiveMaxCalls: maxCalls,
+		LeaseID:           createdLease.LeaseID,
+		RemainingCalls:    createdLease.RemainingCalls,
+	}
+	if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
+		_, _ = st.RevokeSessionLeases(ctx, card.SessionID)
+		return nil, 404, fmt.Errorf("hitl approval %q already resolved", approvalID)
+	}
+	committed = true
+	d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
+
+	return &hitlDecisionResult{
+		ApprovalID:        approvalID,
+		Decision:          "approve_lease",
+		EffectiveDecision: "approve_lease",
+		EffectiveMaxCalls: maxCalls,
+		LeaseCreated:      true,
+		LeaseID:           createdLease.LeaseID,
+		RemainingCalls:    createdLease.RemainingCalls,
+		HasRemainingCalls: true,
+		ExpiresAt:         createdLease.ExpiresAt,
+	}, 200, nil
 }
 
 // ExecDockerSandbox executes a command inside a hardened ephemeral Layer 3 Docker container.
@@ -748,9 +989,9 @@ func (d *Daemon) ExecDockerSandbox(ctx context.Context, sessionID, serverID stri
 
 	var wsRoots []string
 	var dockerOpts config.DockerOptionsConfig
-	if d.cfg != nil {
-		wsRoots = d.cfg.Security.AllowedWorkspaceRoots
-		srvCfg, ok := d.cfg.Servers[serverID]
+	if cfg := d.getConfig(); cfg != nil {
+		wsRoots = cfg.Security.AllowedWorkspaceRoots
+		srvCfg, ok := cfg.Servers[serverID]
 		if !ok || srvCfg.Sandbox.Mode != "docker" {
 			return nil, &protocol.ProtocolError{
 				Code:    protocol.ErrPolicyDenied,
@@ -947,8 +1188,10 @@ func (d *Daemon) SetSessionTaint(ctx context.Context, sessionID string, addFlags
 
 	nowMs := time.Now().UnixMilli()
 	ttlSec := 0
-	if !clear && d.cfg != nil && d.cfg.Security.TaintPolicy.TTLSec > 0 {
-		ttlSec = d.cfg.Security.TaintPolicy.TTLSec
+	if !clear {
+		if cfg := d.getConfig(); cfg != nil && cfg.Security.TaintPolicy.TTLSec > 0 {
+			ttlSec = cfg.Security.TaintPolicy.TTLSec
+		}
 	}
 
 	stStore := d.getStore()
@@ -1046,10 +1289,11 @@ func (d *Daemon) broadcastTaintUpdated(ts ipc.TaintState) {
 }
 
 func (d *Daemon) findAllowToolConfig(serverID, toolName string) (config.AllowToolConfig, bool) {
-	if d == nil || d.cfg == nil {
+	cfg := d.getConfig()
+	if cfg == nil {
 		return config.AllowToolConfig{}, false
 	}
-	srv, ok := d.cfg.Servers[serverID]
+	srv, ok := cfg.Servers[serverID]
 	if !ok {
 		return config.AllowToolConfig{}, false
 	}
@@ -1071,8 +1315,8 @@ func (d *Daemon) validateLeaseScope(card ipc.HITLCard, scope map[string][]string
 	}
 
 	var allowedRoots []string
-	if d.cfg != nil {
-		allowedRoots = d.cfg.Security.AllowedWorkspaceRoots
+	if cfg := d.getConfig(); cfg != nil {
+		allowedRoots = cfg.Security.AllowedWorkspaceRoots
 	}
 	if len(allowedRoots) == 0 {
 		return errors.New("allowed_workspace_roots is empty; scoped lease path validation failed closed")

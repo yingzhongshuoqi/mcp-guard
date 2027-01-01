@@ -871,3 +871,82 @@ func TestDaemonENG03_WebhookAlertsAndOtelHeadersDelivery(t *testing.T) {
 		t.Fatalf("unexpected webhook metrics: %+v", snap)
 	}
 }
+
+func TestDaemonM2C_WebhookHITLRequiredAlert(t *testing.T) {
+	const hookHMACKey = "wc-hitl-hmac-" + "key-99"
+	var (
+		mu     sync.Mutex
+		alerts []observability.SecurityAlert
+	)
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mac := hmac.New(sha256.New, []byte(hookHMACKey))
+		_, _ = mac.Write(body)
+		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if r.Header.Get("X-WardCage-Signature-256") != wantSig {
+			http.Error(w, "bad sig", http.StatusUnauthorized)
+			return
+		}
+		var a observability.SecurityAlert
+		if err := json.Unmarshal(body, &a); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		alerts = append(alerts, a)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookSrv.Close()
+
+	t.Setenv("CI", "1")
+	t.Setenv("WARDCAGE_TEST_HITL_HMAC", hookHMACKey)
+
+	cfg := config.DefaultConfig()
+	cfg.Daemon.Listen = "127.0.0.1:0"
+	cfg.Observability.WebhookAlerts = config.WebhookAlertsConfig{
+		Enabled:      true,
+		Endpoint:     hookSrv.URL + "/alerts",
+		AllowPrivate: true,
+		Events:       []string{observability.AlertEventHITLRequired},
+		Secret:       "env:WARDCAGE_TEST_HITL_HMAC",
+	}
+
+	d, err := New(Options{
+		Config:           cfg,
+		StateDir:         t.TempDir(),
+		NoSubWaitTimeout: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	resp, err := d.RequestHITL(ctx, ipc.HITLCard{
+		ApprovalID:  "hitl_webhook_1",
+		SessionID:   "sess-wh",
+		ServerID:    "fs",
+		ToolName:    "delete_file",
+		RiskLevel:   "critical",
+		TaintReason: "external_source",
+	}, 5)
+	if err != nil || resp.Decision != "no_subscriber" {
+		_ = d.Close()
+		t.Fatalf("RequestHITL: resp=%+v err=%v", resp, err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(alerts) != 1 {
+		t.Fatalf("expected 1 HITL_REQUIRED webhook alert, got %d (%+v)", len(alerts), alerts)
+	}
+	if alerts[0].EventType != observability.AlertEventHITLRequired || alerts[0].ToolName != "delete_file" || alerts[0].Reason != "external_source" {
+		t.Fatalf("unexpected HITL_REQUIRED alert: %+v", alerts[0])
+	}
+}

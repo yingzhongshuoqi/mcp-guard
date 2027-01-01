@@ -222,6 +222,9 @@ func (a *storePinAdapter) Trust(ctx context.Context, serverID, toolName string, 
 	if err != nil {
 		return 0, mapStoreError(err)
 	}
+	if updated > 0 && a.daemon != nil {
+		a.daemon.NotifyPinTrusted(serverID, toolName)
+	}
 	return updated, nil
 }
 

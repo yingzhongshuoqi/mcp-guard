@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/yingzhongshuoqi/wardcage/internal/dockersandbox"
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/observability"
+	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 	"github.com/yingzhongshuoqi/wardcage/internal/sandbox"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
@@ -40,6 +42,7 @@ const (
 	autoOpenUIDebounce      = 5 * time.Minute
 	defaultDaemonVersion    = "0.5.0"
 	envDaemonIdleTimeout    = "WARDCAGE_DAEMON_IDLE_TIMEOUT"
+	envHITLWait             = "WARDCAGE_HITL_WAIT"
 	adaptivePortStart       = 8788
 	adaptivePortEnd         = 8807
 	maxIPCRequestBytes      = 1024 * 1024
@@ -49,6 +52,8 @@ const (
 // Options configures the WardCage daemon control plane and HTTP server.
 type Options struct {
 	Config           *config.Config
+	ConfigPath       string
+	OnConfigReload   func(*config.Config) error
 	StateDir         string
 	ListenAddr       string
 	StrictPort       bool
@@ -68,6 +73,10 @@ type Options struct {
 // Daemon hosts the cross-platform IPC control plane and anti-CSRF HTTP server.
 type Daemon struct {
 	cfg               *config.Config
+	cfgMu             sync.RWMutex
+	configPath        string
+	onConfigReload    func(*config.Config) error
+	reloadMu          sync.Mutex
 	stateDir          string
 	listenAddr        string
 	strictPort        bool
@@ -77,7 +86,9 @@ type Daemon struct {
 	idleTimeout       time.Duration
 	noSubWaitTimeout  time.Duration
 	noSubWaitExplicit bool
+	noSubWaitFromOpts bool
 	autoOpenUIOnHITL  *bool
+	autoOpenFromOpts  bool
 	openUICallback    func(launchURL string)
 	version           string
 
@@ -209,6 +220,8 @@ func New(opts Options) (*Daemon, error) {
 
 	d := &Daemon{
 		cfg:               cfg,
+		configPath:        strings.TrimSpace(opts.ConfigPath),
+		onConfigReload:    opts.OnConfigReload,
 		stateDir:          stateDir,
 		listenAddr:        listenAddr,
 		strictPort:        opts.StrictPort,
@@ -218,7 +231,9 @@ func New(opts Options) (*Daemon, error) {
 		idleTimeout:       idleTimeout,
 		noSubWaitTimeout:  noSubWaitTimeout,
 		noSubWaitExplicit: noSubWaitExplicit,
+		noSubWaitFromOpts: opts.NoSubWaitTimeout > 0,
 		autoOpenUIOnHITL:  autoOpenUI,
+		autoOpenFromOpts:  opts.AutoOpenUIOnHITL != nil,
 		openUICallback:    opts.OpenUICallback,
 		version:           ver,
 		token:             token,
@@ -433,6 +448,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	} else {
 		allowedOrigins["http://127.0.0.1:"+port] = struct{}{}
 		allowedOrigins["http://localhost:"+port] = struct{}{}
+		allowedOrigins["http://[::1]:"+port] = struct{}{}
 	}
 
 	var tokenFilePath string
@@ -509,6 +525,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 	go d.serveIPC(ipcLn)
 	go d.serveHTTP(srv, httpLn)
 	go d.monitorTaintAndLeaseTTL()
+	if runtime.GOOS != "windows" && d.configPath != "" {
+		d.wg.Add(1)
+		go d.monitorSignals()
+	}
 	if d.idleTimeout > 0 {
 		d.wg.Add(1)
 		go d.monitorIdle(d.idleTimeout)
@@ -637,6 +657,329 @@ func (d *Daemon) PinStore() scanner.PinStore {
 	return &storePinAdapter{daemon: d}
 }
 
+func (d *Daemon) getConfig() *config.Config {
+	if d == nil {
+		return nil
+	}
+	d.cfgMu.RLock()
+	cfg := d.cfg
+	d.cfgMu.RUnlock()
+	return cfg
+}
+
+// ReloadConfig 重新加载配置文件并预编译策略与观测组件，全部成功后原子切换 Daemon 状态并广播配置重载事件。
+func (d *Daemon) ReloadConfig(ctx context.Context) error {
+	if d == nil {
+		return errors.New("daemon: nil daemon")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	d.reloadMu.Lock()
+	defer d.reloadMu.Unlock()
+
+	d.mu.Lock()
+	closed := d.closed
+	started := d.started
+	port := d.httpPort
+	d.mu.Unlock()
+	if closed {
+		return errors.New("daemon already closed")
+	}
+
+	cfgPath := strings.TrimSpace(d.configPath)
+	if cfgPath == "" {
+		return errors.New("daemon: config_path is not configured")
+	}
+
+	newCfg, err := config.Load(cfgPath)
+	if err != nil {
+		return fmt.Errorf("load config %q: %w", cfgPath, err)
+	}
+	if _, err := policy.NewEngine(newCfg); err != nil {
+		return fmt.Errorf("validate policy engine: %w", err)
+	}
+	for _, origin := range newCfg.Daemon.AllowedOrigins {
+		if err := config.ValidateOriginEntry(origin); err != nil {
+			return fmt.Errorf("invalid allowed_origins entry %q: %w", origin, err)
+		}
+	}
+
+	mcpAuthToken, err := config.ResolveConfigEnvValue(newCfg.Daemon.MCPAuthToken)
+	if err != nil {
+		return fmt.Errorf("resolve daemon.mcp_auth_token: %w", err)
+	}
+	otelHeaders, err := config.ResolveConfigHeaders("observability.otel_headers", newCfg.Observability.OtelHeaders)
+	if err != nil {
+		return fmt.Errorf("resolve observability.otel_headers: %w", err)
+	}
+	webhookHeaders, err := config.ResolveConfigHeaders("observability.webhook_alerts.headers", newCfg.Observability.WebhookAlerts.Headers)
+	if err != nil {
+		return fmt.Errorf("resolve observability.webhook_alerts.headers: %w", err)
+	}
+	webhookSecret, err := config.ResolveConfigEnvValue(newCfg.Observability.WebhookAlerts.Secret)
+	if err != nil {
+		return fmt.Errorf("resolve observability.webhook_alerts.secret: %w", err)
+	}
+
+	oldCfg := d.getConfig()
+	var (
+		newOtelExporter    *observability.OTLPExporter
+		newAlertDispatcher *observability.AlertDispatcher
+	)
+	cleanupPending := func() {
+		if newAlertDispatcher != nil {
+			cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			_ = newAlertDispatcher.Close(cctx)
+			ccancel()
+		}
+		if newOtelExporter != nil {
+			cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+			_ = newOtelExporter.Close(cctx)
+			ccancel()
+		}
+	}
+
+	if started {
+		if oldCfg == nil || otelConfigChanged(oldCfg.Observability, newCfg.Observability) {
+			var otelTLS *observability.OTLPTLSConfig
+			if hasConfigTLS(newCfg.Observability.OtelTLS) {
+				otelTLS = toObservabilityTLSConfig(newCfg.Observability.OtelTLS)
+			}
+			newOtelExporter, err = observability.NewOTLPExporterWithError(observability.OTLPOptions{
+				Endpoint:        newCfg.Observability.OtelEndpoint,
+				RingBufferBytes: newCfg.Observability.OtelRingBufferBytes,
+				Metrics:         d.metrics,
+				Headers:         otelHeaders,
+				TLS:             otelTLS,
+			})
+			if err != nil {
+				return fmt.Errorf("init otlp exporter: %w", err)
+			}
+		}
+
+		if oldCfg == nil || webhookConfigChanged(oldCfg.Observability.WebhookAlerts, newCfg.Observability.WebhookAlerts) {
+			var webhookTLS *observability.OTLPTLSConfig
+			if hasConfigTLS(newCfg.Observability.WebhookAlerts.TLS) {
+				webhookTLS = toObservabilityTLSConfig(newCfg.Observability.WebhookAlerts.TLS)
+			}
+			newAlertDispatcher, err = observability.NewAlertDispatcher(observability.AlertDispatcherOptions{
+				Enabled:      newCfg.Observability.WebhookAlerts.Enabled,
+				Endpoint:     newCfg.Observability.WebhookAlerts.Endpoint,
+				Events:       newCfg.Observability.WebhookAlerts.Events,
+				Headers:      webhookHeaders,
+				Secret:       webhookSecret,
+				Timeout:      time.Duration(newCfg.Observability.WebhookAlerts.TimeoutMs) * time.Millisecond,
+				AllowPrivate: newCfg.Observability.WebhookAlerts.AllowPrivate,
+				TLS:          webhookTLS,
+				Metrics:      d.metrics,
+			})
+			if err != nil {
+				cleanupPending()
+				return fmt.Errorf("init webhook alert dispatcher: %w", err)
+			}
+		}
+	}
+
+	if d.onConfigReload != nil {
+		if err := d.onConfigReload(newCfg); err != nil {
+			cleanupPending()
+			return fmt.Errorf("on_config_reload callback: %w", err)
+		}
+	}
+
+	newAllowedOrigins := make(map[string]struct{})
+	if len(newCfg.Daemon.AllowedOrigins) > 0 {
+		for _, origin := range newCfg.Daemon.AllowedOrigins {
+			newAllowedOrigins[origin] = struct{}{}
+		}
+	} else if port != "" {
+		newAllowedOrigins["http://127.0.0.1:"+port] = struct{}{}
+		newAllowedOrigins["http://localhost:"+port] = struct{}{}
+		newAllowedOrigins["http://[::1]:"+port] = struct{}{}
+	}
+
+	var (
+		oldOtelExporter    *observability.OTLPExporter
+		oldAlertDispatcher *observability.AlertDispatcher
+	)
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		cleanupPending()
+		return errors.New("daemon already closed")
+	}
+	d.cfgMu.Lock()
+	d.cfg = newCfg
+	if len(newAllowedOrigins) > 0 {
+		d.allowedOrigins = newAllowedOrigins
+	}
+	if !d.noSubWaitFromOpts {
+		if newCfg.Daemon.HitlNoSubFailFastMs > 0 {
+			d.noSubWaitTimeout = time.Duration(newCfg.Daemon.HitlNoSubFailFastMs) * time.Millisecond
+			d.noSubWaitExplicit = true
+		} else {
+			d.noSubWaitTimeout = defaultNoSubWaitTimeout
+			d.noSubWaitExplicit = false
+		}
+	}
+	if !d.autoOpenFromOpts {
+		if newCfg.Daemon.AutoOpenUIOnHITL != nil {
+			v := *newCfg.Daemon.AutoOpenUIOnHITL
+			d.autoOpenUIOnHITL = &v
+		} else {
+			d.autoOpenUIOnHITL = nil
+		}
+	}
+	d.cfgMu.Unlock()
+
+	d.mcpAuthToken = mcpAuthToken
+	if newOtelExporter != nil {
+		oldOtelExporter = d.otelExporter
+		d.otelExporter = newOtelExporter
+	}
+	if newAlertDispatcher != nil {
+		oldAlertDispatcher = d.alertDispatcher
+		d.alertDispatcher = newAlertDispatcher
+	}
+	d.mu.Unlock()
+
+	if oldAlertDispatcher != nil {
+		cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+		_ = oldAlertDispatcher.Close(cctx)
+		ccancel()
+	}
+	if oldOtelExporter != nil {
+		cctx, ccancel := context.WithTimeout(context.Background(), d.shutdownTimeout)
+		_ = oldOtelExporter.Close(cctx)
+		ccancel()
+	}
+
+	d.broadcastEvent(ipc.Event{
+		Type:  ipc.EventTypeEvent,
+		Event: ipc.EventConfigReloaded,
+	})
+	d.touchActivity()
+	return nil
+}
+
+func otelConfigChanged(a, b config.ObservabilityConfig) bool {
+	if a.OtelEndpoint != b.OtelEndpoint || a.OtelRingBufferBytes != b.OtelRingBufferBytes || a.OtelTLS != b.OtelTLS {
+		return true
+	}
+	if len(a.OtelHeaders) != len(b.OtelHeaders) {
+		return true
+	}
+	for k, v := range a.OtelHeaders {
+		if bv, ok := b.OtelHeaders[k]; !ok || bv != v {
+			return true
+		}
+	}
+	return false
+}
+
+func webhookConfigChanged(a, b config.WebhookAlertsConfig) bool {
+	if a.Enabled != b.Enabled ||
+		a.Endpoint != b.Endpoint ||
+		a.Secret != b.Secret ||
+		a.TimeoutMs != b.TimeoutMs ||
+		a.AllowPrivate != b.AllowPrivate ||
+		a.TLS != b.TLS {
+		return true
+	}
+	if len(a.Events) != len(b.Events) {
+		return true
+	}
+	for i := range a.Events {
+		if a.Events[i] != b.Events[i] {
+			return true
+		}
+	}
+	if len(a.Headers) != len(b.Headers) {
+		return true
+	}
+	for k, v := range a.Headers {
+		if bv, ok := b.Headers[k]; !ok || bv != v {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) monitorSignals() {
+	defer d.wg.Done()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+
+	for {
+		select {
+		case <-d.shutdownCh:
+			return
+		case <-sigCh:
+			if strings.TrimSpace(d.configPath) == "" {
+				continue
+			}
+			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := d.ReloadConfig(rctx); err != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "[wardcage] SIGHUP reload failed: %v\n", err)
+			}
+			cancel()
+		}
+	}
+}
+
+// NotifyPinTrusted 向所有已订阅 IPC 的代理广播工具签名信任晋升事件。
+func (d *Daemon) NotifyPinTrusted(serverID, toolName string) {
+	if d == nil {
+		return
+	}
+	d.broadcastEvent(ipc.Event{
+		Type:     ipc.EventTypeEvent,
+		Event:    ipc.EventPinTrusted,
+		ServerID: serverID,
+		ToolName: toolName,
+	})
+}
+
+func (d *Daemon) broadcastEvent(ev ipc.Event) {
+	d.mu.Lock()
+	if d.closed || len(d.subs) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	subs := make([]ipc.Conn, 0, len(d.subs))
+	for sub := range d.subs {
+		subs = append(subs, sub)
+	}
+	d.mu.Unlock()
+
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	payload = append(payload, '\n')
+
+	var wg sync.WaitGroup
+	for _, sub := range subs {
+		wg.Add(1)
+		go func(c ipc.Conn) {
+			defer wg.Done()
+			_ = c.SetWriteDeadline(time.Now().Add(subWriteTimeout))
+			_ = writeIPCBytes(c, payload)
+			_ = c.SetWriteDeadline(time.Time{})
+		}(sub)
+	}
+	wg.Wait()
+}
+
 func (d *Daemon) getStore() *store.Store {
 	if d == nil {
 		return nil
@@ -760,6 +1103,8 @@ func (d *Daemon) RecordAudit(ctx context.Context, rec ipc.AuditRecord, forceSync
 		RiskLevel:    rec.RiskLevel,
 		TaintFlags:   rec.TaintFlags,
 		LatencyUs:    rec.LatencyUs,
+		ReasonCode:   rec.ReasonCode,
+		Detail:       rec.Detail,
 	}
 
 	mode := "async"
@@ -855,26 +1200,50 @@ func (d *Daemon) HTTPAddr() string {
 	return ln.Addr().String()
 }
 
-// BaseURL returns the base HTTP URL for the daemon control plane (e.g. http://127.0.0.1:8787).
-func (d *Daemon) BaseURL() string {
+func (d *Daemon) httpURLAuthority() string {
 	d.mu.Lock()
+	ln := d.httpLn
 	port := d.httpPort
 	d.mu.Unlock()
 	if port == "" {
 		return ""
 	}
-	return "http://127.0.0.1:" + port
+	host := "127.0.0.1"
+	if ln != nil {
+		if h, p, err := net.SplitHostPort(ln.Addr().String()); err == nil {
+			if p != "" {
+				port = p
+			}
+			if ip := net.ParseIP(h); ip != nil && ip.To4() == nil {
+				if ip.IsUnspecified() {
+					host = "::1"
+				} else {
+					host = h
+				}
+			} else if strings.Contains(h, ":") {
+				host = h
+			}
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// BaseURL returns the base HTTP URL for the daemon control plane (e.g. http://127.0.0.1:8787).
+func (d *Daemon) BaseURL() string {
+	authority := d.httpURLAuthority()
+	if authority == "" {
+		return ""
+	}
+	return "http://" + authority
 }
 
 // LaunchURL returns the localhost UI URL carrying the in-memory control token in the URL fragment.
 func (d *Daemon) LaunchURL() string {
-	d.mu.Lock()
-	port := d.httpPort
-	d.mu.Unlock()
-	if port == "" {
+	authority := d.httpURLAuthority()
+	if authority == "" {
 		return ""
 	}
-	return fmt.Sprintf("http://127.0.0.1:%s/#token=%s", port, d.token)
+	return fmt.Sprintf("http://%s/#token=%s", authority, d.token)
 }
 
 // TriggerKill atomically activates the global kill switch, broadcasts an IPC kill event
@@ -1340,6 +1709,9 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				})
 				continue
 			}
+			if updated > 0 {
+				d.NotifyPinTrusted(req.ServerID, req.ToolName)
+			}
 			_ = writeIPCJSON(conn, ipc.Response{
 				ID:           req.ID,
 				OK:           true,
@@ -1630,6 +2002,119 @@ func (d *Daemon) handleIPCConn(conn ipc.Conn) {
 				Observations: toIPCObservationRecords(obsList),
 			})
 
+		case ipc.OpReloadConfig:
+			if err := d.ReloadConfig(context.Background()); err != nil {
+				code := ipc.CodeInvalidRequest
+				if strings.Contains(err.Error(), "already closed") {
+					code = ipc.CodeInternalError
+				}
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  code,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:       req.ID,
+				OK:       true,
+				Reloaded: true,
+			})
+
+		case ipc.OpListPendingHITL:
+			pending := d.hitl.PendingCards()
+			if pending == nil {
+				pending = []ipc.HITLCard{}
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:          req.ID,
+				OK:          true,
+				PendingHITL: pending,
+			})
+
+		case ipc.OpResolveHITL:
+			res, httpStatus, err := d.resolveHITL(context.Background(), req.ApprovalID, req.Decision, req.MaxCalls, req.TTLSec, nil)
+			if err != nil {
+				code := ipc.CodeInternalError
+				switch httpStatus {
+				case http.StatusBadRequest:
+					code = ipc.CodeInvalidRequest
+				case http.StatusNotFound:
+					code = ipc.CodeNotFound
+				case http.StatusForbidden:
+					code = ipc.CodePermissionDenied
+				}
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  code,
+					Error: err.Error(),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:                req.ID,
+				OK:                true,
+				Approved:          res.EffectiveDecision != "deny",
+				Decision:          res.EffectiveDecision,
+				ApprovalID:        res.ApprovalID,
+				EffectiveMaxCalls: res.EffectiveMaxCalls,
+				LeaseID:           res.LeaseID,
+				RemainingCalls:    res.RemainingCalls,
+			})
+
+		case ipc.OpListTaintedSessions:
+			tainted := d.taint.ListTainted(time.Now().UnixMilli())
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:              req.ID,
+				OK:              true,
+				TaintedSessions: tainted,
+			})
+
+		case ipc.OpQueryAudit:
+			st := d.getStore()
+			if st == nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeAuditUnavailable,
+					Error: "audit store unavailable",
+				})
+				continue
+			}
+			var filter store.AuditQueryFilter
+			if req.AuditFilter != nil {
+				filter = store.AuditQueryFilter{
+					Limit:     req.AuditFilter.Limit,
+					Offset:    req.AuditFilter.Offset,
+					AfterSeq:  req.AuditFilter.AfterSeq,
+					ServerID:  req.AuditFilter.ServerID,
+					SessionID: req.AuditFilter.SessionID,
+					Decision:  req.AuditFilter.Decision,
+					RiskLevel: req.AuditFilter.RiskLevel,
+					SinceUTC:  req.AuditFilter.SinceUTC,
+					UntilUTC:  req.AuditFilter.UntilUTC,
+				}
+			}
+			res, err := store.QueryAudit(context.Background(), st, filter)
+			if err != nil {
+				_ = writeIPCJSON(conn, ipc.Response{
+					ID:    req.ID,
+					OK:    false,
+					Code:  ipc.CodeInternalError,
+					Error: fmt.Sprintf("query audit: %v", err),
+				})
+				continue
+			}
+			_ = writeIPCJSON(conn, ipc.Response{
+				ID:           req.ID,
+				OK:           true,
+				AuditRecords: toIPCAuditRecords(res.Records),
+				AuditTotal:   res.Total,
+				AuditHasMore: res.HasMore,
+			})
+
 		default:
 			_ = writeIPCJSON(conn, ipc.Response{
 				ID:    req.ID,
@@ -1683,6 +2168,30 @@ func toIPCPinRecords(pins []store.ToolPin) []ipc.PinRecord {
 			UpdatedAt:          p.UpdatedAt,
 			Drifted:            p.Drifted || p.Status == store.PinStatusDriftBlocked,
 			AutoRefreshed:      p.AutoRefreshed,
+		}
+	}
+	return out
+}
+
+func toIPCAuditRecords(recs []store.AuditRecord) []ipc.AuditRecord {
+	out := make([]ipc.AuditRecord, len(recs))
+	for i, r := range recs {
+		out[i] = ipc.AuditRecord{
+			Seq:          r.Seq,
+			TimestampUTC: r.TimestampUTC,
+			TraceID:      r.TraceID,
+			SpanID:       r.SpanID,
+			SessionID:    r.SessionID,
+			ServerID:     r.ServerID,
+			ToolName:     r.ToolName,
+			ArgsSHA256:   r.ArgsSHA256,
+			Decision:     r.Decision,
+			ErrorCode:    r.ErrorCode,
+			RiskLevel:    r.RiskLevel,
+			TaintFlags:   r.TaintFlags,
+			LatencyUs:    r.LatencyUs,
+			ReasonCode:   r.ReasonCode,
+			Detail:       r.Detail,
 		}
 	}
 	return out
@@ -1760,8 +2269,8 @@ func (d *Daemon) IdleTimeout() time.Duration {
 func (d *Daemon) monitorTaintAndLeaseTTL() {
 	defer d.wg.Done()
 	tick := 5 * time.Second
-	if d.cfg != nil && d.cfg.Security.TaintPolicy.TTLSec > 0 {
-		candidate := time.Duration(d.cfg.Security.TaintPolicy.TTLSec) * time.Second / 2
+	if cfg := d.getConfig(); cfg != nil && cfg.Security.TaintPolicy.TTLSec > 0 {
+		candidate := time.Duration(cfg.Security.TaintPolicy.TTLSec) * time.Second / 2
 		if candidate < 50*time.Millisecond {
 			candidate = 50 * time.Millisecond
 		}
@@ -1826,7 +2335,11 @@ func (d *Daemon) dispatchAuditAlert(rec ipc.AuditRecord) {
 }
 
 func (d *Daemon) maybeRotateAudit(ctx context.Context) {
-	if d == nil || d.cfg == nil || d.cfg.Observability.AuditRotateMaxRows <= 0 {
+	if d == nil {
+		return
+	}
+	cfg := d.getConfig()
+	if cfg == nil || cfg.Observability.AuditRotateMaxRows <= 0 {
 		return
 	}
 	st := d.getStore()
@@ -1839,10 +2352,10 @@ func (d *Daemon) maybeRotateAudit(ctx context.Context) {
 		Limit:           1,
 		IncludeSegments: &includeSegs,
 	})
-	if err != nil || res.Total < int64(d.cfg.Observability.AuditRotateMaxRows) {
+	if err != nil || res.Total < int64(cfg.Observability.AuditRotateMaxRows) {
 		return
 	}
-	keepRows := d.cfg.Observability.AuditRotateMaxRows / 10
+	keepRows := cfg.Observability.AuditRotateMaxRows / 10
 	if keepRows > 100 {
 		keepRows = 100
 	}
@@ -1958,7 +2471,10 @@ func (d *Daemon) shouldAutoOpenUIOnHITL() bool {
 	if d == nil {
 		return false
 	}
-	if d.autoOpenUIOnHITL != nil && !*d.autoOpenUIOnHITL {
+	d.cfgMu.RLock()
+	autoOpen := d.autoOpenUIOnHITL
+	d.cfgMu.RUnlock()
+	if autoOpen != nil && !*autoOpen {
 		return false
 	}
 	if strings.TrimSpace(os.Getenv("CI")) != "" {
@@ -2001,10 +2517,44 @@ func (d *Daemon) tryAutoOpenUI() bool {
 	return true
 }
 
+func parsePositiveDurationEnv(raw string) (time.Duration, bool) {
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d > 0 {
+			return d, true
+		}
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs > 0 {
+			return time.Duration(secs) * time.Second, true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
 func (d *Daemon) effectiveNoSubWaitTimeout(timeoutSec int) time.Duration {
 	opened := d.tryAutoOpenUI()
-	if d.noSubWaitExplicit {
+	if d.noSubWaitFromOpts {
 		return d.noSubWaitTimeout
+	}
+
+	isCI := strings.TrimSpace(os.Getenv("CI")) != ""
+	if !isCI {
+		if rawWait := strings.TrimSpace(os.Getenv(envHITLWait)); rawWait != "" {
+			if waitDur, ok := parsePositiveDurationEnv(rawWait); ok {
+				return waitDur
+			}
+		}
+	}
+
+	d.cfgMu.RLock()
+	explicit := d.noSubWaitExplicit
+	cfgWait := d.noSubWaitTimeout
+	d.cfgMu.RUnlock()
+
+	if explicit {
+		return cfgWait
 	}
 	if opened {
 		grace := 5 * time.Second
@@ -2015,7 +2565,10 @@ func (d *Daemon) effectiveNoSubWaitTimeout(timeoutSec int) time.Duration {
 		}
 		return grace
 	}
-	return d.noSubWaitTimeout
+	if !isCI && (strings.TrimSpace(os.Getenv("SSH_CONNECTION")) != "" || strings.TrimSpace(os.Getenv("SSH_TTY")) != "") {
+		return cfgWait
+	}
+	return cfgWait
 }
 
 func defaultOpenUIBrowser(launchURL string) {

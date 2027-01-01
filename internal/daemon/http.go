@@ -26,7 +26,6 @@ import (
 	"github.com/yingzhongshuoqi/wardcage/internal/ipc"
 	"github.com/yingzhongshuoqi/wardcage/internal/observability"
 	"github.com/yingzhongshuoqi/wardcage/internal/oobe"
-	"github.com/yingzhongshuoqi/wardcage/internal/policy"
 	"github.com/yingzhongshuoqi/wardcage/internal/protocol"
 	"github.com/yingzhongshuoqi/wardcage/internal/proxy"
 	"github.com/yingzhongshuoqi/wardcage/internal/scanner"
@@ -98,14 +97,16 @@ func (d *Daemon) isAllowedHost(hostHeader string) bool {
 	if port != d.httpPort {
 		return false
 	}
-	return host == "127.0.0.1" || strings.EqualFold(host, "localhost")
+	return host == "127.0.0.1" || strings.EqualFold(host, "localhost") || host == "::1"
 }
 
 func (d *Daemon) isAllowedOrigin(origin string) bool {
 	if origin == "" {
 		return false
 	}
+	d.cfgMu.RLock()
 	_, ok := d.allowedOrigins[origin]
+	d.cfgMu.RUnlock()
 	return ok
 }
 
@@ -229,9 +230,67 @@ func (d *Daemon) handleAPIv1(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/v1/top":
 		d.handleTop(w, r)
 
+	case r.URL.Path == "/api/v1/reload":
+		d.handleReload(w, r)
+
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxAPIRequestBodyBytes+1))
+	if err != nil {
+		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+			"error": "failed to read request body",
+		})
+		return
+	}
+	if len(rawBody) > maxAPIRequestBodyBytes {
+		writeJSONResponse(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error": "request body too large",
+		})
+		return
+	}
+	if trimmedBody := bytes.TrimSpace(rawBody); len(trimmedBody) > 0 {
+		var bodyObj struct{}
+		dec := json.NewDecoder(bytes.NewReader(trimmedBody))
+		dec.DisallowUnknownFields()
+		if trimmedBody[0] != '{' || dec.Decode(&bodyObj) != nil {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid json object body",
+			})
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			writeJSONResponse(w, http.StatusBadRequest, map[string]any{
+				"error": "invalid trailing data in json body",
+			})
+			return
+		}
+	}
+
+	if err := d.ReloadConfig(r.Context()); err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "already closed") {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSONResponse(w, status, map[string]any{
+			"error": err.Error(),
+		})
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"status":   "reloaded",
+		"reloaded": true,
+	})
 }
 
 func (d *Daemon) handleListPins(w http.ResponseWriter, r *http.Request) {
@@ -356,6 +415,9 @@ func (d *Daemon) handlePinAction(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		return
+	}
+	if updated > 0 {
+		d.NotifyPinTrusted(serverID, toolName)
 	}
 	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"status":    "trusted",
@@ -587,186 +649,32 @@ func (d *Daemon) handleHITLDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	card, pendingEntry, found := d.hitl.beginResolve(approvalID)
-	if !found {
-		writeJSONResponse(w, http.StatusNotFound, map[string]any{
-			"error": fmt.Sprintf("hitl approval %q not found or already resolved", approvalID),
-		})
-		return
-	}
-
-	// Ensure pendingEntry is released if we return early with 4xx/5xx.
-	committed := false
-	defer func() {
-		if !committed {
-			d.hitl.abortResolve(pendingEntry)
-		}
-	}()
-
-	if req.Decision == "deny" {
-		res := hitlWaitResult{
-			Approved:          false,
-			Decision:          "deny",
-			EffectiveMaxCalls: 0,
-		}
-		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
-			writeJSONResponse(w, http.StatusNotFound, map[string]any{
-				"error": fmt.Sprintf("hitl approval %q already resolved", approvalID),
-			})
-			return
-		}
-		committed = true
-		d.recordHITLAudit(card, store.DecisionHITLDeny, protocol.ErrHITLTimeoutOrRejected)
-		writeJSONResponse(w, http.StatusOK, map[string]any{
-			"approval_id":         approvalID,
-			"decision":            "deny",
-			"effective_decision":  "deny",
-			"effective_max_calls": 0,
-			"lease_created":       false,
-		})
-		return
-	}
-
-	// Tainted clamp: any tainted session forces single-use approval and creates zero leases.
-	liveTaint := d.taint.Get(card.SessionID)
-	isTainted := !card.AllowMultiCallLease || len(card.ActiveTaints) > 0 ||
-		liveTaint.TaintFlags != 0 || len(liveTaint.ActiveTaints) > 0 || liveTaint.TaintEpoch > card.TaintEpoch
-	if isTainted && (req.Decision == "approve_lease" || req.MaxCalls > 1) {
-		res := hitlWaitResult{
-			Approved:          true,
-			Decision:          "approve_once",
-			EffectiveMaxCalls: 1,
-		}
-		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
-			writeJSONResponse(w, http.StatusNotFound, map[string]any{
-				"error": fmt.Sprintf("hitl approval %q already resolved", approvalID),
-			})
-			return
-		}
-		committed = true
-		d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
-		writeJSONResponse(w, http.StatusOK, map[string]any{
-			"approval_id":           approvalID,
-			"decision":              "approve_once",
-			"effective_decision":    "approve_once",
-			"effective_max_calls":   1,
-			"lease_created":         false,
-			"clamped_to_single_use": true,
-		})
-		return
-	}
-
-	if req.Decision == "approve_once" || (req.Decision == "approve_lease" && req.MaxCalls == 1) {
-		effectiveDecision := req.Decision
-		res := hitlWaitResult{
-			Approved:          true,
-			Decision:          effectiveDecision,
-			EffectiveMaxCalls: 1,
-		}
-		if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
-			writeJSONResponse(w, http.StatusNotFound, map[string]any{
-				"error": fmt.Sprintf("hitl approval %q already resolved", approvalID),
-			})
-			return
-		}
-		committed = true
-		d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
-		respPayload := map[string]any{
-			"approval_id":         approvalID,
-			"decision":            effectiveDecision,
-			"effective_decision":  effectiveDecision,
-			"effective_max_calls": 1,
-			"lease_created":       false,
-		}
-		if req.Decision == "approve_lease" {
-			respPayload["remaining_calls"] = 0
-		}
-		writeJSONResponse(w, http.StatusOK, respPayload)
-		return
-	}
-
-	// Untainted approve_lease with max_calls > 1:
-	scopeMap := parsedScope
-	if len(scopeMap) == 0 {
-		if len(card.SuggestedLeaseScope) > 0 {
-			scopeMap = cloneScopeMap(card.SuggestedLeaseScope)
-		} else if len(card.NormalizedArgs.ResolvedPaths) > 0 {
-			scopeMap = cloneScopeMap(card.NormalizedArgs.ResolvedPaths)
-		} else {
-			scopeMap = map[string][]string{}
-		}
-	}
-
-	if err := d.validateLeaseScope(card, scopeMap); err != nil {
-		writeJSONResponse(w, http.StatusForbidden, map[string]any{
+	res, status, err := d.resolveHITL(r.Context(), approvalID, req.Decision, req.MaxCalls, req.TTLSec, parsedScope)
+	if err != nil {
+		writeJSONResponse(w, status, map[string]any{
 			"error": err.Error(),
 		})
 		return
 	}
 
-	scopeDescJSON, argScopeHash, err := policy.CanonicalScopeDescriptor(scopeMap)
-	if err != nil {
-		writeJSONResponse(w, http.StatusBadRequest, map[string]any{
-			"error": err.Error(),
-		})
-		return
+	respPayload := map[string]any{
+		"approval_id":         res.ApprovalID,
+		"decision":            res.Decision,
+		"effective_decision":  res.EffectiveDecision,
+		"effective_max_calls": res.EffectiveMaxCalls,
+		"lease_created":       res.LeaseCreated,
 	}
-
-	st := d.getStore()
-	if st == nil {
-		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
-			"error": "lease store unavailable",
-		})
-		return
+	if res.ClampedToSingleUse {
+		respPayload["clamped_to_single_use"] = true
 	}
-
-	nowMs := time.Now().UnixMilli()
-	expiresAt := nowMs + int64(req.TTLSec)*1000
-	createdLease, err := st.CreateScopedLease(r.Context(), store.ScopedLease{
-		SessionID:         card.SessionID,
-		ServerID:          card.ServerID,
-		ToolName:          card.ToolName,
-		ArgScopeHash:      argScopeHash,
-		ScopeDescJSON:     scopeDescJSON,
-		TaintEpochAtIssue: card.TaintEpoch,
-		RemainingCalls:    req.MaxCalls - 1,
-		ExpiresAt:         expiresAt,
-		CreatedAt:         nowMs,
-	})
-	if err != nil {
-		writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
-			"error": fmt.Sprintf("create scoped lease: %v", err),
-		})
-		return
+	if res.HasRemainingCalls {
+		respPayload["remaining_calls"] = res.RemainingCalls
 	}
-
-	res := hitlWaitResult{
-		Approved:          true,
-		Decision:          "approve_lease",
-		EffectiveMaxCalls: req.MaxCalls,
-		LeaseID:           createdLease.LeaseID,
-		RemainingCalls:    createdLease.RemainingCalls,
+	if res.LeaseCreated {
+		respPayload["lease_id"] = res.LeaseID
+		respPayload["expires_at"] = res.ExpiresAt
 	}
-	if !d.hitl.commitResolve(approvalID, pendingEntry, res) {
-		_, _ = st.RevokeSessionLeases(r.Context(), card.SessionID)
-		writeJSONResponse(w, http.StatusNotFound, map[string]any{
-			"error": fmt.Sprintf("hitl approval %q already resolved", approvalID),
-		})
-		return
-	}
-	committed = true
-	d.recordHITLAudit(card, store.DecisionHITLApprove, 0)
-
-	writeJSONResponse(w, http.StatusOK, map[string]any{
-		"approval_id":         approvalID,
-		"decision":            "approve_lease",
-		"effective_decision":  "approve_lease",
-		"effective_max_calls": req.MaxCalls,
-		"lease_created":       true,
-		"lease_id":            createdLease.LeaseID,
-		"remaining_calls":     createdLease.RemainingCalls,
-		"expires_at":          createdLease.ExpiresAt,
-	})
+	writeJSONResponse(w, http.StatusOK, respPayload)
 }
 
 func (d *Daemon) recordHITLAudit(card ipc.HITLCard, decision string, errCode int) {
@@ -1445,6 +1353,37 @@ func mergeStringSlicesUnique(a, b []string) []string {
 }
 
 func marshalConfigWithLeadingComments(origBytes []byte, cfg *config.Config) ([]byte, error) {
+	var yamlBuf bytes.Buffer
+	enc := yaml.NewEncoder(&yamlBuf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+
+	if len(bytes.TrimSpace(origBytes)) > 0 {
+		var origDoc, newDoc yaml.Node
+		if err := yaml.Unmarshal(origBytes, &origDoc); err == nil &&
+			origDoc.Kind == yaml.DocumentNode && len(origDoc.Content) > 0 &&
+			origDoc.Content[0].Kind == yaml.MappingNode {
+			if err := yaml.Unmarshal(yamlBuf.Bytes(), &newDoc); err == nil &&
+				newDoc.Kind == yaml.DocumentNode && len(newDoc.Content) > 0 &&
+				newDoc.Content[0].Kind == yaml.MappingNode {
+				mergeYAMLMappingNodes(origDoc.Content[0], newDoc.Content[0])
+				var astBuf bytes.Buffer
+				astEnc := yaml.NewEncoder(&astBuf)
+				astEnc.SetIndent(2)
+				if err := astEnc.Encode(&origDoc); err == nil {
+					if err := astEnc.Close(); err == nil {
+						return astBuf.Bytes(), nil
+					}
+				}
+			}
+		}
+	}
+
 	var header strings.Builder
 	for _, line := range strings.Split(strings.ReplaceAll(string(origBytes), "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -1456,16 +1395,6 @@ func marshalConfigWithLeadingComments(origBytes []byte, cfg *config.Config) ([]b
 		break
 	}
 
-	var yamlBuf bytes.Buffer
-	enc := yaml.NewEncoder(&yamlBuf)
-	enc.SetIndent(2)
-	if err := enc.Encode(cfg); err != nil {
-		return nil, err
-	}
-	if err := enc.Close(); err != nil {
-		return nil, err
-	}
-
 	if header.Len() == 0 {
 		return yamlBuf.Bytes(), nil
 	}
@@ -1474,6 +1403,164 @@ func marshalConfigWithLeadingComments(origBytes []byte, cfg *config.Config) ([]b
 	out.WriteString("\n\n")
 	out.Write(yamlBuf.Bytes())
 	return out.Bytes(), nil
+}
+
+// mergeYAMLMappingNodes 将 newMap 中的字段变更合并到 origMap，就地保留段间注释与行内注释。
+func mergeYAMLMappingNodes(origMap, newMap *yaml.Node) {
+	if origMap == nil || newMap == nil || origMap.Kind != yaml.MappingNode || newMap.Kind != yaml.MappingNode {
+		return
+	}
+	if len(newMap.Content) > 0 && origMap.Style&yaml.FlowStyle != 0 {
+		origMap.Style &^= yaml.FlowStyle
+	}
+	origIndex := make(map[string]int, len(origMap.Content)/2)
+	for i := 0; i+1 < len(origMap.Content); i += 2 {
+		origIndex[origMap.Content[i].Value] = i
+	}
+
+	for i := 0; i+1 < len(newMap.Content); i += 2 {
+		nk := newMap.Content[i]
+		nv := newMap.Content[i+1]
+		idx, ok := origIndex[nk.Value]
+		if !ok {
+			origIndex[nk.Value] = len(origMap.Content)
+			origMap.Content = append(origMap.Content, cloneYAMLNode(nk), cloneYAMLNode(nv))
+			continue
+		}
+		ov := origMap.Content[idx+1]
+		mergeYAMLValueNode(ov, nv)
+	}
+}
+
+func mergeYAMLValueNode(ov, nv *yaml.Node) {
+	if ov == nil || nv == nil {
+		return
+	}
+	switch {
+	case ov.Kind == yaml.MappingNode && nv.Kind == yaml.MappingNode:
+		mergeYAMLMappingNodes(ov, nv)
+	case ov.Kind == yaml.SequenceNode && nv.Kind == yaml.SequenceNode:
+		mergeYAMLSequenceNodes(ov, nv)
+	case ov.Kind == yaml.ScalarNode && nv.Kind == yaml.ScalarNode:
+		if ov.Tag != nv.Tag || ov.Value != nv.Value {
+			ov.Tag = nv.Tag
+			ov.Value = nv.Value
+			ov.Style = nv.Style
+		}
+	default:
+		head, line, foot := ov.HeadComment, ov.LineComment, ov.FootComment
+		*ov = *cloneYAMLNode(nv)
+		if ov.HeadComment == "" {
+			ov.HeadComment = head
+		}
+		if ov.LineComment == "" {
+			ov.LineComment = line
+		}
+		if ov.FootComment == "" {
+			ov.FootComment = foot
+		}
+	}
+}
+
+func mergeYAMLSequenceNodes(origSeq, newSeq *yaml.Node) {
+	if origSeq == nil || newSeq == nil {
+		return
+	}
+	if len(newSeq.Content) > 0 && origSeq.Style&yaml.FlowStyle != 0 {
+		origSeq.Style &^= yaml.FlowStyle
+	}
+
+	if idKey, ok := detectSequenceIdentityKey(newSeq); ok {
+		origByID := make(map[string]*yaml.Node, len(origSeq.Content))
+		for _, elem := range origSeq.Content {
+			if elem.Kind == yaml.MappingNode {
+				if idVal, hasID := mappingScalarValue(elem, idKey); hasID {
+					origByID[idVal] = elem
+				}
+			}
+		}
+		merged := make([]*yaml.Node, 0, len(newSeq.Content))
+		for _, ne := range newSeq.Content {
+			if idVal, hasID := mappingScalarValue(ne, idKey); hasID {
+				if oe, found := origByID[idVal]; found {
+					cloned := cloneYAMLNode(oe)
+					mergeYAMLMappingNodes(cloned, ne)
+					merged = append(merged, cloned)
+					continue
+				}
+			}
+			merged = append(merged, cloneYAMLNode(ne))
+		}
+		origSeq.Content = merged
+		return
+	}
+
+	origScalars := make(map[string]*yaml.Node, len(origSeq.Content))
+	for _, elem := range origSeq.Content {
+		if elem.Kind == yaml.ScalarNode {
+			origScalars[elem.Value] = elem
+		}
+	}
+	merged := make([]*yaml.Node, 0, len(newSeq.Content))
+	for _, ne := range newSeq.Content {
+		if ne.Kind == yaml.ScalarNode {
+			if oe, found := origScalars[ne.Value]; found {
+				merged = append(merged, cloneYAMLNode(oe))
+				continue
+			}
+		}
+		merged = append(merged, cloneYAMLNode(ne))
+	}
+	origSeq.Content = merged
+}
+
+func detectSequenceIdentityKey(seq *yaml.Node) (string, bool) {
+	if seq == nil || len(seq.Content) == 0 {
+		return "", false
+	}
+	for _, candidateKey := range []string{"name", "uri_prefix"} {
+		allMatch := true
+		for _, elem := range seq.Content {
+			if elem.Kind != yaml.MappingNode {
+				allMatch = false
+				break
+			}
+			if _, ok := mappingScalarValue(elem, candidateKey); !ok {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return candidateKey, true
+		}
+	}
+	return "", false
+}
+
+func mappingScalarValue(m *yaml.Node, key string) (string, bool) {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return "", false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key && m.Content[i+1].Kind == yaml.ScalarNode {
+			return m.Content[i+1].Value, true
+		}
+	}
+	return "", false
+}
+
+func cloneYAMLNode(n *yaml.Node) *yaml.Node {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	if len(n.Content) > 0 {
+		cp.Content = make([]*yaml.Node, len(n.Content))
+		for i, child := range n.Content {
+			cp.Content[i] = cloneYAMLNode(child)
+		}
+	}
+	return &cp
 }
 
 func (d *Daemon) handleAuditQuery(w http.ResponseWriter, r *http.Request) {
