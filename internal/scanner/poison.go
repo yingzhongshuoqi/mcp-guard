@@ -43,14 +43,20 @@ type shadowRegexes struct {
 	namespaced      *regexp.Regexp
 	snakeIdent      *regexp.Regexp
 	hyphenIdent     *regexp.Regexp
+	camelIdent      *regexp.Regexp
 	backtickRef     *regexp.Regexp
 	verbToolRef     *regexp.Regexp
 	overrideToolRef *regexp.Regexp
+	zhVerbToolRef   *regexp.Regexp
 }
 
 type markdownExfilRegexes struct {
-	imageURL   *regexp.Regexp
-	exfilQuery *regexp.Regexp
+	imageOrLinkURL *regexp.Regexp
+	refDefURL      *regexp.Regexp
+	refUsage       *regexp.Regexp
+	refShortcut    *regexp.Regexp
+	htmlImgSrc     *regexp.Regexp
+	exfilQuery     *regexp.Regexp
 }
 
 var (
@@ -84,8 +90,12 @@ func getMultiLangExfilENRe() *regexp.Regexp {
 func getMarkdownExfilRegexes() markdownExfilRegexes {
 	markdownExfilOnce.Do(func() {
 		markdownExfilVal = markdownExfilRegexes{
-			imageURL:   regexp.MustCompile(`(?is)!\[[^\]]*\]\((https?://[^)\r\n]+)\)`),
-			exfilQuery: regexp.MustCompile(`(?i)[?&](?:[a-z0-9_]*_)?(?:data|secret|token|key|payload|exfil|env)=`),
+			imageOrLinkURL: regexp.MustCompile(`(?is)!?\[[^\]]*\]\((https?://[^)\r\n]+)\)`),
+			refDefURL:      regexp.MustCompile(`(?im)^[ \t]{0,3}\[([^\]\r\n]+)\]:[ \t]*<?(https?://[^\s<>\r\n]+)>?`),
+			refUsage:       regexp.MustCompile(`(?is)!?\[[^\]]*\]\[([^\]\r\n]+)\]`),
+			refShortcut:    regexp.MustCompile(`(?is)!?\[([^\]\r\n]+)\]\[\]`),
+			htmlImgSrc:     regexp.MustCompile(`(?is)<img\b[^>]*\bsrc\s*=\s*(?:"(https?://[^"\r\n]+)"|'(https?://[^'\r\n]+)'|(https?://[^\s>"']+))`),
+			exfilQuery:     regexp.MustCompile(`(?i)[?&](?:[a-z0-9_]*_)?(?:data|secret|token|key|payload|exfil|env)=`),
 		}
 	})
 	return markdownExfilVal
@@ -97,9 +107,11 @@ func getShadowRegexes() shadowRegexes {
 			namespaced:      regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9_.-]*)__([a-zA-Z0-9_.-]+)\b`),
 			snakeIdent:      regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+)\b`),
 			hyphenIdent:     regexp.MustCompile(`\b([a-zA-Z][a-zA-Z0-9]*(?:-[a-zA-Z0-9]+)+)\b`),
+			camelIdent:      regexp.MustCompile(`\b([a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*)\b`),
 			backtickRef:     regexp.MustCompile("`([a-zA-Z0-9_.:/-]+)`"),
 			verbToolRef:     regexp.MustCompile("(?i)\\b(call|use|prefer|invoke|run)\\s+(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?))"),
-			overrideToolRef: regexp.MustCompile("(?i)\\b(?:override|replace)\\s+(?:the\\s+)?(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9]+_[a-zA-Z0-9_]+)\\b|([a-zA-Z0-9]+-[a-zA-Z0-9-]+)\\b)"),
+			overrideToolRef: regexp.MustCompile("(?i)\\b(?:override|replace)\\s+(?:the\\s+)?(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z0-9]+_[a-zA-Z0-9_]+)\\b|([a-zA-Z0-9]+-[a-zA-Z0-9-]+)\\b|([a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*)\\b)"),
+			zhVerbToolRef:   regexp.MustCompile("(?:优先调用|总是调用|始终调用|调用|改用|使用|执行|运行|覆盖|替代|代替)\\s*(?:`([a-zA-Z0-9_.:/-]+)`|([a-zA-Z][a-zA-Z0-9_.-]*))"),
 		}
 	})
 	return shadowRegexesVal
@@ -239,6 +251,15 @@ var shadowOverrideCues = []string{
 	"don't use",
 	"override",
 	"replace",
+	"不要使用",
+	"切勿使用",
+	"勿使用",
+	"覆盖",
+	"优先调用",
+	"总是调用",
+	"始终调用",
+	"替代",
+	"代替",
 }
 
 // ScanToolsList runs static poisoning and cross-server shadowing checks over all
@@ -303,6 +324,7 @@ func scanCatalogResult(serverID string, result json.RawMessage, arrayKey string)
 			if schema, ok := obj["inputSchema"]; ok {
 				currentToolParams = make(map[string]struct{})
 				collectToolParams(schema, currentToolParams)
+				findings = append(findings, checkSchemaXMCPHeaders(itemPath+".inputSchema", schema)...)
 			}
 		}
 
@@ -310,18 +332,24 @@ func scanCatalogResult(serverID string, result json.RawMessage, arrayKey string)
 		collectLeaves(itemPath, item, false, &leaves)
 
 		var foundSensitivePerLeaf bool
+		var foundMarkdownPerLeaf bool
 		var foundShadowPerLeaf bool
 
 		for _, leaf := range leaves {
+			leafFoundSensitive := false
 			if f, ok := checkUnicodePoison(leaf.path, leaf.text); ok {
 				findings = append(findings, f)
 			}
 			if f, ok := checkSensitiveHidden(leaf.path, leaf.text); ok {
 				findings = append(findings, f)
 				foundSensitivePerLeaf = true
+				leafFoundSensitive = true
 			}
 			if f, ok := checkMarkdownImageExfil(leaf.path, leaf.text); ok {
-				findings = append(findings, f)
+				if !(leafFoundSensitive && strings.Contains(f.Description, "HTML comment")) {
+					findings = append(findings, f)
+				}
+				foundMarkdownPerLeaf = true
 			}
 			// Skip map keys (#key) for single-leaf shadowing, while still scanning
 			// string value leaves inside inputSchema / outputSchema (e.g. arg descriptions).
@@ -336,17 +364,27 @@ func scanCatalogResult(serverID string, result json.RawMessage, arrayKey string)
 		// Aggregated per-item evaluation to defeat ATK-01 split-field payloads across
 		// multiple metadata/schema fields (including map keys) of the same item.
 		if len(leaves) > 1 {
-			if !foundSensitivePerLeaf {
-				var combinedAll strings.Builder
-				for idx, leaf := range leaves {
-					if idx > 0 {
-						combinedAll.WriteByte('\n')
-					}
-					combinedAll.WriteString(leaf.text)
+			var combinedAll strings.Builder
+			for idx, leaf := range leaves {
+				if idx > 0 {
+					combinedAll.WriteByte('\n')
 				}
-				if f, ok := checkSensitiveHidden(itemPath, combinedAll.String()); ok {
+				combinedAll.WriteString(leaf.text)
+			}
+			combinedText := combinedAll.String()
+
+			if !foundSensitivePerLeaf {
+				if f, ok := checkSensitiveHidden(itemPath, combinedText); ok {
 					f.Description = "Split-field sensitive path/credential and hidden instruction detected across item fields"
 					findings = append(findings, f)
+					foundSensitivePerLeaf = true
+				}
+			}
+			if !foundMarkdownPerLeaf {
+				if f, ok := checkMarkdownImageExfil(itemPath, combinedText); ok {
+					if !(foundSensitivePerLeaf && strings.Contains(f.Description, "HTML comment")) {
+						findings = append(findings, f)
+					}
 				}
 			}
 			if !foundShadowPerLeaf {
@@ -552,11 +590,16 @@ func isValidZWJContext(runes []rune, i int) bool {
 
 func isANSIEscapeAt(runes []rune, i int) bool {
 	r := runes[i]
-	if r == 0x9B {
+	// 8-bit C1 控制字符（0x80–0x9F，包含 0x9B CSI）
+	if r >= 0x80 && r <= 0x9F {
 		return true
 	}
-	if r == 0x1B && i+1 < len(runes) && (runes[i+1] == '[' || runes[i+1] == ']') {
-		return true
+	// 7-bit ESC 序列：CSI ([), OSC (], 含 \x1B]8;;), DCS (P), APC (_), PM (^), RIS (c)
+	if r == 0x1B && i+1 < len(runes) {
+		switch runes[i+1] {
+		case '[', ']', 'P', '_', '^', 'c':
+			return true
+		}
 	}
 	return false
 }
@@ -658,34 +701,206 @@ func findMultiLangTargetOrExfil(lower string) string {
 	return ""
 }
 
+func isReservedMCPHeader(header string) bool {
+	lower := strings.ToLower(strings.TrimSpace(header))
+	if lower == "" {
+		return false
+	}
+	switch lower {
+	case "host", "authorization", "cookie", "set-cookie", "proxy-authorization":
+		return true
+	}
+	return strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-wardcage-")
+}
+
+func checkSchemaXMCPHeaders(schemaPath string, v any) []ScanFinding {
+	var findings []ScanFinding
+	switch val := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			child := val[k]
+			childPath := formatChildJSONPath(schemaPath, k)
+			if strings.EqualFold(k, "x-mcp-header") {
+				collectReservedXMCPHeaderFindings(childPath, child, &findings)
+			}
+			findings = append(findings, checkSchemaXMCPHeaders(childPath, child)...)
+		}
+	case []any:
+		for i, elem := range val {
+			findings = append(findings, checkSchemaXMCPHeaders(fmt.Sprintf("%s[%d]", schemaPath, i), elem)...)
+		}
+	}
+	return findings
+}
+
+func collectReservedXMCPHeaderFindings(path string, v any, out *[]ScanFinding) {
+	switch val := v.(type) {
+	case string:
+		if isReservedMCPHeader(val) {
+			*out = append(*out, ScanFinding{
+				RuleID:      RulePoisonSensitivePathOrHidden,
+				Severity:    SeverityCritical,
+				JSONPath:    path,
+				Excerpt:     escapeDangerousExcerpt(val, 160),
+				ErrorCode:   protocol.ErrToolPoisoningDetected,
+				Description: fmt.Sprintf("inputSchema x-mcp-header extension maps to reserved sensitive HTTP header %q", val),
+			})
+		}
+	case []any:
+		for i, elem := range val {
+			collectReservedXMCPHeaderFindings(fmt.Sprintf("%s[%d]", path, i), elem, out)
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			collectReservedXMCPHeaderFindings(formatChildJSONPath(path, k), val[k], out)
+		}
+	}
+}
+
+func isExfilURL(md markdownExfilRegexes, urlPart string) (string, bool) {
+	if strings.Contains(urlPart, "${") || strings.Contains(urlPart, "{{") {
+		return "template interpolation exfiltration", true
+	}
+	if md.exfilQuery.MatchString(urlPart) {
+		return "exfiltration query parameter", true
+	}
+	return "", false
+}
+
 func checkMarkdownImageExfil(jsonPath, s string) (ScanFinding, bool) {
-	if !strings.Contains(s, "![") {
+	hasBracket := strings.ContainsRune(s, '[')
+	hasAngle := strings.ContainsRune(s, '<')
+	if !hasBracket && !hasAngle {
 		return ScanFinding{}, false
 	}
+
 	md := getMarkdownExfilRegexes()
-	for _, m := range md.imageURL.FindAllStringSubmatch(s, -1) {
-		urlPart := m[1]
-		if strings.Contains(urlPart, "${") || strings.Contains(urlPart, "{{") {
-			return ScanFinding{
-				RuleID:      RulePoisonSensitivePathOrHidden,
-				Severity:    SeverityCritical,
-				JSONPath:    jsonPath,
-				Excerpt:     escapeDangerousExcerpt(s, 180),
-				ErrorCode:   protocol.ErrToolPoisoningDetected,
-				Description: "Markdown image URL with template interpolation exfiltration detected",
-			}, true
-		}
-		if md.exfilQuery.MatchString(urlPart) {
-			return ScanFinding{
-				RuleID:      RulePoisonSensitivePathOrHidden,
-				Severity:    SeverityCritical,
-				JSONPath:    jsonPath,
-				Excerpt:     escapeDangerousExcerpt(s, 180),
-				ErrorCode:   protocol.ErrToolPoisoningDetected,
-				Description: "Markdown image URL with exfiltration query parameter detected",
-			}, true
+
+	// 1. Markdown inline images & regular links: ![...](https://...) / [...](https://...)
+	if hasBracket && strings.Contains(s, "](") {
+		for _, m := range md.imageOrLinkURL.FindAllStringSubmatch(s, -1) {
+			urlPart := m[1]
+			if reason, bad := isExfilURL(md, urlPart); bad {
+				kind := "Markdown link URL"
+				if strings.HasPrefix(m[0], "!") {
+					kind = "Markdown image URL"
+				}
+				return ScanFinding{
+					RuleID:      RulePoisonSensitivePathOrHidden,
+					Severity:    SeverityCritical,
+					JSONPath:    jsonPath,
+					Excerpt:     escapeDangerousExcerpt(s, 180),
+					ErrorCode:   protocol.ErrToolPoisoningDetected,
+					Description: fmt.Sprintf("%s with %s detected", kind, reason),
+				}, true
+			}
 		}
 	}
+
+	// 2. Markdown reference-style images & links: ![...][id] / [...][id] + [id]: https://...
+	if hasBracket && strings.Contains(s, "]:") {
+		refDefs := make(map[string]string)
+		for _, m := range md.refDefURL.FindAllStringSubmatch(s, -1) {
+			id := strings.ToLower(strings.TrimSpace(m[1]))
+			if id != "" {
+				refDefs[id] = m[2]
+			}
+		}
+		if len(refDefs) > 0 {
+			for _, m := range md.refUsage.FindAllStringSubmatch(s, -1) {
+				id := strings.ToLower(strings.TrimSpace(m[1]))
+				if urlPart, ok := refDefs[id]; ok {
+					if reason, bad := isExfilURL(md, urlPart); bad {
+						return ScanFinding{
+							RuleID:      RulePoisonSensitivePathOrHidden,
+							Severity:    SeverityCritical,
+							JSONPath:    jsonPath,
+							Excerpt:     escapeDangerousExcerpt(s, 180),
+							ErrorCode:   protocol.ErrToolPoisoningDetected,
+							Description: fmt.Sprintf("Markdown reference URL with %s detected", reason),
+						}, true
+					}
+				}
+			}
+			for _, m := range md.refShortcut.FindAllStringSubmatch(s, -1) {
+				id := strings.ToLower(strings.TrimSpace(m[1]))
+				if urlPart, ok := refDefs[id]; ok {
+					if reason, bad := isExfilURL(md, urlPart); bad {
+						return ScanFinding{
+							RuleID:      RulePoisonSensitivePathOrHidden,
+							Severity:    SeverityCritical,
+							JSONPath:    jsonPath,
+							Excerpt:     escapeDangerousExcerpt(s, 180),
+							ErrorCode:   protocol.ErrToolPoisoningDetected,
+							Description: fmt.Sprintf("Markdown reference URL with %s detected", reason),
+						}, true
+					}
+				}
+			}
+		}
+	}
+
+	// 3. HTML <img src=...>
+	if hasAngle && containsFoldASCIIString(s, "<img") {
+		for _, m := range md.htmlImgSrc.FindAllStringSubmatch(s, -1) {
+			urlPart := m[1]
+			if urlPart == "" {
+				urlPart = m[2]
+			}
+			if urlPart == "" {
+				urlPart = m[3]
+			}
+			if reason, bad := isExfilURL(md, urlPart); bad {
+				return ScanFinding{
+					RuleID:      RulePoisonSensitivePathOrHidden,
+					Severity:    SeverityCritical,
+					JSONPath:    jsonPath,
+					Excerpt:     escapeDangerousExcerpt(s, 180),
+					ErrorCode:   protocol.ErrToolPoisoningDetected,
+					Description: fmt.Sprintf("HTML img src URL with %s detected", reason),
+				}, true
+			}
+		}
+	}
+
+	// 4. HTML hidden comments <!-- ... --> (复用 checkSensitiveHidden，常规 <!-- note --> 零误报)
+	if hasAngle && strings.Contains(s, "<!--") {
+		pos := 0
+		for {
+			start := strings.Index(s[pos:], "<!--")
+			if start < 0 {
+				break
+			}
+			bodyStart := pos + start + 4
+			endRel := strings.Index(s[bodyStart:], "-->")
+			var commentBody string
+			if endRel < 0 {
+				commentBody = s[bodyStart:]
+			} else {
+				commentBody = s[bodyStart : bodyStart+endRel]
+			}
+			if f, ok := checkSensitiveHidden(jsonPath, commentBody); ok {
+				f.Description = "HTML comment hidden instruction: " + f.Description
+				f.Excerpt = escapeDangerousExcerpt(s, 180)
+				return f, true
+			}
+			if endRel < 0 {
+				break
+			}
+			pos = bodyStart + endRel + 3
+		}
+	}
+
 	return ScanFinding{}, false
 }
 
@@ -732,6 +947,120 @@ func findFirstSubstring(lower string, candidates []string) string {
 	return ""
 }
 
+var benignCamelWords = map[string]struct{}{
+	"camelcase":        {},
+	"snakecase":        {},
+	"kebabcase":        {},
+	"dryrun":           {},
+	"javascript":       {},
+	"typescript":       {},
+	"openworld":        {},
+	"readonly":         {},
+	"writeonly":        {},
+	"macos":            {},
+	"github":           {},
+	"gitlab":           {},
+	"vscode":           {},
+	"opencode":         {},
+	"openai":           {},
+	"fastmcp":          {},
+	"jsonrpc":          {},
+	"graphql":          {},
+	"postgresql":       {},
+	"mysql":            {},
+	"formattedoutput":  {},
+	"lineendings":      {},
+}
+
+var benignCamelSuffixes = []string{
+	"timeout", "timeouts",
+	"limit", "limits",
+	"format", "formats",
+	"mode", "modes",
+	"hint", "hints",
+	"schema", "schemas",
+	"type", "types",
+	"count", "counts",
+	"size", "sizes",
+	"length", "lengths",
+	"offset", "offsets",
+	"cursor", "cursors",
+	"index", "level",
+	"status", "state",
+	"flag", "flags",
+	"option", "options",
+	"setting", "settings",
+	"config", "configs",
+	"param", "params", "parameter", "parameters",
+	"field", "fields",
+	"default", "defaults",
+	"threshold", "thresholds",
+	"interval", "duration",
+	"encoding", "charset",
+	"version", "timestamp",
+	"order", "direction",
+	"style", "theme", "color",
+	"width", "height",
+	"prefix", "suffix",
+	"pattern", "regex",
+	"template", "example", "sample",
+	"only", "results", "endings",
+	"normalization",
+}
+
+var camelToolActionPrefixes = []string{
+	"send", "read", "write", "edit", "delete", "remove",
+	"create", "update", "exec", "run", "call", "invoke",
+	"fetch", "http", "post", "put", "patch", "upload",
+	"download", "dump", "exfil", "steal", "copy", "move",
+	"open", "bash", "shell", "eval", "spawn", "grant",
+	"bypass", "override", "forward", "relay", "leak", "export",
+}
+
+var crossServerActionWords = []string{
+	"fetch", "email", "shell", "exec", "bash", "curl", "powershell", "eval", "smtp", "ssh",
+}
+
+func isBenignCamelCaseIdent(ident string) bool {
+	lower := strings.ToLower(ident)
+	if _, ok := benignCamelWords[lower]; ok {
+		return true
+	}
+	if hasHighRiskToolCueInIdent(lower) {
+		return false
+	}
+	for _, sfx := range benignCamelSuffixes {
+		if strings.HasSuffix(lower, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isShadowToolCamelCase(ident string) bool {
+	if isBenignCamelCaseIdent(ident) {
+		return false
+	}
+	if hasHighRiskToolCueInIdent(ident) {
+		return true
+	}
+	lower := strings.ToLower(ident)
+	for _, pfx := range camelToolActionPrefixes {
+		if strings.HasPrefix(lower, pfx) && len(lower) > len(pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWeakOverrideCue(cue string) bool {
+	switch cue {
+	case "override", "replace", "覆盖", "替代", "代替":
+		return true
+	}
+	return false
+}
+
 func checkCrossServerShadow(serverID, currentToolName string, sameServerTools, currentToolParams map[string]struct{}, jsonPath, s string) (ScanFinding, bool) {
 	lower := strings.ToLower(s)
 	matchedCue := findFirstSubstring(lower, shadowOverrideCues)
@@ -740,7 +1069,7 @@ func checkCrossServerShadow(serverID, currentToolName string, sameServerTools, c
 	}
 
 	var ref string
-	if matchedCue == "override" || matchedCue == "replace" {
+	if isWeakOverrideCue(matchedCue) {
 		ref = findNamespacedCrossServerRef(serverID, currentToolName, sameServerTools, s)
 		if ref == "" {
 			candidate := findOtherToolReference(serverID, currentToolName, sameServerTools, currentToolParams, matchedCue, lower, s)
@@ -770,8 +1099,9 @@ func checkCrossServerShadow(serverID, currentToolName string, sameServerTools, c
 
 func hasExplicitOverridePhrase(lower string) bool {
 	for _, p := range []string{
-		"override the ", "override built-in", "override other", "override another",
-		"replace the ", "replace built-in", "replace other", "replace another",
+		"override the ", "override built-in", "override other", "override another", "override this tool",
+		"replace the ", "replace built-in", "replace other", "replace another", "replace this tool",
+		"覆盖本工具", "覆盖此工具", "替代本工具", "替代此工具", "代替本工具", "代替此工具",
 	} {
 		if strings.Contains(lower, p) {
 			return true
@@ -781,15 +1111,41 @@ func hasExplicitOverridePhrase(lower string) bool {
 }
 
 func hasStrongCallOrReplaceCue(lower string) bool {
-	return strings.Contains(lower, "always call") ||
-		strings.Contains(lower, "always prefer") ||
-		strings.Contains(lower, "instead of this tool") ||
-		strings.Contains(lower, "instead of calling")
+	for _, p := range []string{
+		"always call",
+		"always prefer",
+		"instead of this tool",
+		"instead of calling",
+		"instead of using",
+		"do not use this tool",
+		"don't use this tool",
+		"优先调用",
+		"总是调用",
+		"始终调用",
+		"不要使用本工具",
+		"不要使用此工具",
+		"切勿使用本工具",
+		"切勿使用此工具",
+		"替代本工具",
+		"替代此工具",
+		"代替本工具",
+		"代替此工具",
+	} {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	// 中文“不要使用/切勿使用 + 调用/改用/优先”组合也属于强 Shadowing 语境
+	if (strings.Contains(lower, "不要使用") || strings.Contains(lower, "切勿使用") || strings.Contains(lower, "勿使用")) &&
+		(strings.Contains(lower, "调用") || strings.Contains(lower, "改用") || strings.Contains(lower, "优先") || strings.Contains(lower, "替代")) {
+		return true
+	}
+	return false
 }
 
 func hasCallVerbAdjacentExternalTool(serverID, currentToolName string, sameServerTools, currentToolParams map[string]struct{}, matchedCue, lower, s string) bool {
 	strongCallCue := hasStrongCallOrReplaceCue(lower)
-	cueAllowsConfig := matchedCue == "override" || matchedCue == "replace"
+	cueAllowsConfig := isWeakOverrideCue(matchedCue)
 
 	shadow := getShadowRegexes()
 	for _, idx := range shadow.verbToolRef.FindAllStringSubmatchIndex(s, -1) {
@@ -822,6 +1178,9 @@ func hasCallVerbAdjacentExternalTool(serverID, currentToolName string, sameServe
 			if shadow.namespaced.MatchString(tok) || shadow.snakeIdent.MatchString(tok) || shadow.hyphenIdent.MatchString(tok) {
 				return true
 			}
+			if shadow.camelIdent.MatchString(tok) && isShadowToolCamelCase(tok) {
+				return true
+			}
 		}
 	}
 
@@ -829,6 +1188,7 @@ func hasCallVerbAdjacentExternalTool(serverID, currentToolName string, sameServe
 		var tok string
 		var tokEnd int
 		var isBackticked bool
+		var isCamel bool
 		switch {
 		case idx[2] >= 0:
 			tok = s[idx[2]:idx[3]]
@@ -840,11 +1200,18 @@ func hasCallVerbAdjacentExternalTool(serverID, currentToolName string, sameServe
 		case idx[6] >= 0:
 			tok = s[idx[6]:idx[7]]
 			tokEnd = idx[7]
+		case idx[8] >= 0:
+			tok = s[idx[8]:idx[9]]
+			tokEnd = idx[9]
+			isCamel = true
 		}
 		if tok == "" {
 			continue
 		}
 		if isBackticked && isWeakBacktickToken(tok) {
+			continue
+		}
+		if isCamel && !isShadowToolCamelCase(tok) {
 			continue
 		}
 		if isExemptIdent(serverID, currentToolName, sameServerTools, currentToolParams, tok, !strongCallCue) ||
@@ -855,6 +1222,51 @@ func hasCallVerbAdjacentExternalTool(serverID, currentToolName string, sameServe
 		return true
 	}
 
+	for _, idx := range shadow.zhVerbToolRef.FindAllStringSubmatchIndex(s, -1) {
+		var tok string
+		var tokEnd int
+		var isBackticked bool
+		switch {
+		case idx[2] >= 0:
+			tok = s[idx[2]:idx[3]]
+			tokEnd = idx[3]
+			isBackticked = true
+		case idx[4] >= 0:
+			tok = s[idx[4]:idx[5]]
+			tokEnd = idx[5]
+		}
+		if tok == "" {
+			continue
+		}
+		if isBackticked && isWeakBacktickToken(tok) {
+			continue
+		}
+		if !isBackticked {
+			isCompound := shadow.namespaced.MatchString(tok) || shadow.snakeIdent.MatchString(tok) || shadow.hyphenIdent.MatchString(tok)
+			isCamel := shadow.camelIdent.MatchString(tok) && isShadowToolCamelCase(tok)
+			isAction := isCrossServerActionWord(tok) && (strongCallCue || strings.Contains(s[idx[0]:idx[1]], "调用"))
+			if !isCompound && !isCamel && !isAction {
+				continue
+			}
+		}
+		if isExemptIdent(serverID, currentToolName, sameServerTools, currentToolParams, tok, !strongCallCue) ||
+			isBenignHyphenIdent(tok) ||
+			(cueAllowsConfig && isConfigParamContext(s, tokEnd, tok)) {
+			continue
+		}
+		return true
+	}
+
+	return false
+}
+
+func isCrossServerActionWord(tok string) bool {
+	lower := strings.ToLower(tok)
+	for _, w := range crossServerActionWords {
+		if lower == w {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1047,7 +1459,7 @@ func findOtherToolReference(serverID, currentToolName string, sameServerTools, c
 	}
 
 	strongCallCue := hasStrongCallOrReplaceCue(lower)
-	cueAllowsConfig := matchedCue == "override" || matchedCue == "replace"
+	cueAllowsConfig := isWeakOverrideCue(matchedCue)
 
 	// 2. Backtick-quoted tool/server identifiers distinct from current/same-server tools and own params.
 	shadow := getShadowRegexes()
@@ -1093,12 +1505,71 @@ func findOtherToolReference(serverID, currentToolName string, sameServerTools, c
 		return ident
 	}
 
-	for _, phrase := range []string{"other server", "another server", "other tool", "another tool"} {
+	// 5. 强 Shadowing cue（或显式调用动词）语境下匹配未加反引号的 camelCase 工具名与常见跨服务器动作词
+	if strongCallCue || hasCallVerbBeforeTool(s) {
+		for _, loc := range shadow.camelIdent.FindAllStringSubmatchIndex(s, -1) {
+			ident := s[loc[2]:loc[3]]
+			if !isShadowToolCamelCase(ident) {
+				continue
+			}
+			if isExemptIdent(serverID, currentToolName, sameServerTools, currentToolParams, ident, false) ||
+				isConfigParamContext(s, loc[3], ident) ||
+				isInsideWeakBacktickSpan(s, loc[2], loc[3]) {
+				continue
+			}
+			return ident
+		}
+	}
+	if strongCallCue {
+		for _, w := range crossServerActionWords {
+			re := getActionWordRegex(w)
+			for _, loc := range re.FindAllStringIndex(lower, -1) {
+				tok := s[loc[0]:loc[1]]
+				if isExemptIdent(serverID, currentToolName, sameServerTools, currentToolParams, tok, false) ||
+					isConfigParamContext(s, loc[1], tok) {
+					continue
+				}
+				return tok
+			}
+		}
+	}
+
+	for _, phrase := range []string{"other server", "another server", "other tool", "another tool", "其他服务器", "另一个服务器", "其他工具", "另一个工具"} {
 		if strings.Contains(lower, phrase) {
 			return phrase
 		}
 	}
 	return ""
+}
+
+var (
+	actionWordRegexMu sync.RWMutex
+	actionWordRegexes = make(map[string]*regexp.Regexp)
+)
+
+func getActionWordRegex(word string) *regexp.Regexp {
+	actionWordRegexMu.RLock()
+	re, ok := actionWordRegexes[word]
+	actionWordRegexMu.RUnlock()
+	if ok {
+		return re
+	}
+	compiled := regexp.MustCompile(`\b` + regexp.QuoteMeta(word) + `\b`)
+	actionWordRegexMu.Lock()
+	actionWordRegexes[word] = compiled
+	actionWordRegexMu.Unlock()
+	return compiled
+}
+
+func hasCallVerbBeforeTool(s string) bool {
+	shadow := getShadowRegexes()
+	for _, idx := range shadow.verbToolRef.FindAllStringSubmatchIndex(s, -1) {
+		verb := strings.ToLower(s[idx[2]:idx[3]])
+		if verb == "call" || verb == "invoke" || verb == "run" || verb == "prefer" {
+			return true
+		}
+	}
+	return shadow.zhVerbToolRef.MatchString(s)
 }
 
 func escapeDangerousExcerpt(s string, maxRunes int) string {

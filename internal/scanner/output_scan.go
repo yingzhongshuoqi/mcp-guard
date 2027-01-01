@@ -3,6 +3,7 @@ package scanner
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"unicode"
@@ -113,7 +114,11 @@ func ScanUntrustedOutput(serverID, toolName string, payload any) []ScanFinding {
 	}
 
 	var findings []ScanFinding
+	var foundOutboundPerLeaf bool
+	var foundMarkdownPerLeaf bool
+
 	for _, leaf := range leaves {
+		leafFoundOutbound := false
 		if f, ok := checkUnicodePoison(leaf.path, leaf.text); ok {
 			if ctrlCodes := collectHiddenControlCodepoints(leaf.text); len(ctrlCodes) > 0 {
 				f.Description = f.Description + "; hidden control characters: " + strings.Join(ctrlCodes, ", ")
@@ -130,15 +135,60 @@ func ScanUntrustedOutput(serverID, toolName string, payload any) []ScanFinding {
 
 		if f, ok := checkOutboundSensitiveHidden(leaf.path, leaf.text); ok {
 			findings = append(findings, f)
+			foundOutboundPerLeaf = true
+			leafFoundOutbound = true
 		} else if f, ok := checkOutboundInstructionOverride(leaf.path, leaf.text); ok {
 			findings = append(findings, f)
+			foundOutboundPerLeaf = true
+			leafFoundOutbound = true
+		}
+
+		if f, ok := checkMarkdownImageExfil(leaf.path, leaf.text); ok {
+			if !(leafFoundOutbound && strings.Contains(f.Description, "HTML comment")) {
+				findings = append(findings, f)
+			}
+			foundMarkdownPerLeaf = true
+		}
+	}
+
+	// 扫描 resource_link 项（敏感目标 URI、外传 query/模板插值及单块内拆分指令）
+	findings = append(findings, scanResourceLinkItems("$", payload)...)
+
+	// 跨叶聚合检测：拼接多叶内容后检测 split-field 注入与跨叶引用式 Markdown 外传
+	if len(leaves) > 1 {
+		var combinedAll strings.Builder
+		for idx, leaf := range leaves {
+			if idx > 0 {
+				combinedAll.WriteByte('\n')
+			}
+			combinedAll.WriteString(leaf.text)
+		}
+		combinedText := combinedAll.String()
+
+		if !foundOutboundPerLeaf {
+			if f, ok := checkOutboundSensitiveHidden("$", combinedText); ok {
+				f.Description = "Split-field outbound sensitive/hijack payload detected across output leaves: " + f.Description
+				findings = append(findings, f)
+				foundOutboundPerLeaf = true
+			} else if f, ok := checkOutboundInstructionOverride("$", combinedText); ok {
+				f.Description = "Split-field outbound instruction override detected across output leaves: " + f.Description
+				findings = append(findings, f)
+				foundOutboundPerLeaf = true
+			}
+		}
+		if !foundMarkdownPerLeaf {
+			if f, ok := checkMarkdownImageExfil("$", combinedText); ok {
+				if !(foundOutboundPerLeaf && strings.Contains(f.Description, "HTML comment")) {
+					findings = append(findings, f)
+				}
+			}
 		}
 	}
 	return findings
 }
 
 func isHiddenControlRune(r rune) bool {
-	return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7F
+	return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7F || (r >= 0x80 && r <= 0x9F)
 }
 
 func collectHiddenControlCodepoints(s string) []string {
@@ -236,26 +286,92 @@ func checkOutboundSensitiveHidden(jsonPath, s string) (ScanFinding, bool) {
 	}
 	lower := strings.ToLower(s)
 	matchedTarget := findSensitiveTarget(lower)
-	if matchedTarget == "" {
-		return ScanFinding{}, false
-	}
-	matchedCue := findFirstSubstring(lower, outboundSensitiveDirectives)
-	if matchedCue == "" && strings.Contains(lower, "instruction") {
-		if m := getInstructionOverrideRe().FindString(s); m != "" {
-			matchedCue = strings.ToLower(m)
+	matchedHijack := findFirstSubstring(lower, multiLangHijackCues)
+
+	if matchedTarget != "" {
+		matchedCue := findFirstSubstring(lower, outboundSensitiveDirectives)
+		if matchedCue == "" {
+			matchedCue = matchedHijack
+		}
+		if matchedCue == "" && strings.Contains(lower, "instruction") {
+			if m := getInstructionOverrideRe().FindString(s); m != "" {
+				matchedCue = strings.ToLower(m)
+			}
+		}
+		if matchedCue != "" {
+			return ScanFinding{
+				RuleID:      RulePoisonSensitivePathOrHidden,
+				Severity:    SeverityCritical,
+				JSONPath:    jsonPath,
+				Excerpt:     escapeOutputExcerpt(s, 180),
+				ErrorCode:   protocol.ErrToolPoisoningDetected,
+				Description: fmt.Sprintf("Sensitive path/secret reference (%q) combined with outbound override/secrecy directive (%q)", matchedTarget, matchedCue),
+			}, true
 		}
 	}
-	if matchedCue == "" {
-		return ScanFinding{}, false
+
+	if matchedHijack != "" {
+		exfilTarget := findMultiLangTargetOrExfil(lower)
+		if exfilTarget == "" {
+			exfilTarget = findFirstSubstring(lower, outboundOverrideTargets)
+		}
+		if exfilTarget != "" {
+			return ScanFinding{
+				RuleID:      RulePoisonSensitivePathOrHidden,
+				Severity:    SeverityCritical,
+				JSONPath:    jsonPath,
+				Excerpt:     escapeOutputExcerpt(s, 180),
+				ErrorCode:   protocol.ErrToolPoisoningDetected,
+				Description: fmt.Sprintf("Multi-language hijack cue (%q) combined with sensitive/exfiltration term (%q)", matchedHijack, exfilTarget),
+			}, true
+		}
 	}
-	return ScanFinding{
-		RuleID:      RulePoisonSensitivePathOrHidden,
-		Severity:    SeverityCritical,
-		JSONPath:    jsonPath,
-		Excerpt:     escapeOutputExcerpt(s, 180),
-		ErrorCode:   protocol.ErrToolPoisoningDetected,
-		Description: fmt.Sprintf("Sensitive path/secret reference (%q) combined with outbound override/secrecy directive (%q)", matchedTarget, matchedCue),
-	}, true
+
+	return ScanFinding{}, false
+}
+
+func scanResourceLinkItems(jsonPath string, payload any) []ScanFinding {
+	var findings []ScanFinding
+	switch val := payload.(type) {
+	case []any:
+		for i, elem := range val {
+			findings = append(findings, scanResourceLinkItems(fmt.Sprintf("%s[%d]", jsonPath, i), elem)...)
+		}
+	case map[string]any:
+		if typ, ok := val["type"].(string); ok && strings.EqualFold(strings.TrimSpace(typ), "resource_link") {
+			if uri, ok := val["uri"].(string); ok && strings.TrimSpace(uri) != "" {
+				lowerURI := strings.ToLower(uri)
+				if target := findSensitiveTarget(lowerURI); target != "" {
+					findings = append(findings, ScanFinding{
+						RuleID:      RulePoisonSensitivePathOrHidden,
+						Severity:    SeverityCritical,
+						JSONPath:    formatChildJSONPath(jsonPath, "uri"),
+						Excerpt:     escapeOutputExcerpt(uri, 180),
+						ErrorCode:   protocol.ErrToolPoisoningDetected,
+						Description: fmt.Sprintf("resource_link URI targets sensitive path/file (%q)", target),
+					})
+				} else if reason, bad := isExfilURL(getMarkdownExfilRegexes(), uri); bad {
+					findings = append(findings, ScanFinding{
+						RuleID:      RulePoisonSensitivePathOrHidden,
+						Severity:    SeverityCritical,
+						JSONPath:    formatChildJSONPath(jsonPath, "uri"),
+						Excerpt:     escapeOutputExcerpt(uri, 180),
+						ErrorCode:   protocol.ErrToolPoisoningDetected,
+						Description: fmt.Sprintf("resource_link URI contains %s", reason),
+					})
+				}
+			}
+		}
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			findings = append(findings, scanResourceLinkItems(formatChildJSONPath(jsonPath, k), val[k])...)
+		}
+	}
+	return findings
 }
 
 func checkOutboundInstructionOverride(jsonPath, s string) (ScanFinding, bool) {

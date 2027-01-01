@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,12 +18,17 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/yingzhongshuoqi/wardcage/internal/config"
+	"gopkg.in/yaml.v3"
 )
+
+const defaultRemoteProxyPort = 8787
 
 // WrapConfigOptions configures reversible wrapping of local MCP client configurations.
 type WrapConfigOptions struct {
 	Path         string
-	Client       string // claude|cursor|vscode|windsurf|codex|opencode|all
+	Client       string // claude|cursor|vscode|windsurf|codex|opencode|antigravity|hermes|all
 	HomeDir      string
 	LocalAppData string
 	WorkspaceDir string
@@ -28,18 +36,36 @@ type WrapConfigOptions struct {
 	BinaryPath   string // Override binary path (resolved via os.Executable if !isTestBinary(); defaults to "wardcage" when test binary)
 	DryRun       bool
 	BackupDir    string
+	WrapRemote   bool
+	ProxyPort    int
+	StateDir     string
+	UpstreamURLs map[string]string
 }
 
 // UnwrapConfigOptions configures deterministic unwrapping or backup restoration of MCP client configs.
 type UnwrapConfigOptions struct {
 	Path         string
-	Client       string // claude|cursor|vscode|windsurf|codex|opencode|all
+	Client       string // claude|cursor|vscode|windsurf|codex|opencode|antigravity|hermes|all
 	HomeDir      string
 	LocalAppData string
 	WorkspaceDir string
 	FromBackup   bool
 	BackupDir    string
 	DryRun       bool
+	WrapRemote   bool
+	ProxyPort    int
+	StateDir     string
+	UpstreamURLs map[string]string
+}
+
+// TransformConfigOptions configures lossless wrap/unwrap transformation of raw config bytes.
+type TransformConfigOptions struct {
+	Wrap          bool
+	BinaryPath    string
+	AbsConfigPath string
+	WrapRemote    bool
+	ProxyPort     int
+	UpstreamURLs  map[string]string
 }
 
 // ConfigTransformFileResult summarizes wrap-config or unwrap changes for a single config file.
@@ -53,6 +79,8 @@ type ConfigTransformFileResult struct {
 	SecretWarnings   []string `json:"secret_warnings,omitempty"`
 	PreviewDiff      string   `json:"preview_diff,omitempty"`
 	Changed          bool     `json:"changed"`
+
+	wrappedRemoteUpstreams map[string]string
 }
 
 // ConfigTransformReport is the aggregate result returned by WrapConfig and UnwrapConfig.
@@ -164,8 +192,8 @@ func resolveTransformTargets(pathFlag, clientFlag, homeDir, localAppData, worksp
 	return existing, nil
 }
 
-// WrapConfig atomically wraps bare stdio MCP servers in discovered or targeted client configs
-// with `wardcage wrap ... -- <orig_cmd> <orig_args...>`.
+// WrapConfig atomically wraps bare stdio MCP servers (and remote HTTP servers when WrapRemote is true)
+// in discovered or targeted client configs.
 func WrapConfig(opts WrapConfigOptions) (*ConfigTransformReport, error) {
 	targets, err := resolveTransformTargets(opts.Path, opts.Client, opts.HomeDir, opts.LocalAppData, opts.WorkspaceDir)
 	if err != nil {
@@ -178,11 +206,15 @@ func WrapConfig(opts WrapConfigOptions) (*ConfigTransformReport, error) {
 	if backupDir != "" {
 		backupDir = filepath.Clean(backupDir)
 	}
+	stateDir := resolveWrapStateDir(opts.StateDir, opts.HomeDir)
+	proxyPort := resolveEffectiveProxyPort(opts.ProxyPort, absConfigPath, stateDir)
 
 	report := &ConfigTransformReport{
 		DryRun: opts.DryRun,
 		Files:  make([]ConfigTransformFileResult, 0, len(targets)),
 	}
+
+	pendingRemoteRecords := make(map[string]map[string]string)
 
 	for _, filePath := range targets {
 		data, err := os.ReadFile(filePath)
@@ -199,16 +231,13 @@ func WrapConfig(opts WrapConfigOptions) (*ConfigTransformReport, error) {
 		}
 
 		format := detectConfigFormat(filePath)
-		var (
-			updated []byte
-			res     ConfigTransformFileResult
-		)
-		switch format {
-		case "toml":
-			updated, res, err = transformTOMLConfig(filePath, format, data, true, binaryPath, absConfigPath)
-		default:
-			updated, res, err = transformJSONConfig(filePath, format, data, true, binaryPath, absConfigPath)
-		}
+		updated, res, err := TransformConfigBytesWithOptions(filePath, format, data, TransformConfigOptions{
+			Wrap:          true,
+			BinaryPath:    binaryPath,
+			AbsConfigPath: absConfigPath,
+			WrapRemote:    opts.WrapRemote,
+			ProxyPort:     proxyPort,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("wrap-config: %w", err)
 		}
@@ -225,16 +254,30 @@ func WrapConfig(opts WrapConfigOptions) (*ConfigTransformReport, error) {
 				if werr := atomicWriteFile(filePath, updated, perm); werr != nil {
 					return nil, fmt.Errorf("wrap-config: write %q: %w", filePath, werr)
 				}
+				if opts.WrapRemote && len(res.wrappedRemoteUpstreams) > 0 {
+					pendingRemoteRecords[canonicalRemoteFilePath(filePath)] = res.wrappedRemoteUpstreams
+				}
 			}
 		}
 
 		report.Files = append(report.Files, res)
 	}
 
+	if opts.WrapRemote && !opts.DryRun && len(pendingRemoteRecords) > 0 && stateDir != "" {
+		if err := saveRemoteUpstreams(stateDir, pendingRemoteRecords); err != nil {
+			return nil, fmt.Errorf("wrap-config: persist remote upstreams: %w", err)
+		}
+	}
+
 	return report, nil
 }
 
 // UnwrapConfig deterministically unwraps wardcage wrapper invocations or restores from backup.
+// For wrapped remote HTTP URLs, restoration priority is:
+//  1. --from-backup
+//  2. opts.UpstreamURLs
+//  3. <stateDir>/remote_upstreams.json
+//  4. policy upstream_url (WARDCAGE_CONFIG / <stateDir> / config dir managed.yaml or wardcage.yaml)
 func UnwrapConfig(opts UnwrapConfigOptions) (*ConfigTransformReport, error) {
 	targets, err := resolveTransformTargets(opts.Path, opts.Client, opts.HomeDir, opts.LocalAppData, opts.WorkspaceDir)
 	if err != nil {
@@ -245,6 +288,8 @@ func UnwrapConfig(opts UnwrapConfigOptions) (*ConfigTransformReport, error) {
 	if backupDir != "" {
 		backupDir = filepath.Clean(backupDir)
 	}
+	stateDir := resolveWrapStateDir(opts.StateDir, opts.HomeDir)
+	storedByFile := loadRemoteUpstreams(stateDir)
 
 	report := &ConfigTransformReport{
 		DryRun: opts.DryRun,
@@ -295,16 +340,14 @@ func UnwrapConfig(opts UnwrapConfigOptions) (*ConfigTransformReport, error) {
 			continue
 		}
 
-		var (
-			updated []byte
-			res     ConfigTransformFileResult
-		)
-		switch format {
-		case "toml":
-			updated, res, err = transformTOMLConfig(filePath, format, data, false, "", "")
-		default:
-			updated, res, err = transformJSONConfig(filePath, format, data, false, "", "")
-		}
+		mergedUpstreams := buildUnwrapUpstreamLookup(filePath, stateDir, opts.UpstreamURLs, storedByFile)
+
+		updated, res, err := TransformConfigBytesWithOptions(filePath, format, data, TransformConfigOptions{
+			Wrap:         false,
+			WrapRemote:   opts.WrapRemote,
+			ProxyPort:    opts.ProxyPort,
+			UpstreamURLs: mergedUpstreams,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("unwrap: %w", err)
 		}
@@ -405,21 +448,336 @@ func collectSecretWarnings(srv parsedMCPServer) []string {
 		}
 	}
 
+	if srv.URL != "" {
+		for _, uf := range collectURLSecretFindings("", "", srv) {
+			warnings = append(warnings, fmt.Sprintf(
+				"server %q contains plaintext secret in url (%s); remove from URL and inject via wardcage headers/env",
+				srv.Name, uf.Excerpt,
+			))
+		}
+	}
+
 	return warnings
 }
 
 // TransformConfigBytes losslessly wraps or unwraps MCP servers in raw config bytes
 // for JSON, JSONC, or TOML formats without mutating unrelated comments or formatting.
 func TransformConfigBytes(filePath, format string, data []byte, wrap bool, binaryPath, absConfigPath string) ([]byte, ConfigTransformFileResult, error) {
+	return TransformConfigBytesWithOptions(filePath, format, data, TransformConfigOptions{
+		Wrap:          wrap,
+		BinaryPath:    binaryPath,
+		AbsConfigPath: absConfigPath,
+	})
+}
+
+// TransformConfigBytesWithOptions losslessly wraps or unwraps MCP servers (including remote
+// HTTP servers when opts.WrapRemote is true) without mutating unrelated comments or formatting.
+func TransformConfigBytesWithOptions(filePath, format string, data []byte, opts TransformConfigOptions) ([]byte, ConfigTransformFileResult, error) {
 	if strings.TrimSpace(format) == "" {
 		format = detectConfigFormat(filePath)
 	}
 	switch format {
 	case "toml":
-		return transformTOMLConfig(filePath, format, data, wrap, binaryPath, absConfigPath)
+		return transformTOMLConfigWithOptions(filePath, format, data, opts)
 	default:
-		return transformJSONConfig(filePath, format, data, wrap, binaryPath, absConfigPath)
+		return transformJSONCLosslessWithOptions(filePath, format, data, opts)
 	}
+}
+
+// --- Remote HTTP proxy URL & upstream persistence helpers ---
+
+func buildRemoteProxyURL(proxyPort int, serverID string) string {
+	if proxyPort <= 0 {
+		proxyPort = defaultRemoteProxyPort
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/mcp/%s", proxyPort, url.PathEscape(serverID))
+}
+
+func extractWrappedHTTPServerID(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return ""
+	}
+	idx := strings.Index(strings.ToLower(u.Path), "/mcp/")
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSuffix(u.Path[idx+len("/mcp/"):], "/")
+	if rest == "" {
+		return ""
+	}
+	if unescaped, uerr := url.PathUnescape(rest); uerr == nil && unescaped != "" {
+		return unescaped
+	}
+	return rest
+}
+
+func lookupUpstreamURL(serverName, currentURL string, upstreamURLs map[string]string) (string, bool) {
+	if len(upstreamURLs) == 0 {
+		return "", false
+	}
+	if u := strings.TrimSpace(upstreamURLs[serverName]); u != "" {
+		return u, true
+	}
+	if id := extractWrappedHTTPServerID(currentURL); id != "" {
+		if u := strings.TrimSpace(upstreamURLs[id]); u != "" {
+			return u, true
+		}
+	}
+	return "", false
+}
+
+func resolveWrapStateDir(stateDirFlag, homeDir string) string {
+	if trimmed := strings.TrimSpace(stateDirFlag); trimmed != "" {
+		return filepath.Clean(trimmed)
+	}
+	if envDir := strings.TrimSpace(os.Getenv(config.EnvStateDir)); envDir != "" {
+		return filepath.Clean(envDir)
+	}
+	if trimmedHome := strings.TrimSpace(homeDir); trimmedHome != "" {
+		return filepath.Join(filepath.Clean(trimmedHome), ".wardcage")
+	}
+	if resolved, err := config.ResolveStateDir(""); err == nil && strings.TrimSpace(resolved) != "" {
+		return filepath.Clean(resolved)
+	}
+	return ""
+}
+
+func canonicalRemoteFilePath(filePath string) string {
+	clean := filepath.Clean(strings.TrimSpace(filePath))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(eval)
+	}
+	return filepath.ToSlash(clean)
+}
+
+func resolveEffectiveProxyPort(explicitPort int, absConfigPath, stateDir string) int {
+	if explicitPort > 0 {
+		return explicitPort
+	}
+	var candidates []string
+	if strings.TrimSpace(absConfigPath) != "" {
+		candidates = append(candidates, absConfigPath)
+	}
+	if envCfg := strings.TrimSpace(os.Getenv("WARDCAGE_CONFIG")); envCfg != "" {
+		candidates = append(candidates, envCfg)
+	}
+	if stateDir != "" {
+		candidates = append(candidates,
+			filepath.Join(stateDir, "wardcage.yaml"),
+			filepath.Join(stateDir, "managed.yaml"),
+		)
+	}
+	for _, p := range candidates {
+		if port := readListenPortFromYAML(p); port > 0 {
+			return port
+		}
+	}
+	return defaultRemoteProxyPort
+}
+
+func readListenPortFromYAML(path string) int {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	var doc struct {
+		Daemon struct {
+			Listen string `yaml:"listen"`
+		} `yaml:"daemon"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return 0
+	}
+	listen := strings.TrimSpace(doc.Daemon.Listen)
+	if listen == "" {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(listen)
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0
+	}
+	return port
+}
+
+type remoteUpstreamEntry struct {
+	FilePath    string `json:"file_path"`
+	ServerName  string `json:"server_name"`
+	UpstreamURL string `json:"upstream_url"`
+}
+
+type remoteUpstreamsStore struct {
+	Version int                   `json:"version"`
+	Entries []remoteUpstreamEntry `json:"entries"`
+}
+
+const remoteUpstreamsFileName = "remote_upstreams.json"
+
+func saveRemoteUpstreams(stateDir string, newByFile map[string]map[string]string) error {
+	storePath := filepath.Join(stateDir, remoteUpstreamsFileName)
+	existing := loadRemoteUpstreams(stateDir)
+	for fp, srvMap := range newByFile {
+		if existing[fp] == nil {
+			existing[fp] = make(map[string]string)
+		}
+		for srv, u := range srvMap {
+			if strings.TrimSpace(u) != "" {
+				existing[fp][srv] = u
+			}
+		}
+	}
+
+	var doc remoteUpstreamsStore
+	doc.Version = 1
+	files := make([]string, 0, len(existing))
+	for fp := range existing {
+		files = append(files, fp)
+	}
+	sort.Strings(files)
+	for _, fp := range files {
+		srvMap := existing[fp]
+		names := make([]string, 0, len(srvMap))
+		for s := range srvMap {
+			names = append(names, s)
+		}
+		sort.Strings(names)
+		for _, s := range names {
+			doc.Entries = append(doc.Entries, remoteUpstreamEntry{
+				FilePath:    fp,
+				ServerName:  s,
+				UpstreamURL: srvMap[s],
+			})
+		}
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(doc); err != nil {
+		return err
+	}
+	return atomicWriteFile(storePath, buf.Bytes(), 0o600)
+}
+
+func loadRemoteUpstreams(stateDir string) map[string]map[string]string {
+	out := make(map[string]map[string]string)
+	if strings.TrimSpace(stateDir) == "" {
+		return out
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, remoteUpstreamsFileName))
+	if err != nil {
+		return out
+	}
+	var doc remoteUpstreamsStore
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return out
+	}
+	for _, e := range doc.Entries {
+		fp := canonicalRemoteFilePath(e.FilePath)
+		if fp == "" {
+			fp = filepath.ToSlash(filepath.Clean(e.FilePath))
+		}
+		if e.ServerName == "" || strings.TrimSpace(e.UpstreamURL) == "" {
+			continue
+		}
+		if out[fp] == nil {
+			out[fp] = make(map[string]string)
+		}
+		out[fp][e.ServerName] = e.UpstreamURL
+	}
+	return out
+}
+
+func buildUnwrapUpstreamLookup(filePath, stateDir string, explicit map[string]string, storedByFile map[string]map[string]string) map[string]string {
+	merged := make(map[string]string)
+
+	// Priority 4 (lowest): policy upstream_url from wardcage.yaml / managed.yaml
+	var policyCandidates []string
+	fileDir := filepath.Dir(filepath.Clean(filePath))
+	policyCandidates = append(policyCandidates,
+		filepath.Join(fileDir, "managed.yaml"),
+		filepath.Join(fileDir, "wardcage.yaml"),
+	)
+	if stateDir != "" {
+		policyCandidates = append(policyCandidates,
+			filepath.Join(stateDir, "managed.yaml"),
+			filepath.Join(stateDir, "wardcage.yaml"),
+		)
+	}
+	if envCfg := strings.TrimSpace(os.Getenv("WARDCAGE_CONFIG")); envCfg != "" {
+		policyCandidates = append(policyCandidates, filepath.Clean(envCfg))
+	}
+	for _, p := range policyCandidates {
+		for srvID, u := range readUpstreamURLsFromPolicyYAML(p) {
+			if strings.TrimSpace(u) != "" {
+				merged[srvID] = u
+			}
+		}
+	}
+
+	// Priority 3: <stateDir>/remote_upstreams.json
+	canonPath := canonicalRemoteFilePath(filePath)
+	if fileMap, ok := storedByFile[canonPath]; ok {
+		for srvID, u := range fileMap {
+			if strings.TrimSpace(u) != "" {
+				merged[srvID] = u
+			}
+		}
+	}
+
+	// Priority 2: explicit opts.UpstreamURLs (highest non-backup priority)
+	for srvID, u := range explicit {
+		if strings.TrimSpace(u) != "" {
+			merged[srvID] = u
+		}
+	}
+
+	return merged
+}
+
+func readUpstreamURLsFromPolicyYAML(path string) map[string]string {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if cfg, err := config.Load(path); err == nil && cfg != nil {
+		out := make(map[string]string)
+		for id, srv := range cfg.Servers {
+			if strings.TrimSpace(srv.UpstreamURL) != "" {
+				out[id] = srv.UpstreamURL
+			}
+		}
+		return out
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Servers map[string]struct {
+			UpstreamURL string `yaml:"upstream_url"`
+		} `yaml:"servers"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil
+	}
+	out := make(map[string]string)
+	for id, srv := range doc.Servers {
+		if strings.TrimSpace(srv.UpstreamURL) != "" {
+			out[id] = srv.UpstreamURL
+		}
+	}
+	return out
 }
 
 // --- JSON / JSONC transformation ---
@@ -465,6 +823,7 @@ type tomlServerSpans struct {
 	name     string
 	cmdSpan  *tomlFieldSpan
 	argsSpan *tomlFieldSpan
+	urlSpan  *tomlFieldSpan
 }
 
 type tomlTextEdit struct {
@@ -474,6 +833,14 @@ type tomlTextEdit struct {
 }
 
 func transformTOMLConfig(filePath, format string, data []byte, wrap bool, binaryPath, absConfigPath string) ([]byte, ConfigTransformFileResult, error) {
+	return transformTOMLConfigWithOptions(filePath, format, data, TransformConfigOptions{
+		Wrap:          wrap,
+		BinaryPath:    binaryPath,
+		AbsConfigPath: absConfigPath,
+	})
+}
+
+func transformTOMLConfigWithOptions(filePath, format string, data []byte, opts TransformConfigOptions) ([]byte, ConfigTransformFileResult, error) {
 	res := ConfigTransformFileResult{
 		FilePath: filePath,
 		Format:   format,
@@ -508,23 +875,57 @@ func transformTOMLConfig(filePath, format string, data []byte, wrap bool, binary
 		res.SecretWarnings = append(res.SecretWarnings, collectSecretWarnings(srv)...)
 
 		if sp.cmdSpan == nil || strings.TrimSpace(srv.Command) == "" {
-			if srv.URL != "" {
-				res.SkippedServers = append(res.SkippedServers, name)
+			if sp.urlSpan != nil && strings.TrimSpace(srv.URL) != "" {
+				if opts.Wrap {
+					if !opts.WrapRemote || isWrappedHTTPURL(srv.URL) {
+						res.SkippedServers = append(res.SkippedServers, name)
+						continue
+					}
+					proxyURL := buildRemoteProxyURL(opts.ProxyPort, name)
+					edits = append(edits, tomlTextEdit{
+						start:       sp.urlSpan.valStart,
+						end:         sp.urlSpan.valEnd,
+						replacement: strconv.Quote(proxyURL),
+					})
+					if res.wrappedRemoteUpstreams == nil {
+						res.wrappedRemoteUpstreams = make(map[string]string)
+					}
+					res.wrappedRemoteUpstreams[name] = srv.URL
+					res.WrappedServers = append(res.WrappedServers, name)
+					res.Changed = true
+				} else {
+					if !isWrappedHTTPURL(srv.URL) {
+						res.SkippedServers = append(res.SkippedServers, name)
+						continue
+					}
+					origURL, ok := lookupUpstreamURL(name, srv.URL, opts.UpstreamURLs)
+					if !ok {
+						res.SkippedServers = append(res.SkippedServers, name)
+						continue
+					}
+					edits = append(edits, tomlTextEdit{
+						start:       sp.urlSpan.valStart,
+						end:         sp.urlSpan.valEnd,
+						replacement: strconv.Quote(origURL),
+					})
+					res.UnwrappedServers = append(res.UnwrappedServers, name)
+					res.Changed = true
+				}
 			}
 			continue
 		}
 
 		alreadyWrapped := isWrappedWithWardCage(srv.Command, srv.Args)
-		if wrap {
+		if opts.Wrap {
 			if alreadyWrapped {
 				res.SkippedServers = append(res.SkippedServers, name)
 				continue
 			}
-			wrapperArgs := buildWrapperArgs(absConfigPath, name, srv.Command, srv.Args)
+			wrapperArgs := buildWrapperArgs(opts.AbsConfigPath, name, srv.Command, srv.Args)
 			edits = append(edits, tomlTextEdit{
 				start:       sp.cmdSpan.valStart,
 				end:         sp.cmdSpan.valEnd,
-				replacement: strconv.Quote(binaryPath),
+				replacement: strconv.Quote(opts.BinaryPath),
 			})
 			formattedArgs := formatTOMLStringArray(wrapperArgs)
 			if sp.argsSpan != nil {
@@ -782,6 +1183,12 @@ func scanTOMLServerSpans(text string) (map[string]*tomlServerSpans, []string, er
 				sp.cmdSpan = fspan
 			case "args":
 				sp.argsSpan = fspan
+			case "url":
+				sp.urlSpan = fspan
+			case "serverUrl":
+				if sp.urlSpan == nil {
+					sp.urlSpan = fspan
+				}
 			}
 		}
 	}
@@ -850,6 +1257,12 @@ func scanTOMLInlineServerSpans(p *tomlParser, sp *tomlServerSpans) error {
 				sp.cmdSpan = fspan
 			case "args":
 				sp.argsSpan = fspan
+			case "url":
+				sp.urlSpan = fspan
+			case "serverUrl":
+				if sp.urlSpan == nil {
+					sp.urlSpan = fspan
+				}
 			}
 		}
 

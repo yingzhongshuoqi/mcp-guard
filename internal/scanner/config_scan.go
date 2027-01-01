@@ -732,6 +732,10 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 			}
 		}
 
+		if srv.URL != "" {
+			findings = append(findings, collectURLSecretFindings(filePath, format, srv)...)
+		}
+
 		// 3. Unwrapped bare MCP server.
 		if srv.Command != "" && !isWrappedWithWardCage(srv.Command, srv.Args) {
 			cmdLine := formatWrapCommand(srv.Name, srv.Command, srv.Args)
@@ -746,20 +750,194 @@ func evaluateParsedServers(filePath, format, homeDir string, servers []parsedMCP
 				Remediation: cmdLine,
 			})
 		} else if srv.Command == "" && srv.URL != "" && !isWrappedHTTPURL(srv.URL) {
+			safeURL := redactURLSecrets(srv.URL)
 			findings = append(findings, ConfigFinding{
 				FilePath:    filePath,
 				Format:      format,
 				ServerName:  srv.Name,
 				RuleID:      ConfigRuleUnwrappedServer,
 				Severity:    SeverityMedium,
-				Description: fmt.Sprintf("Remote MCP server %q connects directly to %q without wardcage proxy", srv.Name, srv.URL),
-				Excerpt:     srv.URL,
+				Description: fmt.Sprintf("Remote MCP server %q connects directly to %q without wardcage proxy", srv.Name, safeURL),
+				Excerpt:     safeURL,
 				Remediation: fmt.Sprintf("Route via wardcage proxy: http://127.0.0.1:8787/mcp/%s", srv.Name),
 			})
 		}
 	}
 
 	return findings
+}
+
+func isSensitiveURLQueryParam(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	switch lower {
+	case "token", "access_token", "auth_token", "api_key", "apikey", "api-key",
+		"secret", "secret_key", "client_secret", "password", "passwd", "pass",
+		"key", "auth", "credential", "credentials", "bearer", "jwt", "pat", "sig":
+		return true
+	}
+	for _, sfx := range []string{"_token", "-token", "_key", "-key", "_secret", "-secret", "_password", "-password", "_auth", "-auth"} {
+		if strings.HasSuffix(lower, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStaticVersionOrFlagValue(lower string) bool {
+	if lower == "0" || lower == "1" {
+		return true
+	}
+	if strings.HasPrefix(lower, "v") && len(lower) >= 2 && lower[1] >= '0' && lower[1] <= '9' {
+		for i := 2; i < len(lower); i++ {
+			c := lower[i]
+			if !((c >= '0' && c <= '9') || c == '.') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isBenignURLQuerySecretValue(val string) bool {
+	lower := strings.ToLower(strings.TrimSpace(val))
+	if lower == "" || isSecretPlaceholder(lower) || benignConfigValues[lower] {
+		return true
+	}
+	return isStaticVersionOrFlagValue(lower)
+}
+
+func collectURLSecretFindings(filePath, format string, srv parsedMCPServer) []ConfigFinding {
+	trimmed := strings.TrimSpace(srv.URL)
+	if trimmed == "" {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return nil
+	}
+
+	var findings []ConfigFinding
+	if u.User != nil {
+		user := u.User.Username()
+		if pass, hasPass := u.User.Password(); hasPass {
+			if strings.TrimSpace(pass) != "" && !isSecretPlaceholder(pass) {
+				masked := maskSecret(pass)
+				findings = append(findings, ConfigFinding{
+					FilePath:    filePath,
+					Format:      format,
+					ServerName:  srv.Name,
+					RuleID:      ConfigRulePlaintextSecret,
+					Severity:    SeverityCritical,
+					Description: fmt.Sprintf("Plaintext credential detected in server %q URL userinfo (masked: %s)", srv.Name, masked),
+					Excerpt:     fmt.Sprintf("url_userinfo=%s:%s@%s", user, masked, u.Host),
+					Remediation: fmt.Sprintf("Remove embedded password from server %q URL and inject via wardcage headers/env", srv.Name),
+				})
+			}
+		} else if strings.TrimSpace(user) != "" && !isSecretPlaceholder(user) {
+			if hasConfigSecretCue(user) && (getKnownSecretValueRe().MatchString(user) || getEmbeddedSecretValueRe().MatchString(user)) {
+				masked := maskSecret(user)
+				findings = append(findings, ConfigFinding{
+					FilePath:    filePath,
+					Format:      format,
+					ServerName:  srv.Name,
+					RuleID:      ConfigRulePlaintextSecret,
+					Severity:    SeverityCritical,
+					Description: fmt.Sprintf("Plaintext credential detected in server %q URL userinfo (masked: %s)", srv.Name, masked),
+					Excerpt:     fmt.Sprintf("url_userinfo=%s@%s", masked, u.Host),
+					Remediation: fmt.Sprintf("Remove embedded credential from server %q URL and inject via wardcage headers/env", srv.Name),
+				})
+			}
+		}
+	}
+
+	q := u.Query()
+	if len(q) > 0 {
+		qKeys := make([]string, 0, len(q))
+		for k := range q {
+			qKeys = append(qKeys, k)
+		}
+		sort.Strings(qKeys)
+		for _, qk := range qKeys {
+			sensitiveKey := isSensitiveURLQueryParam(qk)
+			for _, qv := range q[qk] {
+				tv := strings.TrimSpace(qv)
+				if tv == "" || isSecretPlaceholder(tv) {
+					continue
+				}
+				matched := false
+				if sensitiveKey {
+					matched = !isBenignURLQuerySecretValue(tv)
+				} else if hasConfigSecretCue(tv) && (getKnownSecretValueRe().MatchString(tv) || getEmbeddedSecretValueRe().MatchString(tv)) {
+					matched = true
+				}
+				if matched {
+					masked := maskSecret(tv)
+					findings = append(findings, ConfigFinding{
+						FilePath:    filePath,
+						Format:      format,
+						ServerName:  srv.Name,
+						RuleID:      ConfigRulePlaintextSecret,
+						Severity:    SeverityCritical,
+						Description: fmt.Sprintf("Plaintext secret detected in server %q URL query parameter %q (masked: %s)", srv.Name, qk, masked),
+						Excerpt:     fmt.Sprintf("%s=%s", qk, masked),
+						Remediation: fmt.Sprintf("Remove plaintext %s from server %q URL query and inject via wardcage headers/env", qk, srv.Name),
+					})
+				}
+			}
+		}
+	}
+
+	return findings
+}
+
+func redactURLSecrets(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil {
+		return trimmed
+	}
+	changed := false
+	if u.User != nil {
+		user := u.User.Username()
+		if pass, hasPass := u.User.Password(); hasPass && strings.TrimSpace(pass) != "" && !isSecretPlaceholder(pass) {
+			u.User = url.UserPassword(user, maskSecret(pass))
+			changed = true
+		} else if !hasPass && strings.TrimSpace(user) != "" && !isSecretPlaceholder(user) &&
+			hasConfigSecretCue(user) && (getKnownSecretValueRe().MatchString(user) || getEmbeddedSecretValueRe().MatchString(user)) {
+			u.User = url.User(maskSecret(user))
+			changed = true
+		}
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		qChanged := false
+		for k, vals := range q {
+			sensitiveKey := isSensitiveURLQueryParam(k)
+			for i, v := range vals {
+				tv := strings.TrimSpace(v)
+				if tv == "" || isSecretPlaceholder(tv) {
+					continue
+				}
+				if (sensitiveKey && !isBenignURLQuerySecretValue(tv)) ||
+					(hasConfigSecretCue(tv) && (getKnownSecretValueRe().MatchString(tv) || getEmbeddedSecretValueRe().MatchString(tv))) {
+					vals[i] = maskSecret(tv)
+					qChanged = true
+				}
+			}
+			if qChanged {
+				q[k] = vals
+			}
+		}
+		if qChanged {
+			u.RawQuery = q.Encode()
+			changed = true
+		}
+	}
+	if !changed {
+		return trimmed
+	}
+	return u.String()
 }
 
 // IsWrappedWithWardCage reports whether command/args invoke wardcage wrap.
@@ -1604,6 +1782,12 @@ func applyTOMLServerField(srv *parsedMCPServer, subPath []string, val any) {
 		}
 	case "url":
 		if len(subPath) == 1 {
+			if s, ok := val.(string); ok {
+				srv.URL = s
+			}
+		}
+	case "serverUrl":
+		if len(subPath) == 1 && srv.URL == "" {
 			if s, ok := val.(string); ok {
 				srv.URL = s
 			}

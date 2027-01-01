@@ -40,8 +40,16 @@ type jsonTextEdit struct {
 
 // transformJSONCLossless applies wrap or unwrap edits to JSON/JSONC bytes using
 // single-pass lexical span tracking so comments, trailing commas, key order,
-// indentation, and EOLs outside edited "command"/"args" spans are preserved byte-for-byte.
+// indentation, and EOLs outside edited "command"/"args"/"url"/"serverUrl" spans are preserved byte-for-byte.
 func transformJSONCLossless(filePath, format string, data []byte, wrap bool, binaryPath, absConfigPath string) ([]byte, ConfigTransformFileResult, error) {
+	return transformJSONCLosslessWithOptions(filePath, format, data, TransformConfigOptions{
+		Wrap:          wrap,
+		BinaryPath:    binaryPath,
+		AbsConfigPath: absConfigPath,
+	})
+}
+
+func transformJSONCLosslessWithOptions(filePath, format string, data []byte, opts TransformConfigOptions) ([]byte, ConfigTransformFileResult, error) {
 	res := ConfigTransformFileResult{
 		FilePath: filePath,
 		Format:   format,
@@ -76,7 +84,7 @@ func transformJSONCLossless(filePath, format string, data []byte, wrap bool, bin
 	var edits []jsonTextEdit
 
 	for _, srvSpan := range serverSpans {
-		srv, cmdProp, argsProp, err := extractServerFromSpan(text, srvSpan)
+		srv, cmdProp, argsProp, urlProp, err := extractServerFromSpan(text, srvSpan)
 		if err != nil {
 			return nil, res, fmt.Errorf("%s: %w", filePath, err)
 		}
@@ -84,22 +92,64 @@ func transformJSONCLossless(filePath, format string, data []byte, wrap bool, bin
 		res.SecretWarnings = append(res.SecretWarnings, collectSecretWarnings(srv)...)
 
 		if srv.Command == "" {
-			if srv.URL != "" {
-				res.SkippedServers = append(res.SkippedServers, srv.Name)
+			if srv.URL != "" && urlProp != nil {
+				if opts.Wrap {
+					if !opts.WrapRemote || isWrappedHTTPURL(srv.URL) {
+						res.SkippedServers = append(res.SkippedServers, srv.Name)
+						continue
+					}
+					proxyURL := buildRemoteProxyURL(opts.ProxyPort, srv.Name)
+					urlJSON, err := marshalJSONNoEscape(proxyURL)
+					if err != nil {
+						return nil, res, fmt.Errorf("encode proxy url for %q: %w", srv.Name, err)
+					}
+					edits = append(edits, jsonTextEdit{
+						start:       urlProp.valStart,
+						end:         urlProp.valEnd,
+						replacement: urlJSON,
+					})
+					if res.wrappedRemoteUpstreams == nil {
+						res.wrappedRemoteUpstreams = make(map[string]string)
+					}
+					res.wrappedRemoteUpstreams[srv.Name] = srv.URL
+					res.WrappedServers = append(res.WrappedServers, srv.Name)
+					res.Changed = true
+				} else {
+					if !isWrappedHTTPURL(srv.URL) {
+						res.SkippedServers = append(res.SkippedServers, srv.Name)
+						continue
+					}
+					origURL, ok := lookupUpstreamURL(srv.Name, srv.URL, opts.UpstreamURLs)
+					if !ok {
+						res.SkippedServers = append(res.SkippedServers, srv.Name)
+						continue
+					}
+					urlJSON, err := marshalJSONNoEscape(origURL)
+					if err != nil {
+						return nil, res, fmt.Errorf("encode upstream url for %q: %w", srv.Name, err)
+					}
+					edits = append(edits, jsonTextEdit{
+						start:       urlProp.valStart,
+						end:         urlProp.valEnd,
+						replacement: urlJSON,
+					})
+					res.UnwrappedServers = append(res.UnwrappedServers, srv.Name)
+					res.Changed = true
+				}
 			}
 			continue
 		}
 
 		alreadyWrapped := isWrappedWithWardCage(srv.Command, srv.Args)
-		if wrap {
+		if opts.Wrap {
 			if alreadyWrapped {
 				res.SkippedServers = append(res.SkippedServers, srv.Name)
 				continue
 			}
-			wrapperArgs := buildWrapperArgs(absConfigPath, srv.Name, srv.Command, srv.Args)
+			wrapperArgs := buildWrapperArgs(opts.AbsConfigPath, srv.Name, srv.Command, srv.Args)
 			if srv.IsCommandArray {
 				newCmd := make([]string, 0, 1+len(wrapperArgs))
-				newCmd = append(newCmd, binaryPath)
+				newCmd = append(newCmd, opts.BinaryPath)
 				newCmd = append(newCmd, wrapperArgs...)
 				arrJSON, err := marshalJSONNoEscape(newCmd)
 				if err != nil {
@@ -111,7 +161,7 @@ func transformJSONCLossless(filePath, format string, data []byte, wrap bool, bin
 					replacement: arrJSON,
 				})
 			} else {
-				cmdJSON, err := marshalJSONNoEscape(binaryPath)
+				cmdJSON, err := marshalJSONNoEscape(opts.BinaryPath)
 				if err != nil {
 					return nil, res, fmt.Errorf("encode command for %q: %w", srv.Name, err)
 				}
@@ -360,7 +410,7 @@ func buildDeletePropEdits(text string, srvSpan jsonServerSpan, target *jsonPropS
 	return edits
 }
 
-func extractServerFromSpan(text string, sp jsonServerSpan) (parsedMCPServer, *jsonPropSpan, *jsonPropSpan, error) {
+func extractServerFromSpan(text string, sp jsonServerSpan) (parsedMCPServer, *jsonPropSpan, *jsonPropSpan, *jsonPropSpan, error) {
 	srv := parsedMCPServer{
 		Name:    sp.name,
 		Env:     make(map[string]string),
@@ -368,6 +418,7 @@ func extractServerFromSpan(text string, sp jsonServerSpan) (parsedMCPServer, *js
 	}
 	var cmdProp *jsonPropSpan
 	var argsProp *jsonPropSpan
+	var urlProp *jsonPropSpan
 
 	for i := range sp.props {
 		p := &sp.props[i]
@@ -408,12 +459,14 @@ func extractServerFromSpan(text string, sp jsonServerSpan) (parsedMCPServer, *js
 			var u string
 			if err := json.Unmarshal(rawVal, &u); err == nil && strings.TrimSpace(u) != "" {
 				srv.URL = u
+				urlProp = p
 			}
 		case "serverUrl":
 			if srv.URL == "" {
 				var u string
 				if err := json.Unmarshal(rawVal, &u); err == nil && strings.TrimSpace(u) != "" {
 					srv.URL = u
+					urlProp = p
 				}
 			}
 		case "env", "environment":
@@ -437,7 +490,7 @@ func extractServerFromSpan(text string, sp jsonServerSpan) (parsedMCPServer, *js
 		}
 	}
 
-	return srv, cmdProp, argsProp, nil
+	return srv, cmdProp, argsProp, urlProp, nil
 }
 
 func marshalJSONNoEscape(v any) (string, error) {

@@ -63,6 +63,13 @@ func NewNamespaceMapper() *NamespaceMapper {
 // updates the mapper for serverID, and rewrites tools[i].name to <server_id>__<raw_name>
 // when prefixEnabled && serverID != "" while preserving all other JSON fields losslessly.
 func (m *NamespaceMapper) RewriteToolsList(serverID string, result json.RawMessage, prefixEnabled bool) (json.RawMessage, error) {
+	return m.RewriteToolsListPage(serverID, result, prefixEnabled, false)
+}
+
+// RewriteToolsListPage validates tool names and updates the mapper for a single tools/list page.
+// When mergeWithExisting is true, previously mapped tools on other pages of the same serverID
+// are preserved instead of clearing the server mapping before committing.
+func (m *NamespaceMapper) RewriteToolsListPage(serverID string, result json.RawMessage, prefixEnabled bool, mergeWithExisting bool) (json.RawMessage, error) {
 	if len(bytes.TrimSpace(result)) == 0 {
 		return nil, &protocol.ProtocolError{
 			Code:    protocol.ErrInvalidRequest,
@@ -80,10 +87,12 @@ func (m *NamespaceMapper) RewriteToolsList(serverID string, result json.RawMessa
 
 	toolsRaw, hasTools := resultObj["tools"]
 	if !hasTools {
-		// No tools array -> clear any previous tools for serverID and pass through losslessly.
-		m.mu.Lock()
-		m.deleteServerLocked(serverID)
-		m.mu.Unlock()
+		// No tools array -> clear previous tools only when replacing full catalog.
+		if !mergeWithExisting {
+			m.mu.Lock()
+			m.deleteServerLocked(serverID)
+			m.mu.Unlock()
+		}
 		return append([]byte(nil), result...), nil
 	}
 
@@ -163,11 +172,20 @@ func (m *NamespaceMapper) RewriteToolsList(serverID string, result json.RawMessa
 		}
 		seenLowerExposed[lowerExposed] = exposed
 
-		if existing, exists := m.lowerExposed[lowerExposed]; exists && existing.ServerID != serverID {
-			m.mu.RUnlock()
-			return nil, &protocol.ProtocolError{
-				Code:    protocol.ErrToolShadowingOrConflict,
-				Message: fmt.Sprintf("cross-server tool name collision on %q (existing server %q, new server %q)", exposed, existing.ServerID, serverID),
+		if existing, exists := m.lowerExposed[lowerExposed]; exists {
+			if existing.ServerID != serverID {
+				m.mu.RUnlock()
+				return nil, &protocol.ProtocolError{
+					Code:    protocol.ErrToolShadowingOrConflict,
+					Message: fmt.Sprintf("cross-server tool name collision on %q (existing server %q, new server %q)", exposed, existing.ServerID, serverID),
+				}
+			}
+			if mergeWithExisting && existing.RawName != rawName {
+				m.mu.RUnlock()
+				return nil, &protocol.ProtocolError{
+					Code:    protocol.ErrToolShadowingOrConflict,
+					Message: fmt.Sprintf("duplicate or case-colliding tool name %q and %q on server %q", existing.RawName, rawName, serverID),
+				}
 			}
 		}
 
@@ -206,9 +224,17 @@ func (m *NamespaceMapper) RewriteToolsList(serverID string, result json.RawMessa
 
 	// Atomically commit new server mappings only after validation and marshaling succeed.
 	m.mu.Lock()
-	m.deleteServerLocked(serverID)
+	if !mergeWithExisting {
+		m.deleteServerLocked(serverID)
+	}
 	for _, entry := range pending {
 		target := TargetTool{ServerID: serverID, RawName: entry.rawName}
+		if mergeWithExisting {
+			if oldExp, ok := m.rawToExposed[target]; ok && oldExp != entry.exposed {
+				delete(m.exposedToTarget, oldExp)
+				delete(m.lowerExposed, strings.ToLower(oldExp))
+			}
+		}
 		m.exposedToTarget[entry.exposed] = target
 		m.lowerExposed[strings.ToLower(entry.exposed)] = target
 		m.rawToExposed[target] = entry.exposed

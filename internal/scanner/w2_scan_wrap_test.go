@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -857,5 +858,279 @@ command = "python" # keep trailing comment on wrap
 	}
 	if parsedAfter[2].Command != "python" || len(parsedAfter[2].Args) != 0 {
 		t.Fatalf("table_cmd mismatch after unwrap: %+v", parsedAfter[2])
+	}
+}
+
+func TestM1D_ConfigScan_URLSecrets_And_ZeroFP(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "mcp.json")
+	passSecret := "s3cr3t" + "_pass_999"
+	tokSecret := "tok_" + "live_secret_888"
+	apiKeySecret := "ak_" + "prod_value_777"
+
+	rawCfg := `{
+  "mcpServers": {
+    "bad_userinfo": {
+      "url": "https://admin:` + passSecret + `@mcp.example.com/sse"
+    },
+    "bad_query": {
+      "url": "https://mcp.example.com/sse?v=2&token=` + tokSecret + `&api_key=` + apiKeySecret + `"
+    },
+    "benign_remote": {
+      "url": "https://mcp.example.com/sse?v=2&key=v2&auth=oauth&token=${API_TOKEN}"
+    },
+    "benign_git_user": {
+      "url": "https://git@github.com/org/mcp.git"
+    }
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := ScanConfig(ConfigScanOptions{Paths: []string{cfgPath}})
+	if err != nil {
+		t.Fatalf("ScanConfig: %v", err)
+	}
+
+	var sawUserinfo, sawToken, sawAPIKey, sawBenignFalse bool
+	for _, f := range rep.Findings {
+		if f.RuleID == ConfigRulePlaintextSecret {
+			switch f.ServerName {
+			case "bad_userinfo":
+				sawUserinfo = true
+			case "bad_query":
+				if strings.Contains(f.Excerpt, "token=") {
+					sawToken = true
+				}
+				if strings.Contains(f.Excerpt, "api_key=") {
+					sawAPIKey = true
+				}
+			case "benign_remote", "benign_git_user":
+				sawBenignFalse = true
+			}
+		}
+	}
+	if !sawUserinfo || !sawToken || !sawAPIKey {
+		t.Fatalf("expected URL userinfo + query secrets detected, got %+v", rep.Findings)
+	}
+	if sawBenignFalse {
+		t.Fatalf("benign URL parameters/userinfo triggered false positive: %+v", rep.Findings)
+	}
+
+	// Verify plaintext secrets never appear unmasked in terminal, JSON, or SARIF outputs.
+	term := FormatReportTerminal(rep)
+	jsonBytes, err := FormatReportJSON(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sarifBytes, err := FormatReportSARIF(rep, "0.5.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sec := range []string{passSecret, tokSecret, apiKeySecret} {
+		if strings.Contains(term, sec) || strings.Contains(string(jsonBytes), sec) || strings.Contains(string(sarifBytes), sec) {
+			t.Fatalf("scan report leaked plaintext URL secret %q", sec)
+		}
+	}
+}
+
+func TestM1D_WrapRemote_JSONC_TOML_HeadersAndUnwrapPriority(t *testing.T) {
+	homeDir := t.TempDir()
+	stateDir := filepath.Join(homeDir, ".wardcage")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	t.Setenv("WARDCAGE_STATE_DIR", stateDir)
+
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	policyPath := filepath.Join(stateDir, "managed.yaml")
+	if err := os.WriteFile(policyPath, []byte(`version: 1
+daemon:
+  listen: 127.0.0.1:9797
+servers:
+  oc_remote:
+    transport: streamable-http
+    upstream_url: https://policy-fallback.example.com/mcp
+  toml_remote:
+    transport: streamable-http
+    upstream_url: https://toml-policy.example.com/mcp
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	jsoncPath := filepath.Join(homeDir, ".config", "opencode", "opencode.jsonc")
+	tomlPath := filepath.Join(homeDir, ".codex", "config.toml")
+	antigravityPath := filepath.Join(homeDir, ".gemini", "antigravity", "mcp_config.json")
+
+	origJSONC := `{
+  // OpenCode remote comment
+  "mcp": {
+    "oc_remote": {
+      "type": "remote",
+      "url": "https://api.example.com/mcp", // keep comment
+      "headers": {
+        "Authorization": "Bearer ${env:API_KEY}",
+        "X-Tenant": "acme",
+      },
+    },
+  },
+}
+`
+	origTOML := `# Codex remote
+[mcp_servers.toml_remote]
+url = "https://toml.example.com/mcp" # inline url comment
+
+[mcp_servers.toml_remote.headers]
+X-Custom = "val-1"
+`
+	origAG := `{
+  "mcpServers": {
+    "ag_remote": {
+      "serverUrl": "https://ag.example.com/mcp",
+      "headers": {
+        "X-AG": "keep-me"
+      }
+    }
+  }
+}
+`
+	for p, body := range map[string]string{
+		jsoncPath:       origJSONC,
+		tomlPath:        origTOML,
+		antigravityPath: origAG,
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Default WrapRemote=false skips remote servers without altering files.
+	skipRep, err := WrapConfig(WrapConfigOptions{
+		HomeDir:    homeDir,
+		ConfigPath: policyPath,
+		StateDir:   stateDir,
+	})
+	if err != nil {
+		t.Fatalf("WrapConfig(default): %v", err)
+	}
+	for _, fr := range skipRep.Files {
+		if fr.Changed || len(fr.WrappedServers) != 0 || len(fr.SkippedServers) == 0 {
+			t.Fatalf("expected remote servers skipped when WrapRemote=false, got %+v", fr)
+		}
+	}
+
+	// 2. WrapRemote=true wraps JSON/JSONC/TOML, preserves headers & comments, uses daemon.listen port 9797,
+	//    and persists remote_upstreams.json (0600).
+	wrapRep, err := WrapConfig(WrapConfigOptions{
+		HomeDir:    homeDir,
+		ConfigPath: policyPath,
+		StateDir:   stateDir,
+		WrapRemote: true,
+	})
+	if err != nil {
+		t.Fatalf("WrapConfig(WrapRemote): %v", err)
+	}
+	for _, fr := range wrapRep.Files {
+		if !fr.Changed || len(fr.WrappedServers) != 1 {
+			t.Fatalf("expected 1 wrapped remote server in %s, got %+v", fr.FilePath, fr)
+		}
+	}
+
+	gotJSONC, _ := os.ReadFile(jsoncPath)
+	if !strings.Contains(string(gotJSONC), `"http://127.0.0.1:9797/mcp/oc_remote"`) ||
+		!strings.Contains(string(gotJSONC), `"Authorization": "Bearer ${env:API_KEY}"`) ||
+		!strings.Contains(string(gotJSONC), `// OpenCode remote comment`) ||
+		!strings.Contains(string(gotJSONC), `// keep comment`) {
+		t.Fatalf("wrapped JSONC remote mismatch:\n%s", string(gotJSONC))
+	}
+
+	gotTOML, _ := os.ReadFile(tomlPath)
+	if !strings.Contains(string(gotTOML), `url = "http://127.0.0.1:9797/mcp/toml_remote" # inline url comment`) ||
+		!strings.Contains(string(gotTOML), `X-Custom = "val-1"`) {
+		t.Fatalf("wrapped TOML remote mismatch:\n%s", string(gotTOML))
+	}
+
+	gotAG, _ := os.ReadFile(antigravityPath)
+	if !strings.Contains(string(gotAG), `"serverUrl": "http://127.0.0.1:9797/mcp/ag_remote"`) ||
+		!strings.Contains(string(gotAG), `"X-AG": "keep-me"`) {
+		t.Fatalf("wrapped Antigravity serverUrl mismatch:\n%s", string(gotAG))
+	}
+
+	// Verify remote_upstreams.json exists with 0600 permissions (POSIX).
+	upstreamsPath := filepath.Join(stateDir, "remote_upstreams.json")
+	info, err := os.Stat(upstreamsPath)
+	if err != nil {
+		t.Fatalf("expected remote_upstreams.json: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("remote_upstreams.json permissions too broad: %o", info.Mode().Perm())
+	}
+
+	// 3. Unwrap priority test:
+	//    Priority 2 (UpstreamURLs) > Priority 3 (remote_upstreams.json) > Priority 4 (managed.yaml)
+	if _, err := UnwrapConfig(UnwrapConfigOptions{
+		Path:         jsoncPath,
+		StateDir:     stateDir,
+		UpstreamURLs: map[string]string{"oc_remote": "https://explicit-override.example.com/mcp"},
+	}); err != nil {
+		t.Fatalf("UnwrapConfig(explicit UpstreamURLs): %v", err)
+	}
+	afterExplicit, _ := os.ReadFile(jsoncPath)
+	if !strings.Contains(string(afterExplicit), `"https://explicit-override.example.com/mcp"`) {
+		t.Fatalf("expected explicit UpstreamURLs priority to win, got:\n%s", string(afterExplicit))
+	}
+
+	// Priority 3: remote_upstreams.json beats managed.yaml fallback on tomlPath
+	if _, err := UnwrapConfig(UnwrapConfigOptions{
+		Path:     tomlPath,
+		StateDir: stateDir,
+	}); err != nil {
+		t.Fatalf("UnwrapConfig(remote_upstreams.json): %v", err)
+	}
+	afterStored, _ := os.ReadFile(tomlPath)
+	if !strings.Contains(string(afterStored), `url = "https://toml.example.com/mcp"`) {
+		t.Fatalf("expected remote_upstreams.json to restore original URL over policy fallback, got:\n%s", string(afterStored))
+	}
+
+	// Priority 1: --from-backup restores exact original bytes on antigravityPath
+	if _, err := UnwrapConfig(UnwrapConfigOptions{
+		Path:       antigravityPath,
+		StateDir:   stateDir,
+		FromBackup: true,
+	}); err != nil {
+		t.Fatalf("UnwrapConfig(--from-backup): %v", err)
+	}
+	afterBackup, _ := os.ReadFile(antigravityPath)
+	if string(afterBackup) != origAG {
+		t.Fatalf("expected --from-backup to restore exact bytes:\ngot:\n%s\nwant:\n%s", string(afterBackup), origAG)
+	}
+
+	// Priority 4: when remote_upstreams.json is deleted, policy upstream_url restores wrapped URL
+	_ = os.Remove(upstreamsPath)
+	wrappedBytes, _, err := TransformConfigBytesWithOptions(tomlPath, "toml", []byte(origTOML), TransformConfigOptions{
+		Wrap:       true,
+		WrapRemote: true,
+		ProxyPort:  9797,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tomlPath, wrappedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UnwrapConfig(UnwrapConfigOptions{
+		Path:     tomlPath,
+		StateDir: stateDir,
+	}); err != nil {
+		t.Fatalf("UnwrapConfig(policy fallback): %v", err)
+	}
+	afterPolicyFallback, _ := os.ReadFile(tomlPath)
+	if !strings.Contains(string(afterPolicyFallback), `url = "https://toml-policy.example.com/mcp"`) {
+		t.Fatalf("expected policy upstream_url fallback, got:\n%s", string(afterPolicyFallback))
 	}
 }

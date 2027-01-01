@@ -230,10 +230,18 @@ func ClassifyDriftLevel(oldSnap, newSnap string, poisonFindings []ScanFinding) i
 		}
 	}
 
-	// Top-level description only permits whitespace-only differences.
+	isResourceOrPrompt := isResourceOrPromptSnapshot(oldObj, newObj)
+
+	// Top-level description only permits whitespace-only differences for tools;
+	// resources/prompts with non-whitespace description tweaks (and zero poison findings)
+	// qualify for Level 1 (PENDING_TRUST) rather than Level 2 whole-catalog block.
+	descLevel1 := false
 	if !canonicalEqual(oldObj["description"], newObj["description"]) {
 		if !isWhitespaceOnlyStringDiff(oldObj["description"], newObj["description"]) {
-			return 2
+			if !isResourceOrPrompt {
+				return 2
+			}
+			descLevel1 = true
 		}
 	}
 
@@ -250,12 +258,21 @@ func ClassifyDriftLevel(oldSnap, newSnap string, poisonFindings []ScanFinding) i
 	outputEqual := canonicalEqual(oldObj["outputSchema"], newObj["outputSchema"])
 	annotEqual := canonicalEqual(oldObj["annotations"], newObj["annotations"])
 
+	if isResourceOrPrompt {
+		if !schemaEqual || !outputEqual || !annotEqual {
+			return 2
+		}
+		if descLevel1 {
+			return 1
+		}
+		return 0
+	}
+
 	if schemaEqual && outputEqual && annotEqual {
 		return 0
 	}
 
-	// Resources and prompts do not support Level 1 tool schema/annotation evolution;
-	// any structural change outside harmless metadata/title/whitespace is Level 2.
+	// Unknown non-tool kind snapshots do not support Level 1 evolution.
 	if oldObj["kind"] != nil || newObj["kind"] != nil {
 		return 2
 	}
@@ -283,6 +300,19 @@ func ClassifyDriftLevel(oldSnap, newSnap string, poisonFindings []ScanFinding) i
 	}
 
 	return 1
+}
+
+func isResourceOrPromptSnapshot(oldObj, newObj map[string]any) bool {
+	kind, _ := oldObj["kind"].(string)
+	newKind, _ := newObj["kind"].(string)
+	if kind != newKind {
+		return false
+	}
+	switch kind {
+	case "resource", "resourceTemplate", "prompt":
+		return true
+	}
+	return false
 }
 
 func isWhitespaceOnlyStringDiff(a, b any) bool {
