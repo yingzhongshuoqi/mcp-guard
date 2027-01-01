@@ -405,3 +405,137 @@ func TestResolveWindowsCmdWrapper_AndBatchValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestTryResolveWindowsNodeEntry(t *testing.T) {
+	nodeDir := t.TempDir()
+	nodeExe := filepath.Join(nodeDir, "node.exe")
+	if err := os.WriteFile(nodeExe, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	npxCmd := filepath.Join(nodeDir, "npx.cmd")
+	npmCmd := filepath.Join(nodeDir, "npm.cmd")
+	pnpmCmd := filepath.Join(nodeDir, "pnpm.cmd")
+	npxCLI := filepath.Join(nodeDir, "node_modules", "npm", "bin", "npx-cli.js")
+	npmCLI := filepath.Join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js")
+	pnpmCLI := filepath.Join(nodeDir, "node_modules", "pnpm", "bin", "pnpm.cjs")
+	for _, p := range []string{npxCLI, npmCLI, pnpmCLI} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("console.log('ok')"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		cmd     string
+		wantJS  string
+		inArgs  []string
+		wantOK  bool
+	}{
+		{npxCmd, npxCLI, []string{"-y", "@pkg/mcp", `a"b%c`}, true},
+		{npmCmd, npmCLI, []string{"exec", "--", "srv"}, true},
+		{pnpmCmd, pnpmCLI, []string{"dlx", "srv"}, true},
+		{filepath.Join(nodeDir, "other.cmd"), "", []string{"arg"}, false},
+		{filepath.Join(nodeDir, "node.exe"), "", []string{"arg"}, false},
+	}
+	for _, tc := range cases {
+		exe, outArgs, ok := TryResolveWindowsNodeEntry(tc.cmd, tc.inArgs)
+		if ok != tc.wantOK {
+			t.Fatalf("TryResolveWindowsNodeEntry(%q): ok=%v want=%v", tc.cmd, ok, tc.wantOK)
+		}
+		if !ok {
+			continue
+		}
+		if exe != nodeExe {
+			t.Fatalf("exe = %q, want %q", exe, nodeExe)
+		}
+		if len(outArgs) != 1+len(tc.inArgs) || outArgs[0] != tc.wantJS {
+			t.Fatalf("outArgs = %v, want first=%q", outArgs, tc.wantJS)
+		}
+	}
+
+	// Missing node.exe falls back to ok=false.
+	_ = os.Remove(nodeExe)
+	if _, _, ok := TryResolveWindowsNodeEntry(npxCmd, []string{"-y", "pkg"}); ok {
+		t.Fatal("expected ok=false when sibling node.exe is absent")
+	}
+}
+
+func TestManagedReadFileWithOptions_Hardlinks(t *testing.T) {
+	ws := t.TempDir()
+	roots := []string{ws}
+	orig := filepath.Join(ws, "orig.txt")
+	if err := os.WriteFile(orig, []byte("HARDLINK_READ_OK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(ws, "link.txt")
+	if err := os.Link(orig, link); err != nil {
+		t.Skipf("os.Link unsupported: %v", err)
+	}
+
+	// 默认 ManagedReadFile 仍严格拒绝硬链接。
+	_, err := ManagedReadFile(roots, link, 1024)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	// 开启 AllowIntraWorkspaceHardlinks 的只读路径放行工作区内硬链接。
+	got, err := ManagedReadFileWithOptions(roots, link, 1024, PathCheckOptions{
+		AllowIntraWorkspaceHardlinks: true,
+	})
+	if err != nil {
+		t.Fatalf("ManagedReadFileWithOptions(AllowIntraWorkspaceHardlinks=true) failed: %v", err)
+	}
+	if string(got) != "HARDLINK_READ_OK" {
+		t.Fatalf("got %q, want HARDLINK_READ_OK", string(got))
+	}
+
+	// 写语义 (BlockSensitiveWrites: true) 与 ManagedWriteFile 仍严格拒绝硬链接且不截断目标。
+	_, err = ManagedReadFileWithOptions(roots, link, 1024, PathCheckOptions{
+		AllowIntraWorkspaceHardlinks: true,
+		BlockSensitiveWrites:         true,
+	})
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+
+	err = ManagedWriteFile(roots, link, []byte("TRUNCATE"), 0o600)
+	assertProtoErrCode(t, err, protocol.ErrPathTraversalOrSymlink)
+	after, _ := os.ReadFile(orig)
+	if string(after) != "HARDLINK_READ_OK" {
+		t.Fatalf("orig truncated after rejected write: %q", string(after))
+	}
+}
+
+func TestBuildSeatbeltProfile_TempDirsAndIsolatedHome(t *testing.T) {
+	isolated := "/Users/dev/wardcage-homes/srv1"
+	stateDir := "/Users/dev/wardcage-state"
+	profile, err := BuildSeatbeltProfile(Layer2Config{
+		EnableSeatbelt:      true,
+		RequireDirIsolation: true,
+		AllowedRoots:        []string{"/workspace/app"},
+		StateDir:            stateDir,
+		IsolatedHome:        isolated,
+	}, "/usr/local/bin/node", "/workspace/app")
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile failed: %v", err)
+	}
+	for _, want := range []string{
+		`(allow file-read* file-write* (subpath "/private/var/folders"))`,
+		`(allow file-read* file-write* (subpath "/private/tmp"))`,
+		`(allow file-read* file-write* (subpath "/tmp"))`,
+		fmt.Sprintf(`(allow file-read* file-write* (subpath %q))`, isolated),
+		fmt.Sprintf(`(deny file-exec* (subpath %q))`, isolated),
+		`(deny file-exec* (subpath "/tmp"))`,
+		`(deny file-exec* (subpath "/private/tmp"))`,
+		fmt.Sprintf(`(deny file-read* file-write* (subpath %q))`, stateDir),
+	} {
+		if !strings.Contains(profile, want) {
+			t.Fatalf("expected %q in profile:\n%s", want, profile)
+		}
+	}
+
+	// 注入字符校验覆盖 IsolatedHome。
+	if _, err := BuildSeatbeltProfile(Layer2Config{
+		IsolatedHome: `/Users/dev/bad"home`,
+	}, "/usr/bin/env", "/workspace/app"); err == nil {
+		t.Fatal("expected S-expression injection in IsolatedHome to fail")
+	}
+}

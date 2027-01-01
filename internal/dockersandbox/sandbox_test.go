@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +19,20 @@ import (
 
 	"github.com/yingzhongshuoqi/wardcage/internal/config"
 )
+
+func expectedDefaultDockerUser() string {
+	if runtime.GOOS == "linux" && os.Getuid() > 0 {
+		return fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	}
+	return DefaultUser
+}
+
+func expectedDefaultDockerUID() string {
+	if runtime.GOOS == "linux" && os.Getuid() > 0 {
+		return strconv.Itoa(os.Getuid())
+	}
+	return "10001"
+}
 
 func boolPtr(v bool) *bool {
 	return &v
@@ -39,8 +56,9 @@ func TestBuildCreatePayloadDefaults(t *testing.T) {
 	if payload.Image != "alpine:3.20" {
 		t.Fatalf("Image = %q, want alpine:3.20", payload.Image)
 	}
-	if payload.User != "10001:10001" {
-		t.Fatalf("User = %q, want 10001:10001", payload.User)
+	wantUser := expectedDefaultDockerUser()
+	if payload.User != wantUser {
+		t.Fatalf("User = %q, want %q", payload.User, wantUser)
 	}
 	if !payload.HostConfig.ReadonlyRootfs {
 		t.Fatal("expected ReadonlyRootfs = true by default")
@@ -303,8 +321,9 @@ func TestRunnerMockServerSuccessAndInspectHook(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if ins.Config.User != "10001:10001" || !ins.HostConfig.ReadonlyRootfs || ins.HostConfig.NetworkMode != "none" {
-				t.Fatalf("unexpected inspected security config: %+v", ins)
+			wantUser := expectedDefaultDockerUser()
+			if ins.Config.User != wantUser || !ins.HostConfig.ReadonlyRootfs || ins.HostConfig.NetworkMode != "none" {
+				t.Fatalf("unexpected inspected security config (want User=%q): %+v", wantUser, ins)
 			}
 			return nil
 		},
@@ -469,8 +488,9 @@ func TestM2_Layer3DockerLiveEnforcement(t *testing.T) {
 		if inspected == nil {
 			t.Fatal("OnStarted inspect did not capture container metadata")
 		}
-		if inspected.Config.User != "10001:10001" {
-			t.Fatalf("inspect User = %q, want 10001:10001", inspected.Config.User)
+		wantUser := expectedDefaultDockerUser()
+		if inspected.Config.User != wantUser {
+			t.Fatalf("inspect User = %q, want %q", inspected.Config.User, wantUser)
 		}
 		if !inspected.HostConfig.ReadonlyRootfs {
 			t.Fatal("inspect ReadonlyRootfs = false, want true")
@@ -495,8 +515,9 @@ func TestM2_Layer3DockerLiveEnforcement(t *testing.T) {
 		}
 
 		combined := res.Stdout + "\n" + res.Stderr
-		if !strings.Contains(combined, "UID=10001") {
-			t.Fatalf("expected UID=10001 in output, got:\n%s", combined)
+		wantUID := "UID=" + expectedDefaultDockerUID()
+		if !strings.Contains(combined, wantUID) {
+			t.Fatalf("expected %s in output, got:\n%s", wantUID, combined)
 		}
 		if !strings.Contains(combined, "RO_BLOCKED") || !strings.Contains(strings.ToLower(combined), "read-only") {
 			t.Fatalf("expected read-only rootfs failure in output, got:\n%s", combined)
@@ -790,5 +811,116 @@ func TestRunnerMockServerW3AResourceLimitsAndWorkDir(t *testing.T) {
 	binds := hc["Binds"].([]any)
 	if len(binds) != 1 || binds[0] != `D:\project:/workspace:rw` {
 		t.Fatalf("unexpected Binds: %+v", binds)
+	}
+}
+
+func TestBuildCreatePayload_DockerOptionsUser(t *testing.T) {
+	explicit, err := BuildCreatePayload(SandboxRequest{
+		Command: []string{"id"},
+		DockerOptions: config.DockerOptionsConfig{
+			User: "2000:2000",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildCreatePayload explicit User: %v", err)
+	}
+	if explicit.User != "2000:2000" {
+		t.Fatalf("User = %q, want 2000:2000", explicit.User)
+	}
+
+	if _, err := BuildCreatePayload(SandboxRequest{
+		Command: []string{"id"},
+		DockerOptions: config.DockerOptionsConfig{
+			User: "1000:1000\nbad",
+		},
+	}); err == nil {
+		t.Fatal("expected control character in DockerOptions.User to be rejected")
+	}
+}
+
+func TestRunnerMockServer_AutoPullOn404AndActionableError(t *testing.T) {
+	var mu sync.Mutex
+	imagePulled := false
+	pullQuery := ""
+	createAttempts := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			mu.Lock()
+			createAttempts++
+			pulled := imagePulled
+			mu.Unlock()
+			if !pulled {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "No such image: ghcr.io/org/tool:v1"})
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "cid-pulled"})
+		case r.Method == http.MethodPost && r.URL.Path == "/images/create":
+			mu.Lock()
+			imagePulled = true
+			pullQuery = r.URL.RawQuery
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"Pull complete"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/cid-pulled/start":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/cid-pulled/wait":
+			_ = json.NewEncoder(w).Encode(map[string]int{"StatusCode": 0})
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/cid-pulled/logs":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(makeDockerFrame(1, "pulled-ok"))
+		case r.Method == http.MethodDelete && r.URL.Path == "/containers/cid-pulled":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	runner := NewRunner(client)
+
+	// 1. AutoPull=false on 404 returns actionable pull hint and preserves IsNotFound(err).
+	_, err = runner.Run(context.Background(), SandboxRequest{
+		Image:   "ghcr.io/org/tool:v1",
+		Command: []string{"echo", "hi"},
+	})
+	if err == nil || !IsNotFound(err) {
+		t.Fatalf("expected IsNotFound error on 404 without AutoPull, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "docker pull ghcr.io/org/tool:v1") || !strings.Contains(err.Error(), "auto_pull: true") {
+		t.Fatalf("expected actionable pull hint in 404 error, got: %v", err)
+	}
+
+	// 2. AutoPull=true triggers PullImage and retries CreateContainer cleanly.
+	res, err := runner.Run(context.Background(), SandboxRequest{
+		Image:   "ghcr.io/org/tool:v1",
+		Command: []string{"echo", "hi"},
+		DockerOptions: config.DockerOptionsConfig{
+			AutoPull: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Runner.Run with AutoPull=true failed: %v", err)
+	}
+	if res.ExitCode != 0 || res.Stdout != "pulled-ok" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !imagePulled || !strings.Contains(pullQuery, "fromImage=ghcr.io%2Forg%2Ftool") || !strings.Contains(pullQuery, "tag=v1") {
+		t.Fatalf("expected PullImage call for ghcr.io/org/tool:v1, pulled=%v query=%q", imagePulled, pullQuery)
+	}
+	if createAttempts != 3 {
+		t.Fatalf("expected 3 total CreateContainer attempts (1 fail + 1 fail + 1 retry), got %d", createAttempts)
 	}
 }

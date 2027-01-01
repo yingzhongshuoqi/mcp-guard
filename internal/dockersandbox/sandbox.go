@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -144,6 +146,20 @@ func ParseMemoryBytes(raw string) (int64, error) {
 	return val * multiplier, nil
 }
 
+func resolveDockerUser(configured string) (string, error) {
+	trimmed := strings.TrimSpace(configured)
+	if trimmed != "" {
+		if strings.ContainsAny(trimmed, "\r\n\x00 \t") {
+			return "", fmt.Errorf("dockersandbox: invalid user %q", configured)
+		}
+		return trimmed, nil
+	}
+	if runtime.GOOS == "linux" && os.Getuid() > 0 {
+		return fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), nil
+	}
+	return DefaultUser, nil
+}
+
 // BuildCreatePayload builds a hardened DockerCreatePayload enforcing all M4 Layer 3 security baselines.
 func BuildCreatePayload(req SandboxRequest) (DockerCreatePayload, error) {
 	if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
@@ -255,11 +271,16 @@ func BuildCreatePayload(req SandboxRequest) (DockerCreatePayload, error) {
 		copy(envCopy, req.Env)
 	}
 
+	user, err := resolveDockerUser(req.DockerOptions.User)
+	if err != nil {
+		return DockerCreatePayload{}, err
+	}
+
 	return DockerCreatePayload{
 		Image:        image,
 		Cmd:          cmdCopy,
 		Env:          envCopy,
-		User:         DefaultUser,
+		User:         user,
 		WorkingDir:   workingDir,
 		AttachStdout: true,
 		AttachStderr: true,
@@ -496,7 +517,21 @@ func (r *Runner) Run(ctx context.Context, req SandboxRequest) (*SandboxResult, e
 	start := time.Now()
 	containerID, err := r.client.CreateContainer(ctx, req.ContainerName, payload)
 	if err != nil {
-		return nil, err
+		if IsNotFound(err) {
+			if req.DockerOptions.AutoPull {
+				if pullErr := r.client.PullImage(ctx, payload.Image); pullErr != nil {
+					return nil, fmt.Errorf("docker auto_pull image %q failed: %w", payload.Image, pullErr)
+				}
+				containerID, err = r.client.CreateContainer(ctx, req.ContainerName, payload)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				return nil, fmt.Errorf("docker image %q not found locally; run `docker pull %s` or set `sandbox.docker_options.auto_pull: true`: %w", payload.Image, payload.Image, err)
+			}
+		} else {
+			return nil, err
+		}
 	}
 
 	cleanupContainer := func() error {

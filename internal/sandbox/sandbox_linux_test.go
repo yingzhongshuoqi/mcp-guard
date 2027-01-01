@@ -154,6 +154,40 @@ func TestHelperSandboxLinuxProcess(t *testing.T) {
 			t.Fatalf("expected blocked TCP connect to %s to fail under RequireNetIsolation", blockedAddr)
 		}
 		os.Stdout.WriteString("NET_ISOLATION_ONLY_OK\n")
+	case "check_isolated_home_and_prefix":
+		stateDir := os.Getenv("WARDCAGE_TEST_STATE_DIR")
+		allowedDir := os.Getenv("WARDCAGE_TEST_ALLOWED_DIR")
+		isolatedHome := os.Getenv("WARDCAGE_TEST_ISOLATED_HOME")
+		targetBin := os.Getenv("WARDCAGE_TEST_TARGET_BIN")
+		prefixModule := os.Getenv("WARDCAGE_TEST_PREFIX_MODULE")
+		homeScript := os.Getenv("WARDCAGE_TEST_HOME_SCRIPT")
+		if err := applySelfLayer2WithTarget(Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+			AllowedRoots:        []string{allowedDir},
+			StateDir:            stateDir,
+			IsolatedHome:        isolatedHome,
+		}, targetBin, os.Stderr); err != nil {
+			t.Fatalf("applySelfLayer2WithTarget: %v", err)
+		}
+		// 1. 隔离 HOME 可读写。
+		if err := os.WriteFile(filepath.Join(isolatedHome, "cache.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatalf("write inside isolatedHome failed: %v", err)
+		}
+		// 2. 隔离 HOME 严禁执行。
+		execHomeCmd := exec.Command(homeScript)
+		if err := execHomeCmd.Run(); err == nil {
+			t.Fatalf("expected execution inside isolatedHome %q to be blocked by Landlock", homeScript)
+		}
+		// 3. StateDir 控制目录仍然拒绝读取/写入。
+		if _, err := os.ReadDir(stateDir); err == nil {
+			t.Fatalf("expected StateDir %q to remain blocked", stateDir)
+		}
+		// 4. 解释器前缀 (*/bin/<exe> 父目录) 应可读取模块文件。
+		if data, err := os.ReadFile(prefixModule); err != nil || string(data) != "MODULE_OK" {
+			t.Fatalf("read prefix module %q failed: data=%q err=%v", prefixModule, string(data), err)
+		}
+		os.Stdout.WriteString("ISOLATED_HOME_AND_PREFIX_OK\n")
 	}
 	os.Exit(0)
 }
@@ -735,5 +769,65 @@ func TestLinux_RunSelfLayer2Shim_EmptyConfigRejected(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "layer2 shim config is empty") {
 		t.Fatalf("expected empty shim config fail-closed error, got: %v", err)
+	}
+}
+
+func TestLinux_LandlockIsolatedHomeNoExecAndInterpreterPrefix(t *testing.T) {
+	if _, abiErr := probeLandlockABI(); abiErr != nil {
+		t.Skipf("Landlock unsupported on this kernel (abiErr=%v)", abiErr)
+	}
+
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	allowedDir := filepath.Join(base, "workspace")
+	isolatedHome := filepath.Join(base, "isolated-home")
+	interpPrefix := filepath.Join(base, "venv")
+	targetBin := filepath.Join(interpPrefix, "bin", "python3")
+	prefixModule := filepath.Join(interpPrefix, "lib", "mod.py")
+	homeScript := filepath.Join(isolatedHome, "run.sh")
+
+	for _, d := range []string{stateDir, allowedDir, isolatedHome, filepath.Dir(targetBin), filepath.Dir(prefixModule)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefixModule, []byte("MODULE_OK"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(homeScript, []byte("#!/bin/sh\necho BAD\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var out, errBuf syncBuf
+	mp, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxLinuxProcess$"},
+		Env: []string{
+			"WARDCAGE_SANDBOX_HELPER=check_isolated_home_and_prefix",
+			"WARDCAGE_TEST_STATE_DIR=" + stateDir,
+			"WARDCAGE_TEST_ALLOWED_DIR=" + allowedDir,
+			"WARDCAGE_TEST_ISOLATED_HOME=" + isolatedHome,
+			"WARDCAGE_TEST_TARGET_BIN=" + targetBin,
+			"WARDCAGE_TEST_PREFIX_MODULE=" + prefixModule,
+			"WARDCAGE_TEST_HOME_SCRIPT=" + homeScript,
+		},
+		Stdout: &out,
+		Stderr: &errBuf,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(check_isolated_home_and_prefix): %v", err)
+	}
+	if err := mp.Wait(); err != nil {
+		t.Fatalf("check_isolated_home_and_prefix failed: %v\nstdout=%s\nstderr=%s", err, out.String(), errBuf.String())
+	}
+	_ = mp.Close()
+	if !strings.Contains(out.String(), "ISOLATED_HOME_AND_PREFIX_OK") {
+		t.Fatalf("expected ISOLATED_HOME_AND_PREFIX_OK, got stdout=%q stderr=%q", out.String(), errBuf.String())
 	}
 }

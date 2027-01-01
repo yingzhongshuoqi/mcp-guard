@@ -136,6 +136,25 @@ func (p *ManagedProcess) Kill() error {
 	return firstErr
 }
 
+// Terminate 向子进程组发送 SIGTERM 实现温和退出，兼容既有 Kill() 强制终止接口。
+func (p *ManagedProcess) Terminate() error {
+	if p == nil {
+		return nil
+	}
+	var firstErr error
+	if p.pgid > 0 {
+		if err := syscall.Kill(-p.pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+			firstErr = err
+		}
+	}
+	if p.pid > 0 {
+		if err := syscall.Kill(p.pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func (p *ManagedProcess) Close() error {
 	if p == nil {
 		return nil
@@ -680,13 +699,38 @@ func applyLandlockLSM(cfg Layer2Config, targetBinary string, warnOut io.Writer) 
 	}
 
 	stateDirClean := ""
+	evalStateDir := ""
 	if strings.TrimSpace(cfg.StateDir) != "" {
 		stateDirClean = filepath.Clean(cfg.StateDir)
+		if resolved, rerr := filepath.EvalSymlinks(stateDirClean); rerr == nil {
+			evalStateDir = filepath.Clean(resolved)
+		}
+	}
+
+	isolatedHomeClean := ""
+	if strings.TrimSpace(cfg.IsolatedHome) != "" {
+		cleanHome := filepath.Clean(cfg.IsolatedHome)
+		if resolved, rerr := filepath.EvalSymlinks(cleanHome); rerr == nil {
+			isolatedHomeClean = filepath.Clean(resolved)
+		} else {
+			isolatedHomeClean = cleanHome
+		}
+	}
+
+	conflictsWithStateDir := func(p string) bool {
+		clean := filepath.Clean(p)
+		if stateDirClean != "" && (isPathWithin(stateDirClean, clean) || isPathWithin(clean, stateDirClean)) {
+			return true
+		}
+		if evalStateDir != "" && (isPathWithin(evalStateDir, clean) || isPathWithin(clean, evalStateDir)) {
+			return true
+		}
+		return false
 	}
 
 	addRule := func(path string, access uint64) error {
 		clean := filepath.Clean(path)
-		if stateDirClean != "" && (isPathWithin(stateDirClean, clean) || isPathWithin(clean, stateDirClean)) {
+		if conflictsWithStateDir(clean) {
 			// Never allow broad access to a parent containing StateDir (e.g. /tmp when StateDir is inside /tmp).
 			return nil
 		}
@@ -741,18 +785,71 @@ func applyLandlockLSM(cfg Layer2Config, targetBinary string, warnOut io.Writer) 
 	}
 	// Grant read+exec strictly on the single target binary (never its parent dir such as /tmp)
 	// so unix.Exec succeeds after landlock_restrict_self even when StateDir also lives under /tmp.
+	// 同时为 */bin/<exe> 形态的解释器前缀（如 nvm/pyenv/uv/.venv，排除 /、~、/usr、/bin、StateDir、/tmp 与 IsolatedHome）
+	// 授予 landlockReadExec，便于解释器加载标准库与依赖模块。
+	isExcludedExecPrefix := func(p string) bool {
+		clean := filepath.Clean(p)
+		if clean == "" || clean == "." || clean == "/" || clean == "~" || clean == "/usr" || clean == "/bin" {
+			return true
+		}
+		if clean == "/tmp" || clean == "/var/tmp" {
+			return true
+		}
+		if tmpDir := filepath.Clean(os.TempDir()); tmpDir != "" && clean == tmpDir {
+			return true
+		}
+		if home, herr := os.UserHomeDir(); herr == nil && strings.TrimSpace(home) != "" {
+			cleanHome := filepath.Clean(home)
+			if clean == cleanHome {
+				return true
+			}
+			if evalHome, eerr := filepath.EvalSymlinks(cleanHome); eerr == nil && clean == filepath.Clean(evalHome) {
+				return true
+			}
+		}
+		if conflictsWithStateDir(clean) {
+			return true
+		}
+		if isolatedHomeClean != "" && (isPathWithin(isolatedHomeClean, clean) || isPathWithin(clean, isolatedHomeClean)) {
+			return true
+		}
+		return false
+	}
+	grantInterpreterPrefix := func(binPath string) {
+		cleanBin := filepath.Clean(binPath)
+		binDir := filepath.Dir(cleanBin)
+		if filepath.Base(binDir) != "bin" {
+			return
+		}
+		prefix := filepath.Dir(binDir)
+		evalPrefix := prefix
+		if resolved, rerr := filepath.EvalSymlinks(prefix); rerr == nil {
+			evalPrefix = filepath.Clean(resolved)
+		}
+		if isExcludedExecPrefix(prefix) || isExcludedExecPrefix(evalPrefix) {
+			return
+		}
+		_ = addRule(evalPrefix, landlockReadExec)
+	}
+
 	if strings.TrimSpace(targetBinary) != "" {
 		_ = addRule(targetBinary, landlockAccessFSExecute|landlockAccessFSReadFile)
+		grantInterpreterPrefix(targetBinary)
 		if evalBin, err := filepath.EvalSymlinks(targetBinary); err == nil && evalBin != targetBinary {
 			_ = addRule(evalBin, landlockAccessFSExecute|landlockAccessFSReadFile)
+			grantInterpreterPrefix(evalBin)
 		}
 	}
-	if wd, err := os.Getwd(); err == nil && (stateDirClean == "" || !isPathWithin(wd, stateDirClean)) {
+	if wd, err := os.Getwd(); err == nil && !conflictsWithStateDir(wd) {
 		_ = addRule(wd, landlockReadExec)
 	}
 	// Allow /tmp without execute permission only if StateDir does not live inside /tmp.
-	if tmpDir := os.TempDir(); tmpDir != "" && (stateDirClean == "" || !isPathWithin(tmpDir, stateDirClean)) {
+	if tmpDir := os.TempDir(); tmpDir != "" && !conflictsWithStateDir(tmpDir) {
 		_ = addRule(tmpDir, landlockReadWriteNoExec)
+	}
+	// 对独立隔离 HOME 目录仅授予非执行读写权限，严禁赋予执行权限。
+	if isolatedHomeClean != "" && !conflictsWithStateDir(isolatedHomeClean) {
+		_ = addRule(isolatedHomeClean, landlockReadWriteNoExec)
 	}
 
 	for _, root := range cfg.AllowedRoots {
@@ -816,6 +913,9 @@ func runSelfLayer2ShimOS(args []string) error {
 	resolvedCmd, err := exec.LookPath(targetCmd)
 	if err != nil {
 		return fmt.Errorf("resolve command %q: %w", targetCmd, err)
+	}
+	if absCmd, aerr := filepath.Abs(resolvedCmd); aerr == nil {
+		resolvedCmd = absCmd
 	}
 
 	// Pin to one OS thread across PR_SET_NO_NEW_PRIVS -> landlock_restrict_self -> unix.Exec.

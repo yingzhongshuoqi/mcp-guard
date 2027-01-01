@@ -129,8 +129,31 @@ func isInsideEvalRoots(resolved string, evalRoots []string) bool {
 }
 
 func preForwardCheckWithOptionsOS(allowedRoots []string, rawPath string, opts PathCheckOptions) (string, error) {
+	allowHardlinks := opts.AllowIntraWorkspaceHardlinks && !opts.BlockSensitiveWrites
+
 	if !opts.AllowIntraWorkspaceSymlinks {
-		return preForwardCheckOS(allowedRoots, rawPath)
+		cleanPath, err := preForwardCheckOS(allowedRoots, rawPath)
+		if err != nil {
+			return "", err
+		}
+		var st unix.Stat_t
+		if lerr := unix.Lstat(cleanPath, &st); lerr == nil && (st.Mode&unix.S_IFMT) == unix.S_IFREG && st.Nlink > 1 {
+			if !allowHardlinks {
+				return "", pathErr("hardlink rejected (nlink > 1)")
+			}
+			evalRoots := resolveEvalAllowedRoots(allowedRoots)
+			if len(evalRoots) == 0 {
+				return "", pathErr("no physical allowed workspace roots could be resolved")
+			}
+			physPath, perr := filepath.EvalSymlinks(cleanPath)
+			if perr != nil || !isInsideEvalRoots(physPath, evalRoots) {
+				return "", pathErr("hardlink target escapes allowed workspace roots")
+			}
+			if serr := CheckSensitiveHostPath(physPath); serr != nil {
+				return "", serr
+			}
+		}
+		return cleanPath, nil
 	}
 
 	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
@@ -203,11 +226,37 @@ func preForwardCheckWithOptionsOS(allowedRoots []string, rawPath string, opts Pa
 	if !isInsideEvalRoots(resolvedTarget, evalRoots) {
 		return "", pathErr("symlink target escapes allowed workspace roots")
 	}
+	var st unix.Stat_t
+	if lerr := unix.Lstat(resolvedTarget, &st); lerr == nil && (st.Mode&unix.S_IFMT) == unix.S_IFREG && st.Nlink > 1 {
+		if !allowHardlinks {
+			return "", pathErr("hardlink rejected (nlink > 1)")
+		}
+		var cleanSt unix.Stat_t
+		if clerr := unix.Lstat(cleanPath, &cleanSt); clerr != nil || (cleanSt.Mode&unix.S_IFMT) != unix.S_IFREG {
+			return "", pathErr("hardlink target must be a regular non-symlink file")
+		}
+		if serr := CheckSensitiveHostPath(resolvedTarget); serr != nil {
+			return "", serr
+		}
+	}
 	return resolvedTarget, nil
 }
 
 func managedReadFileOS(allowedRoots []string, rawPath string, maxBytes int) ([]byte, error) {
-	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
+	return managedReadFileWithOptionsOS(allowedRoots, rawPath, maxBytes, PathCheckOptions{})
+}
+
+func managedReadFileWithOptionsOS(allowedRoots []string, rawPath string, maxBytes int, opts PathCheckOptions) ([]byte, error) {
+	targetPath := rawPath
+	if opts.AllowIntraWorkspaceSymlinks {
+		resolved, perr := preForwardCheckWithOptionsOS(allowedRoots, rawPath, opts)
+		if perr != nil {
+			return nil, perr
+		}
+		targetPath = resolved
+	}
+
+	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, targetPath)
 	if err != nil {
 		return nil, err
 	}
@@ -269,8 +318,24 @@ func managedReadFileOS(allowedRoots []string, rawPath string, maxBytes int) ([]b
 	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
 		return nil, pathErr("target is not a regular file")
 	}
+
+	allowHardlinks := opts.AllowIntraWorkspaceHardlinks && !opts.BlockSensitiveWrites
 	if st.Nlink > 1 {
-		return nil, pathErr("hardlink rejected (nlink > 1)")
+		if !allowHardlinks {
+			return nil, pathErr("hardlink rejected (nlink > 1)")
+		}
+		evalRoots := resolveEvalAllowedRoots(allowedRoots)
+		evalMatchedRoot, rerr := filepath.EvalSymlinks(matchedRoot)
+		if rerr != nil || len(evalRoots) == 0 {
+			return nil, pathErr("no physical allowed workspace roots could be resolved")
+		}
+		physPath := cleanPlatformPath(filepath.Join(evalMatchedRoot, rel))
+		if !isInsideEvalRoots(physPath, evalRoots) {
+			return nil, pathErr("hardlink target escapes allowed workspace roots")
+		}
+		if serr := CheckSensitiveHostPath(physPath); serr != nil {
+			return nil, serr
+		}
 	}
 
 	if maxBytes > 0 {

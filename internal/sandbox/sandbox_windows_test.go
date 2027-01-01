@@ -630,6 +630,7 @@ func TestWindows_LowILRestrictedTokenAndJobMemoryLimit(t *testing.T) {
 		Layer2: Layer2Config{
 			WriteTokenFile:      true,
 			RequireDirIsolation: true,
+			LowIntegrity:        true,
 			MemoryLimitBytes:    256 * 1024 * 1024,
 		},
 	})
@@ -655,6 +656,7 @@ func TestWindows_LowILRestrictedTokenAndJobMemoryLimit(t *testing.T) {
 		Layer2: Layer2Config{
 			WriteTokenFile:      true,
 			RequireDirIsolation: true,
+			LowIntegrity:        true,
 			MemoryLimitBytes:    256 * 1024 * 1024,
 		},
 	})
@@ -672,5 +674,137 @@ func TestWindows_LowILRestrictedTokenAndJobMemoryLimit(t *testing.T) {
 	// Verify setTokenLowIntegrityLevel fails closed on invalid token.
 	if err := setTokenLowIntegrityLevel(0); err == nil {
 		t.Fatal("expected setTokenLowIntegrityLevel(0) to fail")
+	}
+}
+
+func TestWindows_DefaultMediumIL_MemoryLimitMB_And_Hardlinks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. 默认 LowIntegrity=false 时维持 Medium IL (S-1-16-8192) 且 Job 默认内存上限为 1024 MiB。
+	var out, errBuf syncBuf
+	mp, err := StartProcess(ctx, ProcessOptions{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=^TestHelperSandboxWindowsProcess$"},
+		Env:     []string{"WARDCAGE_SANDBOX_HELPER=check_low_il"},
+		Stdout:  &out,
+		Stderr:  &errBuf,
+		Layer2: Layer2Config{
+			WriteTokenFile:      true,
+			RequireDirIsolation: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartProcess(default medium IL): %v", err)
+	}
+	if mp.job == 0 {
+		_ = mp.Kill()
+		_ = mp.Wait()
+		_ = mp.Close()
+		t.Fatal("expected non-zero JobObject handle")
+	}
+
+	var jobInfo windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	var retLen uint32
+	procQueryJob := kernel32DLL.NewProc("QueryInformationJobObject")
+	r1, _, qerr := procQueryJob.Call(
+		uintptr(mp.job),
+		uintptr(windows.JobObjectExtendedLimitInformation),
+		uintptr(unsafe.Pointer(&jobInfo)),
+		uintptr(unsafe.Sizeof(jobInfo)),
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	if r1 == 0 {
+		_ = mp.Kill()
+		_ = mp.Wait()
+		_ = mp.Close()
+		t.Fatalf("QueryInformationJobObject failed: %v", qerr)
+	}
+	if uint64(jobInfo.ProcessMemoryLimit) != DefaultWindowsMemoryLimitBytes {
+		_ = mp.Kill()
+		_ = mp.Wait()
+		_ = mp.Close()
+		t.Fatalf("default Windows ProcessMemoryLimit = %d, want %d (1024 MiB)", jobInfo.ProcessMemoryLimit, DefaultWindowsMemoryLimitBytes)
+	}
+
+	if err := mp.Wait(); err != nil {
+		t.Fatalf("default medium IL wait failed: %v (stdout=%q stderr=%q)", err, out.String(), errBuf.String())
+	}
+	_ = mp.Close()
+	if !strings.Contains(out.String(), "IL_SID=S-1-16-8192") {
+		t.Fatalf("expected Medium IL S-1-16-8192 when LowIntegrity=false, got stdout=%q stderr=%q", out.String(), errBuf.String())
+	}
+
+	// 2. 验证 MemoryLimitMB 换算与溢出钳位。
+	if got := resolveWindowsMemoryLimitBytes(Layer2Config{MemoryLimitMB: 256}); got != 256*1024*1024 {
+		t.Fatalf("resolveWindowsMemoryLimitBytes(256MB) = %d, want %d", got, 256*1024*1024)
+	}
+	if got := resolveWindowsMemoryLimitBytes(Layer2Config{MemoryLimitBytes: 128 * 1024 * 1024, MemoryLimitMB: 256}); got != 128*1024*1024 {
+		t.Fatalf("MemoryLimitBytes should take precedence over MemoryLimitMB: got %d", got)
+	}
+	if got := resolveWindowsMemoryLimitBytes(Layer2Config{MemoryLimitMB: int(^uint(0) >> 1)}); got != ^uint64(0) {
+		t.Fatalf("expected overflow clamp to ^uint64(0), got %d", got)
+	}
+
+	// 3. 验证 Windows NTFS FindFirstFileNameW/FindNextFileNameW 硬链接分级校验。
+	ws := t.TempDir()
+	outside := t.TempDir()
+	roots := []string{ws}
+
+	intraOrig := filepath.Join(ws, "orig.txt")
+	if err := os.WriteFile(intraOrig, []byte("INTRA_OK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	intraLink := filepath.Join(ws, "intra_link.txt")
+	if err := os.Link(intraOrig, intraLink); err != nil {
+		t.Skipf("os.Link unsupported: %v", err)
+	}
+
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("OUTSIDE_SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	crossLink := filepath.Join(ws, "cross_link.txt")
+	if err := os.Link(outsideFile, crossLink); err != nil {
+		t.Skipf("os.Link cross-dir unsupported: %v", err)
+	}
+
+	// 未开启 AllowIntraWorkspaceHardlinks 时，工作区内硬链接仍拒绝。
+	if _, err := ManagedReadFile(roots, intraLink, 1024); err == nil {
+		t.Fatal("ManagedReadFile must still reject intra-workspace hardlinks")
+	}
+	if _, err := PreForwardCheckWithOptions(roots, intraLink, PathCheckOptions{}); err == nil {
+		t.Fatal("PreForwardCheckWithOptions without AllowIntraWorkspaceHardlinks must reject hardlinks")
+	}
+
+	// 开启 AllowIntraWorkspaceHardlinks 且只读时，全部硬链接在工作区内 -> 放行；跨工作区硬链接 -> 拒绝。
+	readOpts := PathCheckOptions{AllowIntraWorkspaceHardlinks: true}
+	if _, err := PreForwardCheckWithOptions(roots, intraLink, readOpts); err != nil {
+		t.Fatalf("PreForwardCheckWithOptions(intra hardlink) failed: %v", err)
+	}
+	data, err := ManagedReadFileWithOptions(roots, intraLink, 1024, readOpts)
+	if err != nil || string(data) != "INTRA_OK" {
+		t.Fatalf("ManagedReadFileWithOptions(intra hardlink) = (%q, %v), want INTRA_OK", string(data), err)
+	}
+
+	if _, err := PreForwardCheckWithOptions(roots, crossLink, readOpts); err == nil {
+		t.Fatal("PreForwardCheckWithOptions must reject cross-workspace hardlink via FindFirstFileNameW")
+	}
+	if _, err := ManagedReadFileWithOptions(roots, crossLink, 1024, readOpts); err == nil {
+		t.Fatal("ManagedReadFileWithOptions must reject cross-workspace hardlink via FindFirstFileNameW")
+	}
+
+	// 写语义 (BlockSensitiveWrites: true / ManagedWriteFile) 严格拒绝硬链接。
+	if _, err := PreForwardCheckWithOptions(roots, intraLink, PathCheckOptions{
+		AllowIntraWorkspaceHardlinks: true,
+		BlockSensitiveWrites:         true,
+	}); err == nil {
+		t.Fatal("PreForwardCheckWithOptions with BlockSensitiveWrites=true must reject hardlinks")
+	}
+	if err := ManagedWriteFile(roots, intraLink, []byte("OVERWRITE"), 0o600); err == nil {
+		t.Fatal("ManagedWriteFile must always reject hardlinks")
+	}
+	if got, _ := os.ReadFile(intraOrig); string(got) != "INTRA_OK" {
+		t.Fatalf("intraOrig modified despite rejected write: %q", string(got))
 	}
 }

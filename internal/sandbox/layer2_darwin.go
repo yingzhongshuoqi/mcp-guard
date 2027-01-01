@@ -89,6 +89,25 @@ func (p *ManagedProcess) Kill() error {
 	return firstErr
 }
 
+// Terminate 向子进程组发送 SIGTERM 实现温和退出，兼容既有 Kill() 强制终止接口。
+func (p *ManagedProcess) Terminate() error {
+	if p == nil {
+		return nil
+	}
+	var firstErr error
+	if p.pgid > 0 {
+		if err := syscall.Kill(-p.pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+			firstErr = err
+		}
+	}
+	if p.pid > 0 {
+		if err := syscall.Kill(p.pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func (p *ManagedProcess) Close() error {
 	if p == nil {
 		return nil

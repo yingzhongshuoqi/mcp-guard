@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,7 +33,8 @@ func ConfigureNoWindowCmd(cmd *exec.Cmd) {
 }
 
 const (
-	disableMaxPrivilegeFlag uint32 = 0x1
+	disableMaxPrivilegeFlag    uint32 = 0x1
+	securityMandatoryMediumRID uint32 = 0x2000
 )
 
 var procCreateRestrictedToken = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateRestrictedToken")
@@ -154,6 +156,11 @@ func (p *ManagedProcess) Kill() error {
 	return firstErr
 }
 
+// Terminate 在 Windows 上委托 Kill() 终止进程树。
+func (p *ManagedProcess) Terminate() error {
+	return p.Kill()
+}
+
 func (p *ManagedProcess) Close() error {
 	if p == nil {
 		return nil
@@ -235,18 +242,25 @@ func createRestrictedPrimaryTokenWithIntegrity(lowIL bool) (windows.Token, error
 			_ = restricted.Close()
 			return 0, lerr
 		}
+	} else {
+		// 显式将高于 Medium IL（如提权宿主的 High IL S-1-16-12288）的令牌降至 Medium IL (S-1-16-8192)；
+		// 若当前已为 Medium 或更低（如 Low IL），保持不提权。
+		if cerr := capTokenIntegrityToMedium(restricted); cerr != nil {
+			_ = restricted.Close()
+			return 0, cerr
+		}
 	}
 	return restricted, nil
 }
 
-func setTokenLowIntegrityLevel(tok windows.Token) error {
-	lowSID, err := windows.StringToSid("S-1-16-4096")
+func setTokenIntegrityLevelSID(tok windows.Token, sidStr string) error {
+	sid, err := windows.StringToSid(sidStr)
 	if err != nil {
-		return fmt.Errorf("StringToSid(S-1-16-4096): %w", err)
+		return fmt.Errorf("StringToSid(%s): %w", sidStr, err)
 	}
 	tml := windows.Tokenmandatorylabel{
 		Label: windows.SIDAndAttributes{
-			Sid:        lowSID,
+			Sid:        sid,
 			Attributes: windows.SE_GROUP_INTEGRITY,
 		},
 	}
@@ -256,10 +270,62 @@ func setTokenLowIntegrityLevel(tok windows.Token) error {
 		(*byte)(unsafe.Pointer(&tml)),
 		tml.Size(),
 	)
-	runtime.KeepAlive(lowSID)
+	runtime.KeepAlive(sid)
 	runtime.KeepAlive(&tml)
 	if err != nil {
 		return fmt.Errorf("SetTokenInformation(TokenIntegrityLevel): %w", err)
+	}
+	return nil
+}
+
+func setTokenLowIntegrityLevel(tok windows.Token) error {
+	return setTokenIntegrityLevelSID(tok, "S-1-16-4096")
+}
+
+func capTokenIntegrityToMedium(tok windows.Token) error {
+	buf := make([]uintptr, 32)
+	byteLen := uint32(len(buf)) * uint32(unsafe.Sizeof(uintptr(0)))
+	var retLen uint32
+	err := windows.GetTokenInformation(
+		tok,
+		windows.TokenIntegrityLevel,
+		(*byte)(unsafe.Pointer(&buf[0])),
+		byteLen,
+		&retLen,
+	)
+	if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) && retLen > byteLen && retLen <= 4096 {
+		wordSize := uint32(unsafe.Sizeof(uintptr(0)))
+		words := (retLen + wordSize - 1) / wordSize
+		buf = make([]uintptr, words)
+		byteLen = uint32(len(buf)) * wordSize
+		err = windows.GetTokenInformation(
+			tok,
+			windows.TokenIntegrityLevel,
+			(*byte)(unsafe.Pointer(&buf[0])),
+			byteLen,
+			&retLen,
+		)
+	}
+	if err != nil {
+		return fmt.Errorf("GetTokenInformation(TokenIntegrityLevel): %w", err)
+	}
+	tml := (*windows.Tokenmandatorylabel)(unsafe.Pointer(&buf[0]))
+	if tml.Label.Sid == nil {
+		runtime.KeepAlive(buf)
+		return errors.New("TokenIntegrityLevel returned nil SID")
+	}
+	ilSID := tml.Label.Sid.String()
+	runtime.KeepAlive(buf)
+
+	if !strings.HasPrefix(ilSID, "S-1-16-") {
+		return fmt.Errorf("unexpected TokenIntegrityLevel SID %q", ilSID)
+	}
+	rid, perr := strconv.ParseUint(strings.TrimPrefix(ilSID, "S-1-16-"), 10, 32)
+	if perr != nil {
+		return fmt.Errorf("parse TokenIntegrityLevel SID %q: %w", ilSID, perr)
+	}
+	if uint32(rid) > securityMandatoryMediumRID {
+		return setTokenIntegrityLevelSID(tok, "S-1-16-8192")
 	}
 	return nil
 }
@@ -282,6 +348,21 @@ func deduplicateHandles(handles []windows.Handle) []windows.Handle {
 		out = append(out, h)
 	}
 	return out
+}
+
+func resolveWindowsMemoryLimitBytes(cfg Layer2Config) uint64 {
+	if cfg.MemoryLimitBytes > 0 {
+		return cfg.MemoryLimitBytes
+	}
+	if cfg.MemoryLimitMB > 0 {
+		const maxUint64 = ^uint64(0)
+		mb := uint64(cfg.MemoryLimitMB)
+		if mb > maxUint64/(1024*1024) {
+			return maxUint64
+		}
+		return mb * 1024 * 1024
+	}
+	return DefaultWindowsMemoryLimitBytes
 }
 
 func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, error) {
@@ -367,7 +448,11 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 
 	appPath := resolvedCmd
 	var cmdLineStr string
-	if IsWindowsBatchFile(resolvedCmd) {
+	if nodeExe, nodeArgs, ok := TryResolveWindowsNodeEntry(resolvedCmd, opts.Args); ok {
+		// 优先直调同级 node.exe 与 cli.js，绕过 cmd.exe 对 % / " / ! 的限制。
+		appPath = nodeExe
+		cmdLineStr = windows.ComposeCommandLine(append([]string{nodeExe}, nodeArgs...))
+	} else if IsWindowsBatchFile(resolvedCmd) {
 		comspec, _, _, werr := ResolveWindowsCmdWrapper(resolvedCmd, opts.Args)
 		if werr != nil {
 			closeAllPipes()
@@ -415,43 +500,52 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 	var pi windows.ProcessInformation
 	launched := false
 
-	// Step 1/2: Attempt restricted low-IL token launch when WriteTokenFile || RequireDirIsolation.
-	if opts.Layer2.enabled() && (opts.Layer2.WriteTokenFile || opts.Layer2.RequireDirIsolation) {
-		tok, terr := createRestrictedPrimaryToken()
-		if terr != nil {
-			if opts.Layer2.RequireDirIsolation {
-				closeAllPipes()
-				return nil, fmt.Errorf("restricted low-IL token failed with require_dir_isolation: %w", terr)
-			}
-			fmt.Fprintf(stderrOut, "wardcage sandbox: warning: restricted low-IL token unavailable (%v); trying DISABLE_MAX_PRIVILEGE\n", terr)
-		} else {
-			cerr := windows.CreateProcessAsUser(
-				tok,
-				app16,
-				cmdLine16,
-				nil,
-				nil,
-				true,
-				flags,
-				envBlock,
-				dir16,
-				&siEx.StartupInfo,
-				&pi,
-			)
-			_ = tok.Close()
-			if cerr == nil {
-				launched = true
-			} else if opts.Layer2.RequireDirIsolation {
-				closeAllPipes()
-				return nil, fmt.Errorf("CreateProcessAsUser (low-IL restricted token) failed with require_dir_isolation: %w", cerr)
+	// Step 1/2: 仅当 LowIntegrity == true 时启用 Low IL (S-1-16-4096)；
+	// 默认 false 时结合 WriteTokenFile || RequireDirIsolation 使用 Medium IL + DISABLE_MAX_PRIVILEGE。
+	if opts.Layer2.enabled() && (opts.Layer2.LowIntegrity || opts.Layer2.WriteTokenFile || opts.Layer2.RequireDirIsolation) {
+		if opts.Layer2.LowIntegrity {
+			tok, terr := createRestrictedPrimaryToken()
+			if terr != nil {
+				if opts.Layer2.RequireDirIsolation {
+					closeAllPipes()
+					return nil, fmt.Errorf("restricted low-IL token failed with require_dir_isolation: %w", terr)
+				}
+				fmt.Fprintf(stderrOut, "wardcage sandbox: warning: restricted low-IL token unavailable (%v); trying DISABLE_MAX_PRIVILEGE\n", terr)
 			} else {
-				fmt.Fprintf(stderrOut, "wardcage sandbox: warning: CreateProcessAsUser with Low IL failed (%v); trying DISABLE_MAX_PRIVILEGE without Low IL\n", cerr)
+				cerr := windows.CreateProcessAsUser(
+					tok,
+					app16,
+					cmdLine16,
+					nil,
+					nil,
+					true,
+					flags,
+					envBlock,
+					dir16,
+					&siEx.StartupInfo,
+					&pi,
+				)
+				_ = tok.Close()
+				if cerr == nil {
+					launched = true
+				} else if opts.Layer2.RequireDirIsolation {
+					closeAllPipes()
+					return nil, fmt.Errorf("CreateProcessAsUser (low-IL restricted token) failed with require_dir_isolation: %w", cerr)
+				} else {
+					fmt.Fprintf(stderrOut, "wardcage sandbox: warning: CreateProcessAsUser with Low IL failed (%v); trying DISABLE_MAX_PRIVILEGE without Low IL\n", cerr)
+				}
 			}
 		}
 
-		if !launched && !opts.Layer2.RequireDirIsolation {
+		if !launched {
 			tokNoIL, terr2 := createRestrictedPrimaryTokenWithIntegrity(false)
-			if terr2 == nil {
+			if terr2 != nil {
+				if opts.Layer2.RequireDirIsolation {
+					closeAllPipes()
+					return nil, fmt.Errorf("restricted token failed with require_dir_isolation: %w", terr2)
+				}
+				fmt.Fprintf(stderrOut, "wardcage sandbox: warning: restricted token unavailable (%v); falling back to CreateProcessW\n", terr2)
+			} else {
 				cerr2 := windows.CreateProcessAsUser(
 					tokNoIL,
 					app16,
@@ -468,11 +562,12 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 				_ = tokNoIL.Close()
 				if cerr2 == nil {
 					launched = true
+				} else if opts.Layer2.RequireDirIsolation {
+					closeAllPipes()
+					return nil, fmt.Errorf("CreateProcessAsUser (restricted token) failed with require_dir_isolation: %w", cerr2)
 				} else {
 					fmt.Fprintf(stderrOut, "wardcage sandbox: warning: CreateProcessAsUser without Low IL failed (%v); falling back to CreateProcessW\n", cerr2)
 				}
-			} else {
-				fmt.Fprintf(stderrOut, "wardcage sandbox: warning: restricted token unavailable (%v); falling back to CreateProcessW\n", terr2)
 			}
 		}
 	}
@@ -527,10 +622,7 @@ func startProcessOS(ctx context.Context, opts ProcessOptions) (*ManagedProcess, 
 		if maxUint32 := uint64(^uint32(0)); nprocLimit > maxUint32 {
 			nprocLimit = maxUint32
 		}
-		memLimit := opts.Layer2.MemoryLimitBytes
-		if memLimit == 0 {
-			memLimit = DefaultMemoryLimitBytes
-		}
+		memLimit := resolveWindowsMemoryLimitBytes(opts.Layer2)
 		jobMemLimit := opts.Layer2.JobMemoryLimitBytes
 		if jobMemLimit == 0 {
 			const maxUint64 = ^uint64(0)

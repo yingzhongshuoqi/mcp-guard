@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -21,7 +22,13 @@ type fileAttributeTagInfo struct {
 	ReparseTag     uint32
 }
 
-var procSetFilePointerEx = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetFilePointerEx")
+var (
+	kernel32DLL            = windows.NewLazySystemDLL("kernel32.dll")
+	procSetFilePointerEx   = kernel32DLL.NewProc("SetFilePointerEx")
+	procFindFirstFileNameW = kernel32DLL.NewProc("FindFirstFileNameW")
+	procFindNextFileNameW  = kernel32DLL.NewProc("FindNextFileNameW")
+	procGetVolumePathNameW = kernel32DLL.NewProc("GetVolumePathNameW")
+)
 
 func setFilePointerBeginning(h windows.Handle) error {
 	if unsafe.Sizeof(uintptr(0)) == 4 {
@@ -145,7 +152,129 @@ func checkComponentNoReparsePhase1(path string) (exists bool, isDir bool, err er
 	return true, (info.FileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) != 0, nil
 }
 
+func getVolumeRootWindows(finalPath string) (string, error) {
+	p16, err := windows.UTF16PtrFromString(finalPath)
+	if err != nil {
+		return "", err
+	}
+	bufLen := len(finalPath) + 16
+	if bufLen < 512 {
+		bufLen = 512
+	}
+	volBuf := make([]uint16, bufLen)
+	r1, _, _ := procGetVolumePathNameW.Call(
+		uintptr(unsafe.Pointer(p16)),
+		uintptr(unsafe.Pointer(&volBuf[0])),
+		uintptr(len(volBuf)),
+	)
+	runtime.KeepAlive(p16)
+	if r1 != 0 {
+		vol := windows.UTF16ToString(volBuf)
+		if strings.TrimSpace(vol) != "" {
+			return vol, nil
+		}
+	}
+	if hasDrivePrefix(finalPath) {
+		return strings.ToUpper(finalPath[:2]) + `\`, nil
+	}
+	return "", pathErr("unable to determine volume root for hardlink verification")
+}
+
+func enumerateHardlinksWindows(finalPath string) ([]string, error) {
+	volRoot, err := getVolumeRootWindows(finalPath)
+	if err != nil {
+		return nil, err
+	}
+	p16, err := windows.UTF16PtrFromString(finalPath)
+	if err != nil {
+		return nil, err
+	}
+
+	const maxLinkBuf = 32768
+	buf := make([]uint16, 512)
+	var findH windows.Handle
+	for {
+		strLen := uint32(len(buf))
+		r1, _, callErr := procFindFirstFileNameW.Call(
+			uintptr(unsafe.Pointer(p16)),
+			0,
+			uintptr(unsafe.Pointer(&strLen)),
+			uintptr(unsafe.Pointer(&buf[0])),
+		)
+		h := windows.Handle(r1)
+		if h != windows.InvalidHandle {
+			findH = h
+			break
+		}
+		if errors.Is(callErr, windows.ERROR_MORE_DATA) && strLen > uint32(len(buf)) && strLen <= maxLinkBuf {
+			buf = make([]uint16, strLen+16)
+			continue
+		}
+		return nil, pathErr(fmt.Sprintf("FindFirstFileNameW(%q): %v", finalPath, callErr))
+	}
+	runtime.KeepAlive(p16)
+	defer func() { _ = windows.FindClose(findH) }()
+
+	joinVolumeLink := func(rel string) string {
+		trimmedVol := strings.TrimRight(volRoot, `\/`)
+		trimmedRel := strings.TrimLeft(rel, `\/`)
+		return cleanPlatformPath(trimmedVol + `\` + trimmedRel)
+	}
+
+	links := []string{joinVolumeLink(windows.UTF16ToString(buf))}
+	for {
+		strLen := uint32(len(buf))
+		r1, _, callErr := procFindNextFileNameW.Call(
+			uintptr(findH),
+			uintptr(unsafe.Pointer(&strLen)),
+			uintptr(unsafe.Pointer(&buf[0])),
+		)
+		if r1 == 0 {
+			if errors.Is(callErr, windows.ERROR_MORE_DATA) && strLen > uint32(len(buf)) && strLen <= maxLinkBuf {
+				buf = make([]uint16, strLen+16)
+				continue
+			}
+			if errors.Is(callErr, windows.ERROR_HANDLE_EOF) {
+				break
+			}
+			return nil, pathErr(fmt.Sprintf("FindNextFileNameW(%q): %v", finalPath, callErr))
+		}
+		links = append(links, joinVolumeLink(windows.UTF16ToString(buf)))
+	}
+	if len(links) == 0 {
+		return nil, pathErr("FindFirstFileNameW returned no hardlink entries")
+	}
+	return links, nil
+}
+
+func verifyAllHardlinksInsideRootsWindows(h windows.Handle, finalPath string, physRoots []string) error {
+	links, err := enumerateHardlinksWindows(finalPath)
+	if err != nil {
+		return err
+	}
+	var bhAfter windows.ByHandleFileInformation
+	if berr := windows.GetFileInformationByHandle(h, &bhAfter); berr != nil {
+		return pathErr(fmt.Sprintf("GetFileInformationByHandle after hardlink scan failed: %v", berr))
+	}
+	if bhAfter.NumberOfLinks > uint32(len(links)) {
+		return pathErr("hardlink set changed during verification")
+	}
+	for _, linkPath := range links {
+		if serr := CheckSensitiveHostPath(linkPath); serr != nil {
+			return serr
+		}
+		if !isInsidePhysicalRootsWin(linkPath, physRoots) {
+			return pathErr("hardlink target escapes allowed workspace roots")
+		}
+	}
+	return nil
+}
+
 func verifyHandleInsidePhysicalRootsPhase2(h windows.Handle, physRoots []string, requireFile bool) error {
+	return verifyHandleInsidePhysicalRootsPhase2WithOptions(h, physRoots, requireFile, requireFile, false)
+}
+
+func verifyHandleInsidePhysicalRootsPhase2WithOptions(h windows.Handle, physRoots []string, requireFile, checkFileHardlinks, allowIntraHardlinks bool) error {
 	info, err := getAttrTagInfo(h)
 	if err != nil {
 		return pathErr(fmt.Sprintf("Phase 2 FileAttributeTagInfo failed: %v", err))
@@ -153,32 +282,45 @@ func verifyHandleInsidePhysicalRootsPhase2(h windows.Handle, physRoots []string,
 	if (info.FileAttributes & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
 		return pathErr("Phase 2 reparse point detected")
 	}
-	if requireFile && (info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+	isDir := (info.FileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) != 0
+	if requireFile && isDir {
 		return pathErr("target is a directory, not a regular file")
-	}
-	if requireFile {
-		var bhInfo windows.ByHandleFileInformation
-		if berr := windows.GetFileInformationByHandle(h, &bhInfo); berr != nil {
-			return pathErr(fmt.Sprintf("Phase 2 GetFileInformationByHandle failed: %v", berr))
-		}
-		if bhInfo.NumberOfLinks > 1 {
-			return pathErr("hardlink rejected (nlink > 1)")
-		}
 	}
 
 	finalPath, err := getFinalDOSPath(h)
 	if err != nil {
 		return pathErr(fmt.Sprintf("Phase 2 GetFinalPathNameByHandle failed: %v", err))
 	}
-	for _, root := range physRoots {
-		if err := CheckSegmentBoundary(root, finalPath); err == nil {
-			return nil
+	if !isInsidePhysicalRootsWin(finalPath, physRoots) {
+		return pathErr("Phase 2 final physical path escapes allowed workspace roots")
+	}
+	if serr := CheckSensitiveHostPath(finalPath); serr != nil {
+		return serr
+	}
+
+	if checkFileHardlinks && !isDir {
+		var bhInfo windows.ByHandleFileInformation
+		if berr := windows.GetFileInformationByHandle(h, &bhInfo); berr != nil {
+			return pathErr(fmt.Sprintf("Phase 2 GetFileInformationByHandle failed: %v", berr))
+		}
+		if bhInfo.NumberOfLinks > 1 {
+			if !allowIntraHardlinks {
+				return pathErr("hardlink rejected (nlink > 1)")
+			}
+			if herr := verifyAllHardlinksInsideRootsWindows(h, finalPath, physRoots); herr != nil {
+				return herr
+			}
 		}
 	}
-	return pathErr("Phase 2 final physical path escapes allowed workspace roots")
+
+	return nil
 }
 
 func preForwardCheckOS(allowedRoots []string, rawPath string) (string, error) {
+	return preForwardCheckOSWithHardlinks(allowedRoots, rawPath, false, false)
+}
+
+func preForwardCheckOSWithHardlinks(allowedRoots []string, rawPath string, checkFileHardlinks, allowIntraHardlinks bool) (string, error) {
 	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
 	if err != nil {
 		return "", err
@@ -246,7 +388,7 @@ func preForwardCheckOS(allowedRoots []string, rawPath string) (string, error) {
 			}
 			return "", pathErr(fmt.Sprintf("Phase 2 open failed: %v", err))
 		}
-		verr := verifyHandleInsidePhysicalRootsPhase2(h, physRoots, false)
+		verr := verifyHandleInsidePhysicalRootsPhase2WithOptions(h, physRoots, false, checkFileHardlinks, allowIntraHardlinks)
 		_ = windows.CloseHandle(h)
 		if verr != nil {
 			return "", verr
@@ -294,8 +436,10 @@ func isInsidePhysicalRootsWin(finalPath string, physRoots []string) bool {
 }
 
 func preForwardCheckWithOptionsOS(allowedRoots []string, rawPath string, opts PathCheckOptions) (string, error) {
+	allowHardlinks := opts.AllowIntraWorkspaceHardlinks && !opts.BlockSensitiveWrites
+
 	if !opts.AllowIntraWorkspaceSymlinks {
-		return preForwardCheckOS(allowedRoots, rawPath)
+		return preForwardCheckOSWithHardlinks(allowedRoots, rawPath, true, allowHardlinks)
 	}
 
 	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
@@ -331,14 +475,38 @@ func preForwardCheckWithOptionsOS(allowedRoots []string, rawPath string, opts Pa
 		0,
 	)
 	if err == nil {
+		info, ierr := getAttrTagInfo(h)
 		finalPath, ferr := getFinalDOSPath(h)
-		_ = windows.CloseHandle(h)
-		if ferr != nil {
+		if ierr != nil || ferr != nil {
+			_ = windows.CloseHandle(h)
 			return "", pathErr(fmt.Sprintf("resolve final path for %q: %v", cleanPath, ferr))
 		}
 		if !isInsidePhysicalRootsWin(finalPath, physRoots) {
+			_ = windows.CloseHandle(h)
 			return "", pathErr("reparse point target escapes allowed workspace roots")
 		}
+		if serr := CheckSensitiveHostPath(finalPath); serr != nil {
+			_ = windows.CloseHandle(h)
+			return "", serr
+		}
+		if (info.FileAttributes & windows.FILE_ATTRIBUTE_DIRECTORY) == 0 {
+			var bhInfo windows.ByHandleFileInformation
+			if berr := windows.GetFileInformationByHandle(h, &bhInfo); berr != nil {
+				_ = windows.CloseHandle(h)
+				return "", pathErr(fmt.Sprintf("GetFileInformationByHandle(%q): %v", cleanPath, berr))
+			}
+			if bhInfo.NumberOfLinks > 1 {
+				if !allowHardlinks {
+					_ = windows.CloseHandle(h)
+					return "", pathErr("hardlink rejected (nlink > 1)")
+				}
+				if herr := verifyAllHardlinksInsideRootsWindows(h, finalPath, physRoots); herr != nil {
+					_ = windows.CloseHandle(h)
+					return "", herr
+				}
+			}
+		}
+		_ = windows.CloseHandle(h)
 		return finalPath, nil
 	}
 	if !isWindowsNotFound(err) {
@@ -411,7 +579,20 @@ func preForwardCheckWithOptionsOS(allowedRoots []string, rawPath string, opts Pa
 }
 
 func managedReadFileOS(allowedRoots []string, rawPath string, maxBytes int) ([]byte, error) {
-	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, rawPath)
+	return managedReadFileWithOptionsOS(allowedRoots, rawPath, maxBytes, PathCheckOptions{})
+}
+
+func managedReadFileWithOptionsOS(allowedRoots []string, rawPath string, maxBytes int, opts PathCheckOptions) ([]byte, error) {
+	targetPath := rawPath
+	if opts.AllowIntraWorkspaceSymlinks {
+		resolved, perr := preForwardCheckWithOptionsOS(allowedRoots, rawPath, opts)
+		if perr != nil {
+			return nil, perr
+		}
+		targetPath = resolved
+	}
+
+	cleanPath, matchedRoot, err := ValidateLocalPath(allowedRoots, targetPath)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +656,8 @@ func managedReadFileOS(allowedRoots []string, rawPath string, maxBytes int) ([]b
 		return nil, err
 	}
 
-	if verr := verifyHandleInsidePhysicalRootsPhase2(h, physRoots, true); verr != nil {
+	allowHardlinks := opts.AllowIntraWorkspaceHardlinks && !opts.BlockSensitiveWrites
+	if verr := verifyHandleInsidePhysicalRootsPhase2WithOptions(h, physRoots, true, true, allowHardlinks); verr != nil {
 		_ = windows.CloseHandle(h)
 		return nil, verr
 	}

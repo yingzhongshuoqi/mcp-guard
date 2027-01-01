@@ -14,8 +14,10 @@ const (
 	DefaultNofileLimit = 1024
 	// DefaultNprocLimit is the default RLIMIT_NPROC floor for Layer 2 children.
 	DefaultNprocLimit = 64
-	// DefaultMemoryLimitBytes is the default 512 MiB physical/job memory limit.
+	// DefaultMemoryLimitBytes is the default 512 MiB physical/job memory limit (Linux Cgroup v2).
 	DefaultMemoryLimitBytes = 512 * 1024 * 1024
+	// DefaultWindowsMemoryLimitBytes is the default 1024 MiB Windows JobObject memory limit.
+	DefaultWindowsMemoryLimitBytes = 1024 * 1024 * 1024
 )
 
 // Layer2Config configures OS-level Layer 2 lightweight process isolation.
@@ -25,6 +27,9 @@ type Layer2Config struct {
 	RequireDirIsolation bool     `json:"require_dir_isolation,omitempty"`
 	AllowedRoots        []string `json:"allowed_roots,omitempty"`
 	StateDir            string   `json:"state_dir,omitempty"`
+	IsolatedHome        string   `json:"isolated_home,omitempty"`
+	LowIntegrity        bool     `json:"low_integrity,omitempty"`
+	MemoryLimitMB       int      `json:"memory_limit_mb,omitempty"`
 	NofileLimit         uint64   `json:"nofile_limit,omitempty"`
 	NprocLimit          uint64   `json:"nproc_limit,omitempty"`
 	StrictNproc         bool     `json:"strict_nproc,omitempty"`

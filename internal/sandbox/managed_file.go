@@ -7,10 +7,11 @@ import (
 	"strings"
 )
 
-// PathCheckOptions configures PreForwardCheckWithOptions behavior.
+// PathCheckOptions configures PreForwardCheckWithOptions and ManagedReadFileWithOptions behavior.
 type PathCheckOptions struct {
-	AllowIntraWorkspaceSymlinks bool
-	BlockSensitiveWrites       bool
+	AllowIntraWorkspaceSymlinks  bool
+	AllowIntraWorkspaceHardlinks bool
+	BlockSensitiveWrites         bool
 }
 
 // PreForwardCheck validates rawPath against allowedRoots and verifies on disk
@@ -54,6 +55,15 @@ func ManagedReadFile(allowedRoots []string, rawPath string, maxBytes int) ([]byt
 	return managedReadFileOS(allowedRoots, rawPath, maxBytes)
 }
 
+// ManagedReadFileWithOptions atomically opens and reads rawPath within allowedRoots,
+// applying opts (such as intra-workspace hardlink/symlink allowance on read paths).
+func ManagedReadFileWithOptions(allowedRoots []string, rawPath string, maxBytes int, opts PathCheckOptions) ([]byte, error) {
+	if err := CheckSensitiveHostPath(rawPath); err != nil {
+		return nil, err
+	}
+	return managedReadFileWithOptionsOS(allowedRoots, rawPath, maxBytes, opts)
+}
+
 // ManagedWriteFile atomically creates or overwrites rawPath within allowedRoots
 // without following symlinks or Windows reparse points, and without pre-check truncation.
 func ManagedWriteFile(allowedRoots []string, rawPath string, data []byte, perm os.FileMode) error {
@@ -67,6 +77,55 @@ func ManagedWriteFile(allowedRoots []string, rawPath string, data []byte, perm o
 func IsWindowsBatchFile(cmdPath string) bool {
 	lower := strings.ToLower(strings.TrimSpace(cmdPath))
 	return strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat")
+}
+
+// TryResolveWindowsNodeEntry probes whether resolvedCmd is npx.cmd / npm.cmd / pnpm.cmd
+// with a sibling node.exe and JS CLI entry point, enabling direct node.exe execution
+// without cmd.exe batch metacharacter restrictions (% / " / !).
+func TryResolveWindowsNodeEntry(resolvedCmd string, args []string) (exePath string, newArgs []string, ok bool) {
+	trimmed := strings.TrimSpace(resolvedCmd)
+	if trimmed == "" {
+		return "", nil, false
+	}
+	base := strings.ToLower(filepath.Base(trimmed))
+	dir := filepath.Dir(trimmed)
+
+	var candidates []string
+	switch base {
+	case "npx.cmd":
+		candidates = []string{
+			filepath.Join(dir, "node_modules", "npm", "bin", "npx-cli.js"),
+		}
+	case "npm.cmd":
+		candidates = []string{
+			filepath.Join(dir, "node_modules", "npm", "bin", "npm-cli.js"),
+		}
+	case "pnpm.cmd":
+		candidates = []string{
+			filepath.Join(dir, "node_modules", "pnpm", "bin", "pnpm.cjs"),
+			filepath.Join(dir, "node_modules", "pnpm", "bin", "pnpm.js"),
+			filepath.Join(dir, "node_modules", "@pnpm", "exe", "pnpm.cjs"),
+		}
+	default:
+		return "", nil, false
+	}
+
+	nodeExe := filepath.Join(dir, "node.exe")
+	fiNode, err := os.Stat(nodeExe)
+	if err != nil || fiNode.IsDir() {
+		return "", nil, false
+	}
+
+	for _, entryJS := range candidates {
+		fiJS, jerr := os.Stat(entryJS)
+		if jerr == nil && !fiJS.IsDir() {
+			outArgs := make([]string, 0, 1+len(args))
+			outArgs = append(outArgs, entryJS)
+			outArgs = append(outArgs, args...)
+			return nodeExe, outArgs, true
+		}
+	}
+	return "", nil, false
 }
 
 // ResolveWindowsCmdWrapper wraps .cmd / .bat targets into %COMSPEC% /d /s /v:off /c "<quoted>"

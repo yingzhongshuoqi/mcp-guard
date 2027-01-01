@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -86,6 +87,101 @@ func BuildSeatbeltProfile(cfg Layer2Config, targetBinary, workDir string) (strin
 	if cleanStateDir == "/" {
 		return "", fmt.Errorf("sandbox: seatbelt stateDir cannot be '/'")
 	}
+	var evalStateDir string
+	if cleanStateDir != "" && runtime.GOOS != "windows" {
+		if resolved, rerr := filepath.EvalSymlinks(cleanStateDir); rerr == nil {
+			rclean := filepath.ToSlash(filepath.Clean(resolved))
+			if err := validateSeatbeltStringChars("resolved stateDir", rclean); err != nil {
+				return "", err
+			}
+			if rclean != "/" && rclean != cleanStateDir {
+				evalStateDir = rclean
+			}
+		}
+	}
+
+	cleanIsolatedHome, err := validateSeatbeltAbsPath("isolatedHome", cfg.IsolatedHome)
+	if err != nil {
+		return "", err
+	}
+	if cleanIsolatedHome == "/" {
+		return "", fmt.Errorf("sandbox: seatbelt isolatedHome cannot be '/'")
+	}
+	if cleanIsolatedHome != "" && runtime.GOOS != "windows" {
+		if resolved, rerr := filepath.EvalSymlinks(cleanIsolatedHome); rerr == nil {
+			rclean := filepath.ToSlash(filepath.Clean(resolved))
+			if err := validateSeatbeltStringChars("resolved isolatedHome", rclean); err != nil {
+				return "", err
+			}
+			if rclean != "" && rclean != "/" {
+				cleanIsolatedHome = rclean
+			}
+		}
+	}
+
+	isInsideStateDir := func(p string) bool {
+		if cleanStateDir != "" && (p == cleanStateDir || strings.HasPrefix(p, cleanStateDir+"/")) {
+			return true
+		}
+		if evalStateDir != "" && (p == evalStateDir || strings.HasPrefix(p, evalStateDir+"/")) {
+			return true
+		}
+		return false
+	}
+
+	// 收集需要放行非执行读写的临时目录与隔离 HOME 目录（先 EvalSymlinks，回退 clean）。
+	var rwNoExecCandidates []string
+	if runtime.GOOS != "windows" {
+		if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
+			slashTmp := filepath.ToSlash(filepath.Clean(tmpDir))
+			if strings.HasPrefix(slashTmp, "/") {
+				rwNoExecCandidates = append(rwNoExecCandidates, slashTmp)
+			}
+		}
+	}
+	rwNoExecCandidates = append(rwNoExecCandidates, "/private/var/folders", "/private/tmp", "/tmp")
+	if cleanIsolatedHome != "" && !isInsideStateDir(cleanIsolatedHome) {
+		rwNoExecCandidates = append(rwNoExecCandidates, cleanIsolatedHome)
+	}
+
+	rwNoExecDirs := make([]string, 0, len(rwNoExecCandidates))
+	seenRWNoExec := make(map[string]struct{}, len(rwNoExecCandidates))
+	addRWNoExec := func(raw string) error {
+		cleanP, perr := validateSeatbeltAbsPath("rwNoExecDir", raw)
+		if perr != nil {
+			return perr
+		}
+		if cleanP == "" || cleanP == "/" {
+			return nil
+		}
+		target := cleanP
+		if runtime.GOOS != "windows" {
+			if resolved, rerr := filepath.EvalSymlinks(cleanP); rerr == nil {
+				rclean := filepath.ToSlash(filepath.Clean(resolved))
+				if err := validateSeatbeltStringChars("resolved rwNoExecDir", rclean); err != nil {
+					return err
+				}
+				if strings.HasPrefix(rclean, "/") && rclean != "/" {
+					target = rclean
+				}
+			}
+		}
+		if isInsideStateDir(target) {
+			return nil
+		}
+		if _, exists := seenRWNoExec[target]; exists {
+			return nil
+		}
+		seenRWNoExec[target] = struct{}{}
+		rwNoExecDirs = append(rwNoExecDirs, target)
+		return nil
+	}
+	for _, cand := range rwNoExecCandidates {
+		if err := addRWNoExec(cand); err != nil {
+			return "", err
+		}
+	}
+	sort.Strings(rwNoExecDirs)
 
 	cleanRoots := make([]string, 0, len(cfg.AllowedRoots))
 	seenRoots := make(map[string]struct{}, len(cfg.AllowedRoots))
@@ -129,13 +225,22 @@ func BuildSeatbeltProfile(cfg Layer2Config, targetBinary, workDir string) (strin
 	for _, root := range cleanRoots {
 		fmt.Fprintf(&b, "(allow file-read* file-write* (subpath %q))\n", root)
 	}
+	for _, dir := range rwNoExecDirs {
+		fmt.Fprintf(&b, "(allow file-read* file-write* (subpath %q))\n", dir)
+	}
 
 	if cleanStateDir != "" {
 		fmt.Fprintf(&b, "(deny file-read* file-write* (subpath %q))\n", cleanStateDir)
 	}
+	if evalStateDir != "" && evalStateDir != cleanStateDir {
+		fmt.Fprintf(&b, "(deny file-read* file-write* (subpath %q))\n", evalStateDir)
+	}
 
 	b.WriteString("(deny file-exec* (subpath \"/tmp\"))\n")
 	b.WriteString("(deny file-exec* (subpath \"/private/tmp\"))\n")
+	if cleanIsolatedHome != "" && cleanIsolatedHome != "/tmp" && cleanIsolatedHome != "/private/tmp" {
+		fmt.Fprintf(&b, "(deny file-exec* (subpath %q))\n", cleanIsolatedHome)
+	}
 
 	if cfg.RestrictNetwork {
 		b.WriteString("(deny network*)\n")

@@ -195,3 +195,49 @@ func TestDarwin_BuildSeatbeltProfile_SymlinkTargetBinary(t *testing.T) {
 		t.Fatalf("expected both %q and %q in profile:\n%s", wantSym, wantReal, profile)
 	}
 }
+
+func TestDarwin_BuildSeatbeltProfile_TempAndIsolatedHome(t *testing.T) {
+	tmpDir := t.TempDir()
+	realHome := filepath.Join(tmpDir, "real-home")
+	if err := os.MkdirAll(realHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symHome := filepath.Join(tmpDir, "sym-home")
+	if err := os.Symlink(realHome, symHome); err != nil {
+		t.Fatal(err)
+	}
+	evalHome, err := filepath.EvalSymlinks(symHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(tmpDir, "wardcage-state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	evalStateDir, err := filepath.EvalSymlinks(stateDir)
+	if err != nil {
+		evalStateDir = stateDir
+	}
+
+	profile, err := BuildSeatbeltProfile(Layer2Config{
+		EnableSeatbelt:      true,
+		RequireDirIsolation: true,
+		AllowedRoots:        []string{"/workspace/app"},
+		StateDir:            stateDir,
+		IsolatedHome:        symHome,
+	}, "/usr/bin/true", "/workspace/app")
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile failed: %v", err)
+	}
+
+	wantHomeAllow := fmt.Sprintf("(allow file-read* file-write* (subpath %q))", filepath.ToSlash(evalHome))
+	wantHomeDenyExec := fmt.Sprintf("(deny file-exec* (subpath %q))", filepath.ToSlash(evalHome))
+	wantStateDeny := fmt.Sprintf("(deny file-read* file-write* (subpath %q))", filepath.ToSlash(evalStateDir))
+	if !strings.Contains(profile, wantHomeAllow) || !strings.Contains(profile, wantHomeDenyExec) || !strings.Contains(profile, wantStateDeny) {
+		t.Fatalf("expected resolved isolated home allow/no-exec and state deny rules in profile:\n%s", profile)
+	}
+	if !strings.Contains(profile, `(allow file-read* file-write* (subpath "/private/var/folders"))`) {
+		t.Fatalf("expected /private/var/folders rule in profile:\n%s", profile)
+	}
+}
